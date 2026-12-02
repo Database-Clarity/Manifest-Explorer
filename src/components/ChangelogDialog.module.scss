@@ -19,6 +19,21 @@
   animation: changelog-fade 120ms ease-out;
 }
 
+.backdropClosing,
+.backdropClosingFallback {
+  animation: none;
+  background-color: transparent;
+  pointer-events: none;
+}
+
+.backdropClosing {
+  transition: background-color 240ms ease-out;
+}
+
+.backdropClosingFallback {
+  transition: background-color 180ms cubic-bezier(0.2, 0.7, 0.2, 1);
+}
+
 .dialog {
   @include ctl.overlay-surface;
   @include ctl.contain-focus-rings;
@@ -28,6 +43,20 @@
   max-height: calc(100dvh - 2rem);
   border-radius: 0.5rem;
   overflow: hidden;
+}
+
+.closingToTarget {
+  transform-origin: center center;
+  will-change: transform, opacity;
+  animation: changelog-fly-to-target 320ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  pointer-events: none;
+}
+
+.closingFallback {
+  transform-origin: center center;
+  will-change: transform, opacity;
+  animation: changelog-dismiss-fallback 180ms cubic-bezier(0.2, 0.7, 0.2, 1) forwards;
+  pointer-events: none;
 }
 
 .header {
@@ -330,11 +359,49 @@
   }
 }
 
+@keyframes changelog-fly-to-target {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+
+  65% {
+    transform:
+      translate3d(var(--dismiss-mid-x), var(--dismiss-mid-y), 0)
+      scale(var(--dismiss-mid-scale));
+    opacity: 0.86;
+  }
+
+  100% {
+    transform:
+      translate3d(var(--dismiss-x), var(--dismiss-y), 0)
+      scale(var(--dismiss-scale));
+    opacity: 0;
+  }
+}
+
+@keyframes changelog-dismiss-fallback {
+  from {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 1;
+  }
+
+  to {
+    transform: translate3d(0, 0.5rem, 0) scale(0.97);
+    opacity: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .backdrop,
+  .backdropClosing,
+  .backdropClosingFallback,
+  .closingToTarget,
+  .closingFallback,
   .chevron {
     animation: none;
     transition: none;
+    will-change: auto;
   }
 }
 

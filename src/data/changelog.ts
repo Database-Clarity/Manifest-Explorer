@@ -28,6 +28,21 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.02-3',
+    date: 'Dec 2, 2026',
+    title: 'Changelog dismiss animation',
+    summary: 'Dismissing What’s new now animates smoothly into the bottom status bar button so it’s always clear where to reopen it.',
+    sections: [
+      {
+        heading: 'What’s new polish',
+        items: [
+          'Dismissing the What’s new dialog (via Got it, Close, Escape, or clicking outside) now flies and shrinks smoothly into the bottom status bar’s What’s new button with a brief landing highlight, while letting you click into the app immediately.',
+          'Respects Reduced Motion preferences and falls back cleanly on mobile screens where the bottom status bar actions are hidden.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.02-2',
     date: 'Dec 2, 2026',
     title: 'Draggable Image Lightbox & native upscaled images',

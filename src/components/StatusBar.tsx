@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import { memo, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ManifestStatus } from '../types/manifest';
 import { useExplorerStore } from '../stores/explorer';
 import { ClarityWordmark, HeartFilledIcon, KofiIcon } from '../ui/Icons';
@@ -46,6 +46,54 @@ export const StatusBar = memo(function StatusBar({
   hasUnseenChangelog = false,
 }: StatusBarProps): ReactNode {
   const manifestStatus = useExplorerStore((state) => state.manifestStatus);
+  const [changelogDocked, setChangelogDocked] = useState(false);
+  const dockedTimerRef = useRef<number | null>(null);
+  const dockedFrameRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const handleChangelogDocked = (): void => {
+      const restartPulse = dockedTimerRef.current !== null;
+      if (dockedTimerRef.current !== null) {
+        window.clearTimeout(dockedTimerRef.current);
+      }
+      if (dockedFrameRef.current !== null) {
+        window.cancelAnimationFrame(dockedFrameRef.current);
+        dockedFrameRef.current = null;
+      }
+
+      if (restartPulse) {
+        setChangelogDocked(false);
+        dockedFrameRef.current = window.requestAnimationFrame(() => {
+          dockedFrameRef.current = null;
+          setChangelogDocked(true);
+        });
+      } else {
+        setChangelogDocked(true);
+      }
+
+      dockedTimerRef.current = window.setTimeout(() => {
+        dockedTimerRef.current = null;
+        setChangelogDocked(false);
+      }, 520);
+    };
+
+    window.addEventListener(
+      'manifest-explorer:changelog-docked',
+      handleChangelogDocked,
+    );
+    return () => {
+      window.removeEventListener(
+        'manifest-explorer:changelog-docked',
+        handleChangelogDocked,
+      );
+      if (dockedTimerRef.current !== null) {
+        window.clearTimeout(dockedTimerRef.current);
+      }
+      if (dockedFrameRef.current !== null) {
+        window.cancelAnimationFrame(dockedFrameRef.current);
+      }
+    };
+  }, []);
 
   const status = resolveStatus(manifestStatus.phase);
   const dotClass =
@@ -112,8 +160,9 @@ export const StatusBar = memo(function StatusBar({
         {onOpenChangelog && (
           <button
             type="button"
-            className={styles.barBtn}
+            className={cx(styles.barBtn, changelogDocked && styles.changelogDocked)}
             onClick={onOpenChangelog}
+            data-changelog-target="true"
             aria-label={hasUnseenChangelog ? 'What’s new (unread updates)' : 'What’s new'}
             title="What’s new"
           >

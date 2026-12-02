@@ -28,6 +28,21 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.02-8',
+    date: 'Dec 2, 2026',
+    title: 'Collapse/expand all for grouped results',
+    summary: 'The Collapse all / Expand all button now stays available whenever Group by table is enabled, including in the default desktop pane and on mobile.',
+    sections: [
+      {
+        heading: 'Grouped results',
+        items: [
+          'Kept the Collapse all / Expand all toggle visible across every results pane width whenever Group by table is active—compact icon-only at narrow desktop and phone widths, and full icon + label on wide panes.',
+          'Clamped scroll smoothly when collapsing from deep inside a grouped list so you always land directly on the remaining group headers.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.02-7',
     date: 'Dec 2, 2026',
     title: 'Mobile changelog dismiss animation',

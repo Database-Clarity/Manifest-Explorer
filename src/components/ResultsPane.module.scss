@@ -195,12 +195,46 @@
   }
 }
 
-.controls {
+.controls,
+.displayControls {
   display: flex;
   align-items: center;
   gap: 0.375rem;
   flex-shrink: 0;
+}
+
+.controls {
   margin-left: auto;
+}
+
+// Let the display controls move as a unit when the pane runs out of room.
+// The count, Diff, and Tabs stay together on the first row.
+.headerGrouped {
+  flex-wrap: wrap;
+  height: auto;
+  padding-block: 0.1875rem;
+
+  .chips {
+    flex: 1 1 0;
+    width: 0;
+  }
+
+  .controls {
+    display: contents;
+  }
+
+  .displayControls {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    margin-left: auto;
+  }
+
+  .sortControl,
+  .sort {
+    flex-shrink: 1;
+    min-width: 0;
+  }
 }
 
 .sortControl {
@@ -289,7 +323,8 @@
   }
 }
 
-.groupToggle {
+.groupToggle,
+.groupCollapseToggle {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -339,33 +374,13 @@
   color: var(--accent-ink);
 }
 
-.groupCollapseToggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: 0 0 auto;
-  height: 1.5rem;
-  min-height: 1.5rem;
-  padding: 0 0.375rem;
-  border: 1px solid var(--line);
-  border-radius: 0.25rem;
-  background: transparent;
-  color: var(--text3);
-  font: inherit;
-  font-size: 0.6875rem;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
+.groupCollapseToggleCompact {
+  box-sizing: border-box;
+  width: 1.5rem;
+  padding: 0;
 
-  &:focus-visible {
-    @include ctl.focus-ring;
-  }
-
-  @media (hover: hover) {
-    &:hover {
-      background: var(--hover);
-      color: var(--text);
-    }
+  @include theme.mobile-or-coarse {
+    width: var(--tap);
   }
 }
 
@@ -1259,16 +1274,13 @@
 
 @include theme.mobile {
   .header {
-    flex-wrap: nowrap;
     gap: 0.375rem;
     height: auto;
     min-height: var(--tap);
     padding: 0.25rem var(--page-x);
   }
 
-  // Single-row header: the summary (or active-table chip) may shrink and
-  // ellipsize, while Sort, Tabs, and the view toggle keep their footprint and
-  // stay pinned right. Sort stays inline instead of moving to a second row.
+  // The count or active-table chip uses the space alongside the controls.
   .headerInfo {
     flex: 1 1 auto;
     flex-wrap: nowrap;
@@ -1304,6 +1316,11 @@
     width: auto;
     margin-left: auto;
     justify-content: flex-end;
+  }
+
+  .headerGrouped .displayControls {
+    flex-grow: 1;
+    justify-content: space-between;
   }
 
   .sort {
@@ -1358,8 +1375,16 @@
     gap: 0.25rem;
   }
 
-  // Compact but still readable: keeps all four header items on one row at
-  // 360px without overflowing or cramping the Sort label.
+  .headerGrouped {
+    gap: min(0.25rem, 4px);
+    padding-inline: min(0.375rem, 6px);
+
+    .sort {
+      gap: 0.25rem;
+      padding-inline: 0.25rem;
+    }
+  }
+
   .tabsBtn {
     padding: 0 0.375rem;
     font-size: 0.6875rem;

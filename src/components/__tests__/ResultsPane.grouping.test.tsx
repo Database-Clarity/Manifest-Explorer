@@ -97,6 +97,14 @@ function setViewport(scroller: HTMLElement, width: number, height: number): void
   act(() => window.dispatchEvent(new Event('resize')));
 }
 
+function setMobileMedia(): void {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches: query.startsWith('(max-width: 700px)'),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+}
+
 beforeEach(() => {
   resetSavedResultsScroll();
   useExplorerStore.setState({
@@ -131,6 +139,7 @@ afterEach(() => {
   for (const root of [...roots]) {
     unmountRoot(root);
   }
+  vi.unstubAllGlobals();
   resetSavedResultsScroll();
 });
 
@@ -144,6 +153,7 @@ describe('ResultsPane table grouping', () => {
     const sortSelect = host.querySelector<HTMLButtonElement>('[role="combobox"]');
     if (!sortSelect) throw new Error('Sort select was not rendered');
     expect(host.querySelector('[aria-label^="Sort order:"]')).toBeNull();
+    expect(host.querySelector('[aria-label="Collapse all result groups"]')).toBeNull();
 
     act(() => sortSelect.click());
     const listbox = document.querySelector('[role="listbox"][aria-label="Sort results"]');
@@ -298,6 +308,76 @@ describe('ResultsPane table grouping', () => {
     expect(inventoryHeader.getAttribute('aria-expanded')).toBe('true');
     expect(host.querySelectorAll('[role="option"]')).toHaveLength(items.length);
     expect(Number.parseFloat(virtualSpace.style.height)).toBe(expandedHeight);
+    host.remove();
+  });
+
+  it.each([
+    { width: 390, mobile: true, showLabel: false },
+    { width: 440, mobile: false, showLabel: false },
+    { width: 520, mobile: false, showLabel: false },
+    { width: 640, mobile: false, showLabel: true },
+  ])('collapses and expands all groups at $width px', ({ width, mobile, showLabel }) => {
+    if (mobile) setMobileMedia();
+    useSettingsStore.setState({ groupBy: 'table', sortMode: 'name-asc' });
+    const host = document.createElement('div');
+    document.body.append(host);
+    renderPane(createPaneRoot(host));
+    setViewport(getScroller(host), width, 844);
+
+    const toggle = host.querySelector<HTMLButtonElement>(
+      '[aria-label="Collapse all result groups"]',
+    );
+    if (!toggle) throw new Error('Collapse all button was not rendered');
+    expect(toggle.title).toBe('Collapse all groups');
+    expect(toggle.querySelector('svg')).not.toBeNull();
+    expect(toggle.textContent).toBe(showLabel ? 'Collapse all' : '');
+
+    act(() => toggle.click());
+    expect(useExplorerStore.getState().collapsedResultGroups).toEqual({
+      DestinyInventoryItemDefinition: true,
+      DestinyActivityDefinition: true,
+    });
+    expect(host.querySelectorAll('[data-group-header][aria-expanded="false"]')).toHaveLength(2);
+    expect(host.querySelectorAll('[role="option"]')).toHaveLength(0);
+    expect(toggle.getAttribute('aria-label')).toBe('Expand all result groups');
+    expect(toggle.title).toBe('Expand all groups');
+    expect(toggle.querySelector('svg')).not.toBeNull();
+    expect(toggle.textContent).toBe(showLabel ? 'Expand all' : '');
+
+    act(() => toggle.click());
+    expect(useExplorerStore.getState().collapsedResultGroups).toEqual({});
+    expect(host.querySelectorAll('[data-group-header][aria-expanded="true"]')).toHaveLength(2);
+    expect(host.querySelectorAll('[role="option"]')).toHaveLength(items.length);
+    host.remove();
+  });
+
+  it.each([
+    { width: 390, height: 100, clampedTop: 0 },
+    { width: 440, height: 100, clampedTop: 0 },
+    { width: 440, height: 48, clampedTop: 16 },
+  ])('clamps a scrolled list to $clampedTop px at a width of $width px', ({
+    width,
+    height,
+    clampedTop,
+  }) => {
+    if (width === 390) setMobileMedia();
+    useSettingsStore.setState({ groupBy: 'table' });
+    const host = document.createElement('div');
+    document.body.append(host);
+    renderPane(createPaneRoot(host));
+    const scroller = getScroller(host);
+    setViewport(scroller, width, height);
+    dispatchScroll(scroller, 220);
+
+    const toggle = host.querySelector<HTMLButtonElement>('[aria-label="Collapse all result groups"]');
+    if (!toggle) throw new Error('Collapse all button was not rendered');
+    act(() => toggle.click());
+    expect(scroller.scrollTop).toBe(clampedTop);
+    expect(host.querySelectorAll('[data-group-header][aria-expanded="false"]')).toHaveLength(2);
+
+    act(() => toggle.click());
+    expect(scroller.scrollTop).toBe(clampedTop);
+    expect(host.querySelectorAll('[role="option"]')).toHaveLength(items.length);
     host.remove();
   });
 

@@ -45,6 +45,8 @@ import {
   GridIcon,
   LayersIcon,
   ListIcon,
+  MaximizeIcon as ExpandAllIcon,
+  MinimizeIcon as CollapseAllIcon,
 } from '../ui/Icons';
 import { getTierColorVar } from '../ui/rarity';
 import { Skeleton } from '../ui/Skeleton';
@@ -1169,6 +1171,9 @@ export const ResultsPane = memo(function ResultsPane({
     ? isDeepSearchActive(appliedSearch.query, appliedSearch.deepSearch)
     : deepSearch;
   const groupingActive = groupBy === 'table' && resultGroups.length > 0 && !appliedDeepSearch;
+  const allGroupsCollapsed =
+    groupingActive && resultGroups.every((group) => collapsedResultGroups[group.key] === true);
+  const showGroupCollapseLabel = !isNarrowPhone && viewportWidth >= 640;
   const groupingBlocked =
     hasTableFilter || hasDraftTableScope || deepSearch;
   const showTableColumn =
@@ -1395,12 +1400,24 @@ export const ResultsPane = memo(function ResultsPane({
   }, [results.length, scrollScopeKey, virtualRowsHeight]);
 
   const maxPhysicalScroll = Math.max(0, virtualHeight - viewportHeight);
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!allGroupsCollapsed || !element || pendingScrollRestoreRef.current) return;
+
+    if (element.scrollTop > maxPhysicalScroll) {
+      element.scrollTop = maxPhysicalScroll;
+    }
+    const top = element.scrollTop;
+    savedResultsScroll = { scopeKey: scrollScopeKey, top };
+    setScrollTop(top);
+  }, [allGroupsCollapsed, maxPhysicalScroll, scrollScopeKey]);
+
   const maxLogicalScroll = Math.max(0, rawRowsHeight + effectiveFooterHeight - viewportHeight);
   const logicalScrollTop = isVirtualHeightCompressed
     ? maxPhysicalScroll > 0
       ? Math.min(maxLogicalScroll, (scrollTop / maxPhysicalScroll) * maxLogicalScroll)
       : 0
-    : scrollTop;
+    : allGroupsCollapsed ? Math.min(scrollTop, maxPhysicalScroll) : scrollTop;
   const maxFirstRow = Math.max(0, totalRows - 1);
   const firstRow = Math.min(
     maxFirstRow,
@@ -1527,12 +1544,9 @@ export const ResultsPane = memo(function ResultsPane({
     setGroupBy(groupBy === 'table' ? 'none' : 'table');
   }, [clearCollapsedResultGroups, groupBy, setGroupBy]);
 
-  const allGroupsCollapsed =
-    resultGroups.length > 0 &&
-    resultGroups.every((group) => collapsedResultGroups[group.key] === true);
   const toggleAllGroups = useCallback(() => {
     if (allGroupsCollapsed) {
-      setCollapsedResultGroups({});
+      clearCollapsedResultGroups();
       return;
     }
     const next: Record<string, true> = {};
@@ -1540,7 +1554,7 @@ export const ResultsPane = memo(function ResultsPane({
       next[group.key] = true;
     }
     setCollapsedResultGroups(next);
-  }, [allGroupsCollapsed, resultGroups, setCollapsedResultGroups]);
+  }, [allGroupsCollapsed, clearCollapsedResultGroups, resultGroups, setCollapsedResultGroups]);
 
   const handleActivate = useCallback(
     (item: SearchResultItem, index: number) => {
@@ -1978,7 +1992,7 @@ export const ResultsPane = memo(function ResultsPane({
       }
       aria-label="Search results"
     >
-      <header className={styles.header}>
+      <header className={joinClasses(styles.header, groupingActive ? styles.headerGrouped : '')}>
         <div
           className={joinClasses(
             styles.headerInfo,
@@ -2123,112 +2137,120 @@ export const ResultsPane = memo(function ResultsPane({
             </button>
           ) : null}
 
-          <div
-            className={joinClasses(
-              styles.sortControl,
-              sortMode !== 'relevance' ? styles.sortControlJoined : '',
-            )}
-          >
-            <Select
-              className={styles.sort}
-              value={sortFieldForMode(sortMode)}
-              sections={SORT_SECTIONS}
-              aria-label="Sort results"
-              title={deepSearch ? DEEP_SEARCH_SORT_TITLE : 'Sort results'}
-              disabled={deepSearch}
-              align="end"
-              minPopupWidth={176}
-              onChange={handleSortFieldChange}
-              onTriggerKeyDown={stopActivationKeys}
-            />
-            {sortMode !== 'relevance' ? (
+          <div className={styles.displayControls}>
+            <div
+              className={joinClasses(
+                styles.sortControl,
+                sortMode !== 'relevance' ? styles.sortControlJoined : '',
+              )}
+            >
+              <Select
+                className={styles.sort}
+                value={sortFieldForMode(sortMode)}
+                sections={SORT_SECTIONS}
+                aria-label="Sort results"
+                title={deepSearch ? DEEP_SEARCH_SORT_TITLE : 'Sort results'}
+                disabled={deepSearch}
+                align="end"
+                minPopupWidth={176}
+                onChange={handleSortFieldChange}
+                onTriggerKeyDown={stopActivationKeys}
+              />
+              {sortMode !== 'relevance' ? (
+                <button
+                  type="button"
+                  className={styles.sortDirBtn}
+                  aria-label={sortOrderLabel(sortMode)}
+                  title={deepSearch ? DEEP_SEARCH_SORT_TITLE : sortOrderLabel(sortMode)}
+                  disabled={deepSearch}
+                  onClick={handleSortDirectionToggle}
+                  onKeyDown={stopActivationKeys}
+                >
+                  {sortMode.endsWith('-asc') ? (
+                    <ArrowUpIcon size={12} />
+                  ) : (
+                    <ArrowDownIcon size={12} />
+                  )}
+                </button>
+              ) : null}
+            </div>
+
+            {!isNarrowPhone && viewportWidth >= 520 ? (
               <button
                 type="button"
-                className={styles.sortDirBtn}
-                aria-label={sortOrderLabel(sortMode)}
-                title={deepSearch ? DEEP_SEARCH_SORT_TITLE : sortOrderLabel(sortMode)}
-                disabled={deepSearch}
-                onClick={handleSortDirectionToggle}
+                className={joinClasses(
+                  styles.groupToggle,
+                  groupBy === 'table' ? styles.groupToggleActive : '',
+                )}
+                aria-pressed={groupBy === 'table'}
+                aria-label="Group by table"
+                title={
+                  groupingBlocked
+                    ? deepSearch
+                      ? 'Grouping is unavailable in Deep Search.'
+                      : 'Grouping is available only when searching all tables.'
+                    : 'Group results by table'
+                }
+                disabled={groupingBlocked}
+                onClick={toggleGroupByTable}
                 onKeyDown={stopActivationKeys}
               >
-                {sortMode.endsWith('-asc') ? (
-                  <ArrowUpIcon size={12} />
-                ) : (
-                  <ArrowDownIcon size={12} />
-                )}
+                <LayersIcon size={13} />
+                <span>Group</span>
               </button>
             ) : null}
-          </div>
 
-          {!isNarrowPhone && viewportWidth >= 520 ? (
-            <button
-              type="button"
-              className={joinClasses(
-                styles.groupToggle,
-                groupBy === 'table' ? styles.groupToggleActive : '',
-              )}
-              aria-pressed={groupBy === 'table'}
-              aria-label="Group by table"
-              title={
-                groupingBlocked
-                  ? deepSearch
-                    ? 'Grouping is unavailable in Deep Search.'
-                    : 'Grouping is available only when searching all tables.'
-                  : 'Group results by table'
-              }
-              disabled={groupingBlocked}
-              onClick={toggleGroupByTable}
-              onKeyDown={stopActivationKeys}
-            >
-              <LayersIcon size={13} />
-              <span>Group</span>
-            </button>
-          ) : null}
+            {groupingActive ? (
+              <button
+                type="button"
+                className={joinClasses(
+                  styles.groupCollapseToggle,
+                  showGroupCollapseLabel ? '' : styles.groupCollapseToggleCompact,
+                )}
+                aria-label={
+                  allGroupsCollapsed ? 'Expand all result groups' : 'Collapse all result groups'
+                }
+                title={allGroupsCollapsed ? 'Expand all groups' : 'Collapse all groups'}
+                onClick={toggleAllGroups}
+                onKeyDown={stopActivationKeys}
+              >
+                {allGroupsCollapsed ? <ExpandAllIcon size={14} /> : <CollapseAllIcon size={14} />}
+                {showGroupCollapseLabel ? (
+                  <span>{allGroupsCollapsed ? 'Expand all' : 'Collapse all'}</span>
+                ) : null}
+              </button>
+            ) : null}
 
-          {groupingActive && !isNarrowPhone && viewportWidth >= 640 ? (
-            <button
-              type="button"
-              className={styles.groupCollapseToggle}
-              aria-label={
-                allGroupsCollapsed ? 'Expand all result groups' : 'Collapse all result groups'
-              }
-              title={allGroupsCollapsed ? 'Expand all groups' : 'Collapse all groups'}
-              onClick={toggleAllGroups}
-              onKeyDown={stopActivationKeys}
-            >
-              {allGroupsCollapsed ? 'Expand all' : 'Collapse all'}
-            </button>
-          ) : null}
-
-          <div className={styles.segmented} role="group" aria-label="Result view">
-            <button
-              type="button"
-              className={joinClasses(
-                styles.segment,
-                viewMode === 'list' ? styles.segmentActive : '',
-              )}
-              aria-label="List view"
-              aria-pressed={viewMode === 'list'}
-              title="List view"
-              onClick={() => handleViewModeChange('list')}
-              onKeyDown={stopActivationKeys}
-            >
-              <ListIcon size={14} />
-            </button>
-            <button
-              type="button"
-              className={joinClasses(
-                styles.segment,
-                viewMode === 'grid' ? styles.segmentActive : '',
-              )}
-              aria-label="Grid view"
-              aria-pressed={viewMode === 'grid'}
-              title="Grid view"
-              onClick={() => handleViewModeChange('grid')}
-              onKeyDown={stopActivationKeys}
-            >
-              <GridIcon size={14} />
-            </button>
+            <div className={styles.segmented} role="group" aria-label="Result view">
+              <button
+                type="button"
+                className={joinClasses(
+                  styles.segment,
+                  viewMode === 'list' ? styles.segmentActive : '',
+                )}
+                aria-label="List view"
+                aria-pressed={viewMode === 'list'}
+                title="List view"
+                onClick={() => handleViewModeChange('list')}
+                onKeyDown={stopActivationKeys}
+              >
+                <ListIcon size={14} />
+              </button>
+              <button
+                type="button"
+                className={joinClasses(
+                  styles.segment,
+                  viewMode === 'grid' ? styles.segmentActive : '',
+                )}
+                aria-label="Grid view"
+                aria-pressed={viewMode === 'grid'}
+                title="Grid view"
+                onClick={() => handleViewModeChange('grid')}
+                onKeyDown={stopActivationKeys}
+              >
+                <GridIcon size={14} />
+              </button>
+            </div>
           </div>
         </div>
       </header>

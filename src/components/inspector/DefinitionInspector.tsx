@@ -23,7 +23,11 @@ import type {
 } from '../../types/manifest';
 import { toSignedHash, toUnsignedHash } from '../../manifest/hash';
 import { getShortTableName } from '../../manifest/tables';
-import { fallbackEntryLabel, useExplorerStore } from '../../stores/explorer';
+import {
+  fallbackEntryLabel,
+  useExplorerStore,
+  type JsonExpandMode,
+} from '../../stores/explorer';
 import {
   RESULTS_WIDTH_MIN,
   clampResultsWidth,
@@ -228,6 +232,16 @@ function DefinitionInspectorImpl({
   const activeEntry =
     historyIndex >= 0 ? history[historyIndex] : undefined;
 
+  // App swaps `detail` in a layout effect as the active ref changes, so the
+  // first commit after a tab switch can still carry the previous definition.
+  // Never mount the JSON tree (and its scroll restoration) against that stale
+  // payload under the new entry's key.
+  const detailMatchesCurrentRef =
+    detail !== null &&
+    currentRef !== null &&
+    detail.table === currentRef.table &&
+    (detail.hash >>> 0) === (currentRef.hash >>> 0);
+
   const dragStartRef = useRef<{
     x: number;
     startWidth: number;
@@ -368,9 +382,15 @@ function DefinitionInspectorImpl({
   );
 
   // Restore saved scrollTop whenever switching tabs, stepping through history/future,
-  // switching sub-tabs, or finishing a detail load.
+  // switching sub-tabs, or finishing a detail load. A layout effect applies the
+  // position in the same commit that renders the tree, so a restored (taller)
+  // expanded tree never flashes at the top; the follow-up frames cover late
+  // layout shifts such as lazy-loaded images.
   const targetScrollTop = getEntryScroll(activeTab);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (diffTabActive) {
+      return;
+    }
     let raf1 = 0;
     let raf2 = 0;
     const apply = (): void => {
@@ -382,6 +402,7 @@ function DefinitionInspectorImpl({
       }
     };
 
+    apply();
     raf1 = window.requestAnimationFrame(() => {
       apply();
       if (targetScrollTop > 0) {
@@ -397,6 +418,7 @@ function DefinitionInspectorImpl({
     activeSession?.id,
     historyIndex,
     activeTab,
+    diffTabActive,
     detail?.table,
     detail?.hash,
     detail?.isLite,
@@ -473,6 +495,13 @@ function DefinitionInspectorImpl({
   const handleJsonExpandedChange = useCallback(
     (nextExpanded: Record<string, boolean>) => {
       saveEntryJsonState({ jsonExpanded: nextExpanded });
+    },
+    [saveEntryJsonState],
+  );
+
+  const handleJsonExpandModeChange = useCallback(
+    (mode: JsonExpandMode) => {
+      saveEntryJsonState({ jsonExpandMode: mode });
     },
     [saveEntryJsonState],
   );
@@ -762,6 +791,7 @@ function DefinitionInspectorImpl({
                 aria-selected={diffTabActive}
                 className={styles.sessionTabBtn}
                 onClick={() => {
+                  flushScroll();
                   focusDiffTab();
                   setMobileInspectorOpen(true);
                 }}
@@ -914,6 +944,7 @@ function DefinitionInspectorImpl({
               type="button"
               className={styles.openDiffButton}
               onClick={() => {
+                flushScroll();
                 openDiffTab(true);
                 setMobileInspectorOpen(true);
               }}
@@ -1388,11 +1419,11 @@ function DefinitionInspectorImpl({
               className={`${styles.tabBtn} ${selected ? styles.tabActive : ''}`}
               onClick={() => handleSubTabChange(tab.id)}
             >
-              <span className={styles.tabLabelFull}>
+              <span className={styles.tabLabelFull} data-label={`${tab.label}${countBadge}`}>
                 {tab.label}
                 {countBadge}
               </span>
-              <span className={styles.tabLabelShort}>
+              <span className={styles.tabLabelShort} data-label={`${tab.shortLabel}${countBadge}`}>
                 {tab.shortLabel}
                 {countBadge}
               </span>
@@ -1462,7 +1493,7 @@ function DefinitionInspectorImpl({
         role="tabpanel"
         onScrollCapture={handlePanelScrollCapture}
       >
-        {loading && !detail ? (
+        {loading && !detailMatchesCurrentRef ? (
           <div className={styles.loadingState}>
             <Skeleton height="1.25rem" width="55%" />
             <Skeleton height="1rem" width="80%" />
@@ -1477,7 +1508,7 @@ function DefinitionInspectorImpl({
               Retry
             </button>
           </div>
-        ) : detail ? (
+        ) : detail && detailMatchesCurrentRef ? (
           <>
             {visitedTabs.has('pretty') && (
               <div
@@ -1493,6 +1524,8 @@ function DefinitionInspectorImpl({
                   onFilterChange={handleJsonFilterChange}
                   initialExpanded={activeEntry?.jsonExpanded}
                   onExpandedChange={handleJsonExpandedChange}
+                  initialExpandMode={activeEntry?.jsonExpandMode}
+                  onExpandModeChange={handleJsonExpandModeChange}
                   imageScaling={imageScaling}
                   onNavigateRef={navigateWithFlush}
                   onCopy={copyText}

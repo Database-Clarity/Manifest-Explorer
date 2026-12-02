@@ -28,6 +28,29 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.02-1',
+    date: 'Dec 2, 2026',
+    title: 'Sticky expanded paths, natural image previews & stable References badge',
+    summary: 'Preserved expanded JSON paths and scroll position when switching tabs, stopped forcing non-square inline previews into squares, kept scanned References counts pinned with zero tab jitter, and fixed two mobile Diff controls.',
+    sections: [
+      {
+        heading: 'Inspector & Formatted JSON fixes',
+        items: [
+          'Preserved manually expanded JSON paths, Expand/Collapse All state, deep chunked array entries, and scroll position when switching between definition tabs, the Diff tab, or /history Formatted tabs.',
+          'Updated inline Formatted JSON image previews to hug each asset’s natural aspect ratio (so wide banners like 525×150 secondaryIcon and 474×96 emblems no longer get boxed into giant squares with letterbox bars).',
+          'Kept scanned References (N) counts visible when switching to other inspector subtabs (or returning to a previously scanned definition) and reserved bold tab widths so clicking between subtabs causes zero horizontal shift.',
+        ],
+      },
+      {
+        heading: 'Mobile Diff fixes',
+        items: [
+          'Restored the mobile Diff Bucket button in the top tab bar so you can manage or clear the Diff bucket on phones and tablets without adding an extra toolbar row.',
+          'Switched the Diff Expand all / Collapse unchanged control to a fixed-width icon button on narrow screens so expanding a diff never pushes Download off-screen.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.11.27-2',
     date: 'Nov 27, 2026',
     title: 'More workspace, less chrome',

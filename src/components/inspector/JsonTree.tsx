@@ -18,6 +18,7 @@ import type {
   ImageScalingMode,
   ResolvedHashSummary,
 } from '../../types/manifest';
+import type { JsonExpandMode } from '../../stores/explorer';
 import { annotateEnumField } from '../../manifest/enums';
 import {
   bungieAssetUrl,
@@ -73,6 +74,9 @@ export interface JsonTreeProps {
   /** Restored manual expand/collapse overrides keyed by JSON path. */
   initialExpanded?: Record<string, boolean>;
   onExpandedChange?: (expanded: Record<string, boolean>) => void;
+  /** Restored Expand all / Collapse all toolbar mode. */
+  initialExpandMode?: JsonExpandMode;
+  onExpandModeChange?: (mode: JsonExpandMode) => void;
   imageScaling?: ImageScalingMode;
   /** Let the containing History page own vertical scrolling. */
   embedded?: boolean;
@@ -507,6 +511,58 @@ function treeChildPath(parentPath: string, key: string, isArray: boolean): strin
   return parentPath ? `${parentPath}.${key}` : key;
 }
 
+/**
+ * Arrays and large objects render in chunks of {@link CHILDREN_CHUNK_SIZE}.
+ * A path restored from history may sit beyond that first chunk (for example a
+ * socket entry the user revealed with "Show all" before expanding it), so seed
+ * the initial limit past the deepest restored index. Otherwise the expansion
+ * map still says "open" but the node is never rendered after a tab switch.
+ */
+function restoredChildLimit(
+  value: unknown,
+  path: string,
+  isArray: boolean,
+  seedExpandedPaths: readonly string[],
+): number {
+  if (seedExpandedPaths.length === 0) {
+    return CHILDREN_CHUNK_SIZE;
+  }
+
+  let maxIndex = -1;
+  if (isArray) {
+    const prefix = `${path}[`;
+    for (const expandedPath of seedExpandedPaths) {
+      if (!expandedPath.startsWith(prefix)) continue;
+      const end = expandedPath.indexOf(']', prefix.length);
+      if (end < 0) continue;
+      const rawIndex = expandedPath.slice(prefix.length, end);
+      if (!/^\d+$/.test(rawIndex)) continue;
+      maxIndex = Math.max(maxIndex, Number(rawIndex));
+    }
+  } else {
+    const keys = Object.keys((value ?? {}) as Record<string, unknown>);
+    if (keys.length > CHILDREN_CHUNK_SIZE) {
+      for (let index = 0; index < keys.length; index += 1) {
+        const childPath = treeChildPath(path, keys[index]!, false);
+        const childObjectPrefix = `${childPath}.`;
+        const childArrayPrefix = `${childPath}[`;
+        if (
+          seedExpandedPaths.some(
+            (expandedPath) =>
+              expandedPath === childPath ||
+              expandedPath.startsWith(childObjectPrefix) ||
+              expandedPath.startsWith(childArrayPrefix),
+          )
+        ) {
+          maxIndex = index;
+        }
+      }
+    }
+  }
+
+  return Math.max(CHILDREN_CHUNK_SIZE, maxIndex + 1);
+}
+
 type ArrayAlignment = Array<{
   oldIndex: number | null;
   newIndex: number | null;
@@ -846,20 +902,35 @@ function InlineImagePreview({
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const [errored, setErrored] = useState(false);
   const url = bungieAssetUrl(path);
-  const isScreenshot = /screenshot|banner|pgcr/i.test(path);
   const isInteger = imageScaling === 'integer';
+  const looksLikeScreenshot = /screenshot|banner|pgcr/i.test(path);
+  // Only compact square-ish icons get the small frame. Screenshots, emblem
+  // banners, and other wide assets keep their natural aspect ratio.
+  const isWide =
+    looksLikeScreenshot || (dims !== null && (dims.w > 128 || dims.h > 128));
+  const imageStyle =
+    isInteger
+      ? isWide || dims === null
+        ? { imageRendering: 'pixelated' as const }
+        : {
+            imageRendering: 'pixelated' as const,
+            width: dims.w,
+            height: dims.h,
+            maxWidth: 'none',
+            maxHeight: 'none',
+          }
+      : undefined;
 
   if (errored) {
     return null;
   }
 
-  const iconSize = dims ? (dims.w === 96 ? 96 : dims.w) : 96;
-
   return (
     <div className={styles.imagePreview}>
       <button
         type="button"
-        className={isScreenshot ? styles.screenshotBtn : styles.iconPreviewBtn}
+        className={isWide ? styles.screenshotBtn : styles.iconPreviewBtn}
+        data-preview-size={isWide ? 'wide' : 'icon'}
         onClick={() => onOpenLightbox(url, path)}
         title="Open full-size image"
         aria-label={`Open image ${path}`}
@@ -870,16 +941,8 @@ function InlineImagePreview({
           alt=""
           loading="lazy"
           decoding="async"
-          className={isScreenshot ? styles.screenshotImg : styles.iconImg}
-          style={
-            isInteger
-              ? {
-                  imageRendering: 'pixelated',
-                  width: isScreenshot ? undefined : iconSize,
-                  height: isScreenshot ? undefined : iconSize,
-                }
-              : undefined
-          }
+          className={isWide ? styles.screenshotImg : styles.iconImg}
+          style={imageStyle}
           data-scaling={imageScaling}
           onLoad={(e) => {
             const img = e.currentTarget;
@@ -963,12 +1026,13 @@ interface NodeProps {
   ancestorMatched?: boolean;
   activeMatchPath: string | null;
   expandedByFind: ReadonlySet<string>;
-  expandGeneration: { mode: 'default' | 'expand' | 'collapse'; seq: number };
+  expandGeneration: { mode: JsonExpandMode; seq: number };
   filterCache: FilterCache;
   diffMode: boolean;
   fullMode: boolean;
   diffNodes: ReadonlyMap<string, JsonNodeDiff> | null;
   revealedContextPaths: ReadonlySet<string>;
+  seedExpandedPaths: readonly string[];
   expansionStore: ExpansionStore;
   onTogglePath: (path: string, nextOpen: boolean) => void;
   onToggleContextPath: (path: string) => void;
@@ -1174,6 +1238,7 @@ const JsonNode = memo(function JsonNode({
   fullMode,
   diffNodes,
   revealedContextPaths,
+  seedExpandedPaths,
   expansionStore,
   onTogglePath,
   onToggleContextPath,
@@ -1194,7 +1259,6 @@ const JsonNode = memo(function JsonNode({
     () => expansionStore.getSnapshot(path),
     () => expansionStore.getSnapshot(path),
   );
-  const [childLimit, setChildLimit] = useState(CHILDREN_CHUNK_SIZE);
   const selfKeyMatches = filterLower.length > 0 && nodeKey.toLowerCase().includes(filterLower);
   const selfMatches =
     searchMode === 'filter' &&
@@ -1213,6 +1277,9 @@ const JsonNode = memo(function JsonNode({
 
   const isObject = typeof value === 'object' && value !== null;
   const isArray = Array.isArray(value);
+  const [childLimit, setChildLimit] = useState(() =>
+    restoredChildLimit(value, path, isArray, seedExpandedPaths),
+  );
   const hasDescendantMatch =
     searchMode === 'filter' &&
     filterLower.length > 0 &&
@@ -1727,6 +1794,7 @@ const JsonNode = memo(function JsonNode({
                   fullMode={fullMode}
                   diffNodes={diffNodes}
                   revealedContextPaths={revealedContextPaths}
+                  seedExpandedPaths={seedExpandedPaths}
                   expansionStore={expansionStore}
                   onTogglePath={onTogglePath}
                   onToggleContextPath={onToggleContextPath}
@@ -2179,6 +2247,8 @@ export const JsonTree = memo(function JsonTree({
   onFilterChange,
   initialExpanded,
   onExpandedChange,
+  initialExpandMode,
+  onExpandModeChange,
   imageScaling = 'sharp',
   embedded = false,
   hideSearch = false,
@@ -2187,19 +2257,23 @@ export const JsonTree = memo(function JsonTree({
   const [filter, setFilter] = useState(initialFilter ?? '');
   const [searchMode, setSearchMode] = useState<'filter' | 'find'>('filter');
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
-  const [fullMode, setFullMode] = useState(false);
+  const [fullMode, setFullMode] = useState(initialExpandMode === 'expand');
   const [revealedContextPaths, setRevealedContextPaths] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const [selectedActionPath, setSelectedActionPath] = useState<string | null>(null);
   const [expandGeneration, setExpandGeneration] = useState<{
-    mode: 'default' | 'expand' | 'collapse';
+    mode: JsonExpandMode;
     seq: number;
-  }>({ mode: 'default', seq: 0 });
+  }>(() => ({ mode: initialExpandMode ?? 'default', seq: 0 }));
   const [lightbox, setLightbox] = useState<{ url: string; path: string } | null>(null);
   const compactToolbar = useCompactToolbar();
   const treeRef = useRef<HTMLDivElement>(null);
   const expansionStore = useMemo(() => createExpansionStore(initialExpanded ?? {}), []);
+  const seedExpandedPaths = useMemo(
+    () => Object.keys(initialExpanded ?? {}),
+    [],
+  );
   const diffTree = useMemo(() => {
     if (diffBefore === undefined) return null;
     const beforeRecord =
@@ -2220,13 +2294,15 @@ export const JsonTree = memo(function JsonTree({
   const onNavigateRefRef = useRef(onNavigateRef);
   const onCopyRef = useRef(onCopy);
   const onExpandedChangeRef = useRef(onExpandedChange);
+  const onExpandModeChangeRef = useRef(onExpandModeChange);
 
   useEffect(() => {
     onFilterChangeRef.current = onFilterChange;
     onNavigateRefRef.current = onNavigateRef;
     onCopyRef.current = onCopy;
     onExpandedChangeRef.current = onExpandedChange;
-  }, [onCopy, onExpandedChange, onFilterChange, onNavigateRef]);
+    onExpandModeChangeRef.current = onExpandModeChange;
+  }, [onCopy, onExpandedChange, onExpandModeChange, onFilterChange, onNavigateRef]);
 
   // Filter persistence into Zustand history is debounced; the input itself
   // updates synchronously so typing never waits on the store cascade.
@@ -2332,15 +2408,27 @@ export const JsonTree = memo(function JsonTree({
     return () => document.removeEventListener('pointerdown', dismissOutside);
   }, [selectedActionPath]);
 
+  const lastDataRef = useRef({ data, diffBefore });
   useEffect(() => {
+    // The initial commit must keep any restored Expand all mode. Only reset
+    // the diff context when the actual snapshot identity changes (for example
+    // a Lite payload upgrading to its full definition).
+    if (
+      Object.is(lastDataRef.current.data, data) &&
+      Object.is(lastDataRef.current.diffBefore, diffBefore)
+    ) {
+      return;
+    }
+    lastDataRef.current = { data, diffBefore };
     setFullMode(false);
     setRevealedContextPaths(new Set());
   }, [data, diffBefore]);
 
   const resetExpansion = useCallback(
-    (mode: 'default' | 'expand' | 'collapse'): void => {
+    (mode: JsonExpandMode): void => {
       const next = expansionStore.reset();
       onExpandedChangeRef.current?.(next);
+      onExpandModeChangeRef.current?.(mode);
       setExpandGeneration((prev) => ({ mode, seq: prev.seq + 1 }));
     },
     [expansionStore],
@@ -2841,6 +2929,7 @@ export const JsonTree = memo(function JsonTree({
                 fullMode={fullMode}
                 diffNodes={diffNodes}
                 revealedContextPaths={revealedContextPaths}
+                seedExpandedPaths={seedExpandedPaths}
                 expansionStore={expansionStore}
                 onTogglePath={handleTogglePath}
                 onToggleContextPath={toggleContextPath}

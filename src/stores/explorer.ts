@@ -28,6 +28,13 @@ export interface AppNotice {
 export type NoticeInput = Omit<AppNotice, 'id'> & { id?: string };
 
 /**
+ * Toolbar-wide expansion state for the Formatted JSON tree. `expand` and
+ * `collapse` are sticky modes: they apply to every node (and disable array
+ * chunking for `expand`) until the next manual toggle overrides a path.
+ */
+export type JsonExpandMode = 'default' | 'expand' | 'collapse';
+
+/**
  * One point in a tab's back/forward history timeline, preserving both display
  * identity and view state (active sub-tab, scroll positions, JSON filter &
  * expanded nodes).
@@ -44,6 +51,8 @@ export interface TabHistoryEntry {
   scrollByTab: Partial<Record<InspectorTab, number>>;
   jsonFilter?: string;
   jsonExpanded?: Record<string, boolean>;
+  /** Persisted Expand all / Collapse all toolbar mode. */
+  jsonExpandMode?: JsonExpandMode;
 }
 
 export interface InspectorSession {
@@ -137,6 +146,7 @@ export interface ExplorerState {
   saveEntryJsonState: (patch: {
     jsonFilter?: string;
     jsonExpanded?: Record<string, boolean>;
+    jsonExpandMode?: JsonExpandMode;
   }) => void;
   updateEntryMeta: (
     table: string,
@@ -844,6 +854,9 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
                 ...(patch.jsonFilter !== undefined ? { jsonFilter: patch.jsonFilter } : {}),
                 ...(patch.jsonExpanded !== undefined
                   ? { jsonExpanded: patch.jsonExpanded }
+                  : {}),
+                ...(patch.jsonExpandMode !== undefined
+                  ? { jsonExpandMode: patch.jsonExpandMode }
                   : {}),
               }
             : item,

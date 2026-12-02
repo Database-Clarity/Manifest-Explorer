@@ -30,6 +30,7 @@ import {
 import { getFriendlyTableName, getShortTableName } from '../../manifest/tables';
 import type { DefinitionRef, DefinitionDetailPayload } from '../../types/manifest';
 import { useSettingsStore } from '../../stores/settings';
+import type { JsonExpandMode } from '../../stores/explorer';
 import {
   createHistoryOverviewWorkspace,
   useHistoryWorkspaceStore,
@@ -74,6 +75,14 @@ export interface ManifestHistoryPageProps {
 
 type ChangeKind = keyof ReleaseTableChanges;
 type ChangedEntry = HistoryWorkspaceEntry;
+
+/** Per-workspace-tab Formatted JSON state, kept alive while a tab is closed. */
+interface EntryJsonState {
+  expanded: Record<string, boolean>;
+  expandMode: JsonExpandMode;
+}
+
+const EMPTY_ENTRY_JSON_STATE: EntryJsonState = { expanded: {}, expandMode: 'default' };
 
 const CHANGE_KINDS: ReadonlyArray<{ value: ChangeKind | 'all'; label: string }> = [
   { value: 'all', label: 'All' },
@@ -693,12 +702,16 @@ const ReleaseOverview = memo(function ReleaseOverview({
   );
 });
 
-const EntryDiffPanel = memo(function EntryDiffPanel({
+export const EntryDiffPanel = memo(function EntryDiffPanel({
   entry,
   onNavigateExplorer,
+  initialJsonState,
+  onJsonStateChange,
 }: {
   entry: ChangedEntry;
   onNavigateExplorer: (table: string, hash: number) => void;
+  initialJsonState?: EntryJsonState;
+  onJsonStateChange: (key: string, patch: Partial<EntryJsonState>) => void;
 }): ReactNode {
   const mode = useSettingsStore((state) => state.historyEntryViewMode);
   const setDiffLayout = useSettingsStore((state) => state.setHistoryDiffLayout);
@@ -707,7 +720,29 @@ const EntryDiffPanel = memo(function EntryDiffPanel({
   const [revisions, setRevisions] = useState<ItemRevision[]>([]);
   const [loading, setLoading] = useState(true);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [jsonExpanded, setJsonExpanded] = useState<Record<string, boolean>>(
+    () => initialJsonState?.expanded ?? {},
+  );
+  const [jsonExpandMode, setJsonExpandMode] = useState<JsonExpandMode>(
+    () => initialJsonState?.expandMode ?? 'default',
+  );
   const imageScaling = useSettingsStore((state) => state.imageScaling);
+
+  const handleJsonExpandedChange = useCallback(
+    (next: Record<string, boolean>) => {
+      setJsonExpanded(next);
+      onJsonStateChange(entry.key, { expanded: next });
+    },
+    [entry.key, onJsonStateChange],
+  );
+
+  const handleJsonExpandModeChange = useCallback(
+    (next: JsonExpandMode) => {
+      setJsonExpandMode(next);
+      onJsonStateChange(entry.key, { expandMode: next });
+    },
+    [entry.key, onJsonStateChange],
+  );
 
   useEffect(() => {
     let active = true;
@@ -870,11 +905,16 @@ const EntryDiffPanel = memo(function EntryDiffPanel({
       ) : mode === 'formatted' ? (
         <div className={styles.entryContent}>
           <JsonTree
+            key={`${entry.key}:${entry.versionIndex}`}
             data={treeData}
             resolvedRefs={resolvedRefs}
             onNavigateRef={handleNavigateRef}
             onCopy={(text) => copyText(text)}
             imageScaling={imageScaling}
+            initialExpanded={jsonExpanded}
+            onExpandedChange={handleJsonExpandedChange}
+            initialExpandMode={jsonExpandMode}
+            onExpandModeChange={handleJsonExpandModeChange}
             embedded
             diffBefore={snapshots.before}
             hideSearch
@@ -1045,6 +1085,20 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
   const overviewPaneRef = useRef<HTMLElement | null>(null);
   const resizeStartRef = useRef<{ x: number; width: number } | null>(null);
   const previousMobileInspectorOpenRef = useRef(false);
+  // Keyed by workspace tab key so closing and reopening a tab (or flipping it
+  // between Diff and Formatted) restores the tree's expansion state.
+  const entryJsonStatesRef = useRef<Map<string, EntryJsonState>>(new Map());
+  const getEntryJsonState = useCallback(
+    (key: string): EntryJsonState | undefined => entryJsonStatesRef.current.get(key),
+    [],
+  );
+  const saveEntryJsonState = useCallback(
+    (key: string, patch: Partial<EntryJsonState>): void => {
+      const current = entryJsonStatesRef.current.get(key) ?? EMPTY_ENTRY_JSON_STATE;
+      entryJsonStatesRef.current.set(key, { ...current, ...patch });
+    },
+    [],
+  );
 
   const versions = useMemo(
     () => [...(index?.versions ?? [])].sort((a, b) => b.i - a.i),
@@ -1531,7 +1585,12 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
                   key={entry.key}
                   role="tabpanel"
                 >
-                  <EntryDiffPanel entry={entry} onNavigateExplorer={onNavigateExplorer} />
+                  <EntryDiffPanel
+                    entry={entry}
+                    onNavigateExplorer={onNavigateExplorer}
+                    initialJsonState={getEntryJsonState(entry.key)}
+                    onJsonStateChange={saveEntryJsonState}
+                  />
                 </div>
               ))}
             </div>

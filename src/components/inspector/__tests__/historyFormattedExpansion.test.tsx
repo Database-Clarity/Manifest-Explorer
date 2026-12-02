@@ -1,0 +1,283 @@
+/** @vitest-environment jsdom */
+
+import {
+  act,
+  createElement,
+  useCallback,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { EntryDiffPanel } from '../../history/ManifestHistoryPage';
+import { useSettingsStore } from '../../../stores/settings';
+import type { JsonExpandMode } from '../../../stores/explorer';
+
+const { mockGetDefinition, mockFetchItemHistory } = vi.hoisted(() => {
+  const storage = new Map<string, string>();
+  const localStorageMock = {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      storage.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      storage.delete(key);
+    },
+    clear: () => storage.clear(),
+    key: (index: number) => Array.from(storage.keys())[index] ?? null,
+    get length() {
+      return storage.size;
+    },
+  };
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: localStorageMock,
+  });
+  Object.defineProperty(window, 'localStorage', {
+    configurable: true,
+    value: localStorageMock,
+  });
+  return {
+    mockGetDefinition: vi.fn(),
+    mockFetchItemHistory: vi.fn(),
+  };
+});
+
+vi.mock('../../../manifest/client', () => ({
+  getDefinition: mockGetDefinition,
+}));
+
+vi.mock('../../../manifest/history', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../manifest/history')>();
+  return {
+    ...actual,
+    fetchItemHistory: mockFetchItemHistory,
+  };
+});
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+type HistoryEntry = React.ComponentProps<typeof EntryDiffPanel>['entry'];
+type HistoryJsonState = Parameters<
+  React.ComponentProps<typeof EntryDiffPanel>['onJsonStateChange']
+>[1];
+
+interface MountedView {
+  host: HTMLDivElement;
+  root: Root;
+}
+
+const mounted: MountedView[] = [];
+
+function mount(node: ReactNode): HTMLDivElement {
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  mounted.push({ host, root });
+  act(() => root.render(node));
+  return host;
+}
+
+async function settle(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function clickButton(host: HTMLElement, label: string): HTMLButtonElement {
+  const button = Array.from(host.querySelectorAll('button')).find(
+    (candidate) =>
+      candidate.textContent?.trim() === label ||
+      candidate.getAttribute('aria-label') === label,
+  );
+  if (!button) throw new Error(`Could not find button ${label}`);
+  act(() => button.click());
+  return button;
+}
+
+function row(host: HTMLElement, path: string): HTMLElement | null {
+  return host.querySelector<HTMLElement>(`[data-json-row-path="${path}"]`);
+}
+
+function toggleRow(host: HTMLElement, path: string): void {
+  const target = row(host, path);
+  if (!target) throw new Error(`Could not find JSON row ${path}`);
+  const toggle = target.querySelector('button');
+  if (!toggle) throw new Error(`Could not find JSON toggle for ${path}`);
+  act(() => toggle.click());
+}
+
+function entry(hash: number, name: string): HistoryEntry {
+  return {
+    key: `DestinyInventoryItemDefinition:${hash}:m`,
+    table: 'DestinyInventoryItemDefinition',
+    hash,
+    name,
+    subtitle: 'Weapon',
+    icon: '',
+    tierType: 5,
+    kind: 'm',
+    versionIndex: 5,
+    date: '2026-01-01',
+    version: '1.0',
+  };
+}
+
+const entryA = entry(101, 'History A');
+const entryB = entry(202, 'History B');
+
+function historyState(expanded: Record<string, boolean>, expandMode: JsonExpandMode) {
+  return { expanded, expandMode };
+}
+
+beforeEach(() => {
+  mockGetDefinition.mockImplementation(async (table: string, hash: number) => ({
+    table,
+    hash,
+    data: {
+      payload: { nested: { value: 'after' } },
+      other: { leaf: 'unchanged context' },
+    },
+    coTables: [],
+    resolvedRefs: {},
+  }));
+  mockFetchItemHistory.mockResolvedValue({
+    available: true,
+    versions: [],
+    revisions: [
+      {
+        v: 5,
+        k: 'm',
+        d: [[0, '/payload/nested/value', 'before', 'after']],
+      },
+    ],
+  });
+  useSettingsStore.setState({
+    historyEntryViewMode: 'formatted',
+    historyDiffLayout: 'split',
+    imageScaling: 'sharp',
+  });
+});
+
+afterEach(() => {
+  act(() => {
+    for (const view of mounted.splice(0)) view.root.unmount();
+  });
+  document.body.replaceChildren();
+  vi.clearAllMocks();
+});
+
+describe('/history Formatted JSON expansion persistence', () => {
+  it('restores manual overrides and Expand all mode across Diff/Formatted switches', async () => {
+    const onJsonStateChange = vi.fn();
+    const host = mount(
+      createElement(EntryDiffPanel, {
+        entry: entryA,
+        onNavigateExplorer: vi.fn(),
+        onJsonStateChange,
+      }),
+    );
+    await settle();
+
+    expect(row(host, 'payload.nested.value')).not.toBeNull();
+
+    toggleRow(host, 'payload');
+    expect(row(host, 'payload.nested.value')).toBeNull();
+
+    act(() => useSettingsStore.setState({ historyEntryViewMode: 'diff' }));
+    expect(host.querySelector('[data-json-row-path]')).toBeNull();
+
+    act(() => useSettingsStore.setState({ historyEntryViewMode: 'formatted' }));
+    expect(row(host, 'payload.nested.value')).toBeNull();
+
+    clickButton(host, 'Expand all');
+    expect(row(host, 'payload.nested.value')).not.toBeNull();
+    expect(row(host, 'other.leaf')).not.toBeNull();
+    expect(host.textContent).toContain('Collapse unchanged');
+
+    act(() => useSettingsStore.setState({ historyEntryViewMode: 'diff' }));
+    act(() => useSettingsStore.setState({ historyEntryViewMode: 'formatted' }));
+
+    expect(row(host, 'other.leaf')).not.toBeNull();
+    expect(host.textContent).toContain('Collapse unchanged');
+
+    // A manual collapse after Expand all remains a per-path override.
+    toggleRow(host, 'payload');
+    expect(row(host, 'payload.nested.value')).toBeNull();
+
+    act(() => useSettingsStore.setState({ historyEntryViewMode: 'diff' }));
+    act(() => useSettingsStore.setState({ historyEntryViewMode: 'formatted' }));
+
+    expect(row(host, 'payload.nested.value')).toBeNull();
+    expect(row(host, 'other.leaf')).not.toBeNull();
+    expect(onJsonStateChange).toHaveBeenCalled();
+  });
+
+  it('restores per-tab state when a history entry panel remounts', async () => {
+    const states = new Map<string, { expanded: Record<string, boolean>; expandMode: JsonExpandMode }>();
+
+    function HistoryTabsHarness(): ReactNode {
+      const [active, setActive] = useState<'a' | 'b'>('a');
+      const statesRef = useRef(states);
+      const saveState = useCallback(
+        (key: string, patch: HistoryJsonState) => {
+          const current = statesRef.current.get(key) ?? historyState({}, 'default');
+          statesRef.current.set(key, { ...current, ...patch });
+        },
+        [],
+      );
+      const activeEntry = active === 'a' ? entryA : entryB;
+      const activeState = statesRef.current.get(activeEntry.key);
+
+      return createElement(
+        'div',
+        null,
+        createElement(
+          'button',
+          { type: 'button', onClick: () => setActive('a') },
+          'Tab A',
+        ),
+        createElement(
+          'button',
+          { type: 'button', onClick: () => setActive('b') },
+          'Tab B',
+        ),
+        createElement(EntryDiffPanel, {
+          key: active,
+          entry: activeEntry,
+          onNavigateExplorer: vi.fn(),
+          initialJsonState: activeState,
+          onJsonStateChange: saveState,
+        }),
+      );
+    }
+
+    const host = mount(createElement(HistoryTabsHarness));
+    await settle();
+
+    toggleRow(host, 'payload');
+    expect(row(host, 'payload.nested.value')).toBeNull();
+
+    clickButton(host, 'Tab B');
+    await settle();
+    expect(row(host, 'payload.nested.value')).not.toBeNull();
+
+    clickButton(host, 'Tab A');
+    await settle();
+    expect(row(host, 'payload.nested.value')).toBeNull();
+
+    clickButton(host, 'Expand all');
+    expect(row(host, 'other.leaf')).not.toBeNull();
+
+    clickButton(host, 'Tab B');
+    await settle();
+    clickButton(host, 'Tab A');
+    await settle();
+
+    expect(row(host, 'other.leaf')).not.toBeNull();
+    expect(host.textContent).toContain('Collapse unchanged');
+  });
+});

@@ -1167,8 +1167,9 @@ export function App(): ReactNode {
 
     const key = cacheKey(currentRef.table, currentRef.hash);
     const cached = detailCache.get(key);
+    const cachedRefs = referencesCache.get(key);
     setDetailError(null);
-    setReferences(null);
+    setReferences(cachedRefs ? cachedRefs.data : null);
     setReferencesLoading(false);
 
     if (cached) {
@@ -1377,14 +1378,15 @@ export function App(): ReactNode {
       setReferencesLoading(false);
       return;
     }
+
+    const key = cacheKey(currentRef.table, currentRef.hash);
+    const cached = referencesCache.get(key);
     if (activeTab !== 'references') {
-      setReferences(null);
+      setReferences(cached ? cached.data : null);
       setReferencesLoading(false);
       return;
     }
 
-    const key = cacheKey(currentRef.table, currentRef.hash);
-    const cached = referencesCache.get(key);
     if (cached) {
       setReferences(cached.data);
       setReferencesLoading(false);

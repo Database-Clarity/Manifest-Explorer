@@ -10,6 +10,7 @@ import { DiffTab } from '../DiffTab';
 import { JsonDiffView } from '../JsonDiffView';
 import { JsonTree } from '../JsonTree';
 import { OverviewTab } from '../OverviewTab';
+import { ReferencesTab } from '../ReferencesTab';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -82,6 +83,14 @@ function rowCount(host: HTMLElement): number {
   return host.querySelectorAll('[data-json-row-path]').length;
 }
 
+function typeQuery(input: HTMLInputElement, query: string): void {
+  const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  act(() => {
+    setValue.call(input, query);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
 afterEach(() => {
   act(() => {
     for (const view of mounted.splice(0)) view.root.unmount();
@@ -97,6 +106,111 @@ afterEach(() => {
 });
 
 describe('Inspector JSON controls', () => {
+  it.each(['Collapse', 'manual collapse'])('reveals Filter matches after %s and restores saved expansion', (mode) => {
+    const saveExpansion = vi.fn();
+    const saveMode = vi.fn();
+    const deep = { suppressExpirationWhenObjectivesComplete: true };
+    const branch = Array.from({ length: 10 }).reduce<Record<string, unknown>>(
+      (child, _, index) => ({ [`level${index}`]: child }), deep,
+    );
+    const host = mount(treeProps({ inventory: branch }, undefined, {
+      onExpandedChange: saveExpansion,
+      onExpandModeChange: saveMode,
+    }));
+    const inventory = host.querySelector<HTMLElement>('[data-json-row-path="inventory"]')!;
+    const toggle = inventory.querySelector('button')!;
+    if (mode === 'Collapse') clickButton(host, 'Collapse');
+    else act(() => toggle.click());
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    saveExpansion.mockClear();
+    saveMode.mockClear();
+
+    const input = host.querySelector('input')!;
+    const matchingField = '[data-json-row-path$=".suppressExpirationWhenObjectivesComplete"]';
+    typeQuery(input, 'suppressExpirationWhenObjectivesComplete');
+    expect(host.querySelector(matchingField)).not.toBeNull();
+    act(() => toggle.click());
+    expect(host.querySelector(matchingField)).toBeNull();
+    expect(inventory.textContent).toContain('Matches hidden');
+    act(() => toggle.click());
+    expect(host.querySelector(matchingField)).not.toBeNull();
+    typeQuery(input, '');
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(inventory.textContent).not.toContain('Matches hidden');
+    expect(saveExpansion).not.toHaveBeenCalled();
+    expect(saveMode).not.toHaveBeenCalled();
+  });
+
+  it.each(['Filter', 'Find'])('owns the first two Escapes from the %s toolbar', (mode) => {
+    const host = mount(treeProps({ displayProperties: { name: 'Sunshot' } }));
+    clickButton(host, mode);
+    const input = host.querySelector('input')!;
+    const tree = host.querySelector('[role="tree"]');
+    const bubbled = vi.fn();
+    document.addEventListener('keydown', bubbled);
+    try {
+      act(() => input.focus());
+      expect(input.closest('[data-escape-owner="true"]')).not.toBeNull();
+      typeQuery(input, 'Sunshot');
+      const escape = () => act(() => document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      ));
+      escape();
+      expect(input.value).toBe('');
+      expect(document.activeElement).toBe(input);
+      act(() => input.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', repeat: true, bubbles: true, cancelable: true }),
+      ));
+      expect(document.activeElement).toBe(input);
+      escape();
+      expect(document.activeElement).toBe(tree);
+      expect(input.closest('[data-escape-owner="true"]')).toBeNull();
+      expect(bubbled).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener('keydown', bubbled);
+    }
+  });
+
+  it('clears a populated inspector filter from elsewhere while leaving an open dialog in charge', () => {
+    const host = mount(createElement('div', null,
+      createElement('button', null, 'Inspector control'),
+      createElement('div', { 'data-inspector-panel-active': 'true' },
+        treeProps({ name: 'Sunshot' }, undefined, { initialFilter: 'Sunshot' }),
+      ),
+    ));
+    const input = host.querySelector('input')!;
+    const control = host.querySelector('button')!;
+    const dialog = document.createElement('div');
+    dialog.setAttribute('role', 'dialog');
+    document.body.append(dialog);
+    const escape = () => act(() => control.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    ));
+    act(() => control.focus());
+    escape();
+    expect(input.value).toBe('Sunshot');
+    dialog.remove();
+    escape();
+    expect(input.value).toBe('');
+    expect(document.activeElement).toBe(input);
+  });
+
+  it('copies the same scalar or JSON container from either row action', () => {
+    const onCopy = vi.fn();
+    const host = mount(treeProps({ displayProperties: { name: 'Sunshot' } }, undefined, { onCopy }));
+    for (const [path, title, expected] of [
+      ['displayProperties.name', 'Copy value', 'Sunshot'],
+      ['displayProperties', 'Copy displayProperties JSON', JSON.stringify({ name: 'Sunshot' }, null, 2)],
+    ]) {
+      const row = host.querySelector<HTMLElement>(`[data-json-row-path="${path}"]`)!;
+      act(() => row.querySelector<HTMLButtonElement>(`[title="${title}"]`)!.click());
+      expect(onCopy.mock.lastCall?.[0]).toBe(expected);
+      act(() => row.click());
+      clickButton(host.querySelector<HTMLElement>(`[data-row-actions-for="${path}"]`)!, 'Copy value');
+      expect(onCopy.mock.lastCall?.[0]).toBe(expected);
+    }
+  });
+
   it('reveals exact Find matches past a chunk without changing saved collapse overrides', () => {
     const saveExpansion = vi.fn();
     const host = mount(treeProps({
@@ -479,6 +593,48 @@ describe('Overview navigation', () => {
     };
   }
 
+  it('reveals a socket description in place and keeps definition navigation explicit', () => {
+    const onNavigateRef = vi.fn();
+    const detail: DefinitionDetailPayload = {
+      table: 'DestinyInventoryItemDefinition',
+      hash: 1,
+      data: {},
+      coTables: [],
+      resolvedRefs: {},
+      overview: {
+        socketCategories: [{
+          categoryHash: 1,
+          name: 'Intrinsic',
+          sockets: [{
+            socketIndex: 0,
+            socketTypeName: 'Intrinsic',
+            plugs: [{
+              hash: 2,
+              name: 'Sunburn',
+              itemTypeDisplayName: '',
+              description: 'This weapon fires explosive rounds.',
+            }],
+          }],
+        }],
+      },
+    };
+    const host = mount(createElement(OverviewTab, overviewProps(detail, onNavigateRef)));
+    const toggle = clickButton(host, /^Sunburn/);
+    const description = document.getElementById(toggle.getAttribute('aria-controls')!);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(description?.hidden).toBe(false);
+    expect(description?.textContent).toContain('explosive rounds');
+    expect(onNavigateRef).not.toHaveBeenCalled();
+    act(() => toggle.click());
+    expect(description?.hidden).toBe(true);
+    const open = host.querySelector<HTMLButtonElement>('[aria-label="Open Sunburn definition"]')!;
+    act(() => open.click());
+    expect(onNavigateRef).toHaveBeenCalledWith(
+      expect.objectContaining({ table: 'DestinyInventoryItemDefinition', hash: 2 }),
+      false,
+    );
+  });
+
   it('opens both reusable and randomized PlugSets from every socket and expands all socket pools', () => {
     const onNavigateRef = vi.fn();
     const plugs = Array.from({ length: 22 }, (_, index) => ({
@@ -596,6 +752,50 @@ describe('Overview navigation', () => {
         icon: '/icons/plug-0.png',
       },
       false,
+    );
+  });
+});
+
+describe('Reference path filtering', () => {
+  it('uses the first matching path for the subtitle, picker focus, and jump', async () => {
+    const table = 'DestinyInventoryItemDefinition';
+    const matchingPath = 'defaultDamageTypeHash';
+    const onJumpToPath = vi.fn();
+    const host = mount(createElement(ReferencesTab, {
+      scopeKey: 'DamageType:1',
+      response: {
+        references: Array.from({ length: 41 }, (_, index) => ({
+          sourceTable: table,
+          sourceHash: index + 10,
+          sourceName: index === 0 ? 'Sunshot' : `Weapon ${index}`,
+          sourceSubtitle: '',
+          paths: index === 0 ? ['damageTypeHashes[0]', matchingPath, 'other[0]'] : ['damageTypeHashes[0]'],
+        })),
+        scannedTables: [table],
+        unloadedPriorityTables: [],
+        durationMs: 1,
+      },
+      loading: false,
+      onNavigateRef: vi.fn(),
+      onJumpToPath,
+      onLoadPriorityTable: vi.fn(),
+    }));
+    typeQuery(host.querySelector('input')!, matchingPath);
+    const rowToggle = host.querySelector<HTMLButtonElement>('[aria-label="Jump to field in Sunshot"]')!;
+    expect(rowToggle.previousElementSibling?.textContent).toContain(matchingPath);
+    await act(async () => {
+      rowToggle.click();
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+    const picker = document.querySelector('[aria-label="Matching fields in Sunshot"]')!;
+    const paths = Array.from(picker.querySelectorAll('button'));
+    expect(paths.map((button) => button.textContent)).toEqual([matchingPath, 'damageTypeHashes[0]', 'other[0]']);
+    expect(document.activeElement).toBe(paths[0]);
+    act(() => paths[0]!.click());
+    expect(onJumpToPath).toHaveBeenCalledWith(
+      expect.objectContaining({ table, hash: 10 }), matchingPath, false,
     );
   });
 });

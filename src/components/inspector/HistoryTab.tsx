@@ -13,6 +13,7 @@ import {
   type ResolvedItemRevision,
   type RevisionSnapshotPair,
 } from '../../manifest/history';
+import { getShortTableName } from '../../manifest/tables';
 import { JsonDiffView } from './JsonDiffView';
 import { JsonTree } from './JsonTree';
 import { Skeleton } from '../../ui/Skeleton';
@@ -34,6 +35,7 @@ type RevisionMode = 'diff' | 'formatted';
 type CompareMode = 'diff' | 'formatted';
 type SnapshotPairLookup = (version: number) => RevisionSnapshotPair;
 const CURRENT_VERSION = 'current';
+const WAITING_FOR_FULL_DEFINITION = 'Waiting for the full definition to load…';
 
 const REVISION_MODES: ReadonlyArray<{ value: RevisionMode; label: string }> = [
   { value: 'diff', label: 'Diff' },
@@ -74,6 +76,10 @@ export interface HistoryTabProps {
   imageScaling: ImageScalingMode;
   onNavigateRef: (ref: DefinitionRef, inNewTab?: boolean) => void;
   onCopy: (text: string, label: string) => void;
+  /** True while `currentData` is still a Lite fallback waiting for the full definition. */
+  isLite?: boolean;
+  /** Navigate directly to a release in `/history`, optionally focusing this item. */
+  onOpenHistoryRelease?: (versionIndex: number, table: string, hash: number) => void;
 }
 
 function formatDate(date: string, includeDay = true): string {
@@ -209,6 +215,9 @@ const RevisionCard = memo(function RevisionCard({
   onNavigateRef,
   onCopy,
   getSnapshotPair,
+  isLite,
+  filenameStem,
+  onOpenRelease,
 }: {
   revision: ResolvedItemRevision;
   expanded: boolean;
@@ -220,14 +229,17 @@ const RevisionCard = memo(function RevisionCard({
   onCopy: (text: string, label: string) => void;
   /** Cached reconstruction pair for this tab's `(table, hash, currentData)` scope. */
   getSnapshotPair: SnapshotPairLookup;
+  isLite: boolean;
+  filenameStem: string;
+  onOpenRelease: (version: number) => void;
 }): ReactNode {
   const [mode, setMode] = useState<RevisionMode>('diff');
   // One reconstruction walk produces both sides of this revision, and the tab
   // caches both versions, so flipping modes or revisiting stays O(1).
   const { before, after } = useMemo(() => {
-    if (!expanded) return { before: null, after: null };
+    if (!expanded || isLite) return { before: null, after: null };
     return getSnapshotPair(revision.v);
-  }, [expanded, getSnapshotPair, revision.v]);
+  }, [expanded, getSnapshotPair, isLite, revision.v]);
   const versionLabel = revision.version.version ?? revision.version.id;
   const releaseName = resolveManifestReleaseName(revision.version.date);
   const patchNote = resolveManifestPatchNote(revision.version.date);
@@ -295,22 +307,37 @@ const RevisionCard = memo(function RevisionCard({
             <ExternalLinkIcon size={12} />
           </a>
         )}
+        <a
+          className={styles.historyPatchNotesLink}
+          href={`/history/${revision.v}`}
+          title={`View the ${formatDate(revision.version.date)} release`}
+          onClick={(event) => {
+            if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            onOpenRelease(revision.v);
+          }}
+        >
+          View release
+        </a>
       </div>
       {expanded && (
         <div className={styles.historyCardBody}>
-          {revision.t !== undefined && revision.t > (revision.d?.length ?? 0) && (
+          {!isLite && revision.t !== undefined && revision.t > (revision.d?.length ?? 0) && (
             <div className={styles.historyCardToolbar}>
               <p className={styles.historyDiffNote}>
                 Showing first {revision.d?.length ?? 0} of {revision.t} recorded changes
               </p>
             </div>
           )}
-          {mode === 'diff' ? (
+          {isLite ? (
+            <p className={styles.historyDiffNote} role="status">{WAITING_FOR_FULL_DEFINITION}</p>
+          ) : mode === 'diff' ? (
             <JsonDiffView
               before={before}
               after={after}
               filter={filter}
               onCopy={onCopy}
+              downloadFilename={`${filenameStem}-rev-${revision.v}.json`}
               defaultLayout="inline"
               toolbarLeading={modeToggle}
             />
@@ -339,6 +366,8 @@ export const HistoryTab = memo(function HistoryTab({
   imageScaling,
   onNavigateRef,
   onCopy,
+  isLite = false,
+  onOpenHistoryRelease,
 }: HistoryTabProps): ReactNode {
   const [result, setResult] = useState<ItemHistoryResult | null>(null);
   const [view, setView] = useState<HistoryView>('updates');
@@ -421,6 +450,19 @@ export const HistoryTab = memo(function HistoryTab({
   const toggleRevision = useCallback((version: number) => {
     setExpandedVersion((current) => (current === version ? null : version));
   }, []);
+  const openRelease = useCallback((version: number) => {
+    if (onOpenHistoryRelease) {
+      onOpenHistoryRelease(version, table, hash);
+      return;
+    }
+    window.history.pushState(null, '', `/history/${version}`);
+    window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
+  }, [hash, onOpenHistoryRelease, table]);
+
+  const definitionName = (currentData.displayProperties as { name?: unknown } | undefined)?.name;
+  const filenameStem = `${typeof definitionName === 'string' && definitionName.trim()
+    ? definitionName
+    : getShortTableName(table)}-${hash >>> 0}`;
 
   const query = filter.trim().toLowerCase();
   const visibleRevisions = useMemo(() => {
@@ -456,14 +498,14 @@ export const HistoryTab = memo(function HistoryTab({
   );
 
   const compareSnapshots = useMemo(() => {
-    if (view !== 'compare' || !result?.available || !fromVersion) {
+    if (isLite || view !== 'compare' || !result?.available || !fromVersion) {
       return { from: null, to: null };
     }
     return {
       from: fromVersion === CURRENT_VERSION ? currentData : getSnapshot(Number(fromVersion)),
       to: toVersion === CURRENT_VERSION ? currentData : getSnapshot(Number(toVersion)),
     };
-  }, [currentData, fromVersion, getSnapshot, result, toVersion, view]);
+  }, [currentData, fromVersion, getSnapshot, isLite, result, toVersion, view]);
   const compareModeToggle = (
     <ModeButtons
       value={compareMode}
@@ -594,6 +636,9 @@ export const HistoryTab = memo(function HistoryTab({
                     onNavigateRef={onNavigateRef}
                     onCopy={onCopy}
                     getSnapshotPair={getSnapshotPair}
+                    isLite={isLite}
+                    filenameStem={filenameStem}
+                    onOpenRelease={openRelease}
                   />
                   {(hasGapAfter || hasGapBeforeFirst) && <HistoryGap />}
                 </div>
@@ -637,12 +682,15 @@ export const HistoryTab = memo(function HistoryTab({
               />
             </label>
           </div>
-          {compareMode === 'diff' ? (
+          {isLite ? (
+            <p className={styles.historyDiffNote} role="status">{WAITING_FOR_FULL_DEFINITION}</p>
+          ) : compareMode === 'diff' ? (
             <JsonDiffView
               before={compareSnapshots.from}
               after={compareSnapshots.to}
               filter={filter}
               onCopy={onCopy}
+              downloadFilename={`${filenameStem}-${toVersion === CURRENT_VERSION ? 'current' : `rev-${toVersion}`}.json`}
               toolbarLeading={compareModeToggle}
             />
           ) : (

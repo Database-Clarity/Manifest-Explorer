@@ -51,10 +51,12 @@ function referenceMatches(
 
 const ReferenceRow = memo(function ReferenceRow({
   reference,
+  query,
   onNavigateRef,
   onJumpToPath,
 }: {
   reference: ReverseReference;
+  query: string;
   onNavigateRef: (ref: DefinitionRef, inNewTab?: boolean) => void;
   onJumpToPath: ReferencesTabProps['onJumpToPath'];
 }): ReactNode {
@@ -62,11 +64,19 @@ const ReferenceRow = memo(function ReferenceRow({
   const pathButton = useRef<HTMLButtonElement>(null);
   const firstPath = useRef<HTMLButtonElement>(null);
   const closePaths = useCallback(() => setPathsOpen(false), []);
+  const paths = useMemo(() => {
+    const original = reference.paths;
+    const matchIndex = query ? original.findIndex((path) => path.toLowerCase().includes(query)) : -1;
+    return matchIndex > 0
+      ? [original[matchIndex]!, ...original.slice(0, matchIndex), ...original.slice(matchIndex + 1)]
+      : original;
+  }, [query, reference.paths]);
+  const leadingPath = paths[0];
   useEffect(() => {
     if (!pathsOpen) return;
     const frame = requestAnimationFrame(() => firstPath.current?.focus({ preventScroll: true }));
     return () => cancelAnimationFrame(frame);
-  }, [pathsOpen]);
+  }, [leadingPath, pathsOpen]);
   const refName =
     reference.sourceName ||
     `${getShortTableName(reference.sourceTable)} ${reference.sourceHash}`;
@@ -98,7 +108,7 @@ const ReferenceRow = memo(function ReferenceRow({
         <span className={styles.entityText}>
           <span className={styles.entityName}>{refName}</span>
           <span className={`${styles.entitySub} mono`}>
-            {reference.paths[0]}
+            {leadingPath}
           </span>
         </span>
         <span className={styles.entityHash}>{reference.sourceHash}</span>
@@ -128,7 +138,7 @@ const ReferenceRow = memo(function ReferenceRow({
       <Popover open={pathsOpen} onClose={closePaths} anchorRef={pathButton} align="end"
         label={`Matching fields in ${refName}`} width="24rem"
         panelClassName={styles.referencePathList}>
-        {pathsOpen && reference.paths.map((path, index) => (
+        {pathsOpen && paths.map((path, index) => (
           <button type="button" key={path} ref={index === 0 ? firstPath : undefined}
             className={styles.referencePath}
             onClick={(event) => {
@@ -153,9 +163,10 @@ type ReferenceNavigation = Pick<ReferencesTabProps, 'onNavigateRef' | 'onJumpToP
 const estimateReferenceHeight = () => 49;
 
 function WindowedReferenceGroup({
-  refs, onNavigateRef, onJumpToPath,
+  refs, query, onNavigateRef, onJumpToPath,
 }: ReferenceNavigation & {
   refs: readonly ReverseReference[];
+  query: string;
 }): ReactNode {
   const measurements = useMemo<RowMeasurements>(() => ({ width: 0, heights: new Map() }), []);
   const keys = useMemo(() => refs.map((ref) => String(ref.sourceHash)), [refs]);
@@ -165,7 +176,7 @@ function WindowedReferenceGroup({
       <div aria-hidden="true" style={{ height: windowed.before }} />
       {refs.slice(windowed.start, windowed.end).map((reference) => (
         <div key={reference.sourceHash} data-window-row={reference.sourceHash} ref={windowed.observeRow}>
-          <ReferenceRow reference={reference} onNavigateRef={onNavigateRef} onJumpToPath={onJumpToPath} />
+          <ReferenceRow reference={reference} query={query} onNavigateRef={onNavigateRef} onJumpToPath={onJumpToPath} />
         </div>
       ))}
       <div aria-hidden="true" style={{ height: windowed.after }} />
@@ -337,12 +348,12 @@ export const ReferencesTab = memo(function ReferencesTab({
                 {query ? ` of ${group.total.toLocaleString()}` : ''})
               </h3>
               {shown.length > WINDOWED_GROUP_THRESHOLD ? (
-                <WindowedReferenceGroup refs={shown}
+                <WindowedReferenceGroup refs={shown} query={query}
                   onNavigateRef={onNavigateRef} onJumpToPath={onJumpToPath} />
               ) : (
                 <div className={styles.entityList}>
                   {shown.map((ref) => (
-                    <ReferenceRow key={ref.sourceHash} reference={ref}
+                    <ReferenceRow key={ref.sourceHash} reference={ref} query={query}
                       onNavigateRef={onNavigateRef} onJumpToPath={onJumpToPath} />
                   ))}
                 </div>

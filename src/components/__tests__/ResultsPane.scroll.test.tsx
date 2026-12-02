@@ -4,7 +4,23 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ResultsPane, resetSavedResultsScroll } from '../ResultsPane';
 import { createDefaultFilters, useExplorerStore } from '../../stores/explorer';
+import { useSettingsStore } from '../../stores/settings';
 import type { SearchResultItem } from '../../types/manifest';
+
+const storage = vi.hoisted(() => {
+  const values = new Map<string, string>();
+  const localStorage = {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => { values.set(key, value); },
+    removeItem: (key: string) => { values.delete(key); },
+    clear: () => { values.clear(); },
+  };
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: localStorage,
+  });
+  return localStorage;
+});
 
 const items: SearchResultItem[] = Array.from({ length: 120 }, (_, index) => ({
   hash: index + 1,
@@ -55,6 +71,7 @@ function dispatchScroll(scroller: HTMLElement, top: number): void {
 }
 
 beforeEach(() => {
+  storage.clear();
   resetSavedResultsScroll();
   useExplorerStore.setState({
     query: 'weapon',
@@ -80,7 +97,66 @@ afterEach(() => {
   for (const root of [...roots]) {
     unmountRoot(root);
   }
+  vi.unstubAllGlobals();
   resetSavedResultsScroll();
+});
+
+describe('ResultsPane daily use', () => {
+  it('distinguishes an empty Deep Search, a pending scan, and completed coverage', () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    useExplorerStore.setState({ query: 'deep:', searching: true, deepScanRunning: true });
+    const root = createPaneRoot(host);
+    renderPane(root);
+
+    expect(host.textContent).toContain('Enter a JSON search term');
+    expect(host.textContent).not.toContain('Scanning JSON');
+    expect(host.querySelector('[role="option"]')).toBeNull();
+
+    act(() => useExplorerStore.setState({ query: 'deep:weapon' }));
+    expect(host.textContent).toContain('Scanning JSON…');
+    expect(host.textContent).toContain('Showing previous results');
+
+    act(() => useExplorerStore.getState().setSearchResults(
+      items, items.length, 100, false, 0, 0, [], [], 'idle', {
+        appliedSearch: { query: 'deep:weapon', table: 'all', deepSearch: false },
+        deepSearchCoverage: { scannedTables: 2, totalTables: 3, usedLiteFallback: false },
+      },
+    ));
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('2/3 tables');
+    expect(host.textContent).not.toContain('Showing previous results');
+    host.remove();
+  });
+
+  it('remembers explicit phone layout after a remount without changing desktop layout', () => {
+    useSettingsStore.setState({ viewMode: 'list' });
+    let mobile = true;
+    vi.stubGlobal('matchMedia', (media: string) => ({
+      matches: mobile && media.includes('max-width: 700px'),
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+
+    const host = document.createElement('div');
+    document.body.append(host);
+    const grid = () => host.querySelector<HTMLButtonElement>('[aria-label="Grid view"]');
+    const first = createPaneRoot(host);
+    renderPane(first);
+    act(() => grid()?.click());
+    expect(grid()?.getAttribute('aria-pressed')).toBe('true');
+    expect(useSettingsStore.getState().viewMode).toBe('list');
+    unmountRoot(first);
+
+    const second = createPaneRoot(host);
+    renderPane(second);
+    expect(grid()?.getAttribute('aria-pressed')).toBe('true');
+    unmountRoot(second);
+
+    mobile = false;
+    renderPane(createPaneRoot(host));
+    expect(grid()?.getAttribute('aria-pressed')).toBe('false');
+    host.remove();
+  });
 });
 
 describe('ResultsPane scroll restoration', () => {

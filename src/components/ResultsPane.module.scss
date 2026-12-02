@@ -65,6 +65,18 @@
   white-space: nowrap;
 }
 
+.deepStatus {
+  display: flex;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  gap: 0.25rem 0.75rem;
+  padding: 0.25rem 0.5rem;
+  border-bottom: 1px solid var(--hair);
+  color: var(--text2);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
 .bulkDiffButton {
   @include ctl.quiet-button;
   display: inline-flex;
@@ -1279,6 +1291,12 @@
   .tableChip {
     flex: 1 1 auto;
     max-width: 11rem;
+  }
+
+  .tableChipClear {
+    width: 2.25rem;
+    height: max(2rem, calc(var(--tap) - 0.5rem));
+    margin-left: auto;
   }
 
   .controls {

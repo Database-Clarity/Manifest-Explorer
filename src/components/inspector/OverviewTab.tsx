@@ -4,6 +4,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -29,6 +30,7 @@ import { getShortTableName } from '../../manifest/tables';
 import { BungieIcon } from '../BungieIcon';
 import { Skeleton } from '../../ui/Skeleton';
 import {
+  ArrowRightIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   ClarityLogoMark,
@@ -104,6 +106,7 @@ interface RefButtonProps {
   ref: DefinitionRef;
   className: string | undefined;
   title?: string;
+  ariaLabel?: string;
   stopPropagation?: boolean;
   onNavigate: NavigateRef;
   openInNewTabLabel?: string;
@@ -119,6 +122,7 @@ function RefButton({
   ref,
   className,
   title,
+  ariaLabel,
   stopPropagation = false,
   onNavigate,
   openInNewTabLabel,
@@ -129,6 +133,7 @@ function RefButton({
       type="button"
       className={className}
       title={title}
+      aria-label={ariaLabel}
       onClick={(event: MouseEvent<HTMLButtonElement>) => {
         if (stopPropagation) event.stopPropagation();
         onNavigate(ref, event.ctrlKey || event.metaKey);
@@ -335,6 +340,77 @@ interface PlugPoolProps {
   onNavigate: NavigateRef;
 }
 
+function SocketPlug({
+  plug,
+  onNavigate,
+  showHash = false,
+  children,
+}: {
+  plug: OverviewSocketPlug;
+  onNavigate: NavigateRef;
+  showHash?: boolean;
+  children?: ReactNode;
+}): ReactNode {
+  const [open, setOpen] = useState(false);
+  const descriptionId = useId();
+  const name = plug.name || `Item ${plug.hash}`;
+  const description = plug.description?.trim();
+  const definition = itemRef(plug.hash, plug.name, plug.icon);
+  const label = (
+    <>
+      <BungieIcon icon={plug.icon} isEnhanced={plug.isEnhanced} size={DEFAULT_ICON_SIZE} />
+      <span className={styles.entityText}>
+        <span className={styles.entityName}>
+          {name}
+          {plug.isDefault ? <span className={styles.tagMuted}> (default)</span> : null}
+          {plug.currentlyCanRoll === false ? (
+            <span className={styles.tagMuted}> (retired)</span>
+          ) : null}
+        </span>
+        {plug.itemTypeDisplayName ? (
+          <span className={styles.entitySub} style={tierStyle(plug.tierType)}>
+            {plug.itemTypeDisplayName}
+          </span>
+        ) : null}
+      </span>
+      {showHash ? <span className={styles.entityHash}>{plug.hash}</span> : null}
+    </>
+  );
+  const rowClassName = `${styles.entityRow} ${styles.socketPlugMain}`;
+
+  return (
+    <div className={showHash ? styles.socketPlug : styles.plugCell}>
+      <div className={styles.socketPlugRow}>
+        {description ? (
+          <>
+            <button type="button" className={rowClassName} aria-expanded={open}
+              aria-controls={descriptionId} onClick={() => setOpen((value) => !value)}>
+              {label}
+              {open ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
+            </button>
+            <RefButton ref={definition} className={styles.socketPlugNav}
+              ariaLabel={`Open ${name} definition`} title={`Open ${name} definition`}
+              onNavigate={onNavigate}>
+              <ArrowRightIcon size={15} />
+            </RefButton>
+          </>
+        ) : (
+          <RefButton ref={definition} className={rowClassName} title={`Open ${name} definition`}
+            onNavigate={onNavigate}>
+            {label}
+          </RefButton>
+        )}
+        {children}
+      </div>
+      {description ? (
+        <p id={descriptionId} className={styles.socketPlugDescription} hidden={!open}>
+          {description}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
 function PlugPool({ plugs, onNavigate }: PlugPoolProps): ReactNode {
   const [filter, setFilter] = useState('');
   const needle = filter.trim().toLowerCase();
@@ -371,29 +447,11 @@ function PlugPool({ plugs, onNavigate }: PlugPoolProps): ReactNode {
       ) : (
         <div className={styles.plugGrid}>
           {visible.map((plug, index) => (
-            <RefButton
+            <SocketPlug
               key={`${plug.hash}-${index}`}
-              ref={itemRef(plug.hash, plug.name, plug.icon)}
-              className={styles.plugCell}
-              title={plug.description || plug.name}
+              plug={plug}
               onNavigate={onNavigate}
-            >
-              <BungieIcon icon={plug.icon} isEnhanced={plug.isEnhanced} size={28} />
-              <span className={styles.entityText}>
-                <span className={styles.entityName}>
-                  {plug.name || `Item ${plug.hash}`}
-                  {plug.isDefault ? <span className={styles.tagMuted}> (default)</span> : null}
-                  {plug.currentlyCanRoll === false ? (
-                    <span className={styles.tagMuted}> (retired)</span>
-                  ) : null}
-                </span>
-                {plug.itemTypeDisplayName ? (
-                  <span className={styles.entitySub} style={tierStyle(plug.tierType)}>
-                    {plug.itemTypeDisplayName}
-                  </span>
-                ) : null}
-              </span>
-            </RefButton>
+            />
           ))}
         </div>
       )}
@@ -450,38 +508,9 @@ function SocketSlot({
     return (
       <div className={styles.socketSlot}>
         {primaryPlug ? (
-          <div className={styles.socketPlugRow}>
-            <RefButton
-              ref={itemRef(primaryPlug.hash, primaryPlug.name, primaryPlug.icon)}
-              className={styles.entityRow}
-              title={primaryPlug.description || primaryPlug.name}
-              onNavigate={onNavigate}
-            >
-              <BungieIcon
-                icon={primaryPlug.icon}
-                isEnhanced={primaryPlug.isEnhanced}
-                size={DEFAULT_ICON_SIZE}
-              />
-              <span className={styles.entityText}>
-                <span className={styles.entityName}>
-                  {primaryPlug.name || `Item ${primaryPlug.hash}`}
-                  {primaryPlug.isDefault ? (
-                    <span className={styles.tagMuted}> (default)</span>
-                  ) : null}
-                  {primaryPlug.currentlyCanRoll === false ? (
-                    <span className={styles.tagMuted}> (retired)</span>
-                  ) : null}
-                </span>
-                {primaryPlug.itemTypeDisplayName ? (
-                  <span className={styles.entitySub} style={tierStyle(primaryPlug.tierType)}>
-                    {primaryPlug.itemTypeDisplayName}
-                  </span>
-                ) : null}
-              </span>
-              <span className={styles.entityHash}>{primaryPlug.hash}</span>
-            </RefButton>
+          <SocketPlug plug={primaryPlug} onNavigate={onNavigate} showHash>
             <PlugSetLinks hashes={plugSetHashes} onNavigate={onNavigate} />
-          </div>
+          </SocketPlug>
         ) : (
           <div className={styles.socketEmptyRow}>
             <span>{socket.socketTypeName || `Socket ${socket.socketIndex}`}</span>

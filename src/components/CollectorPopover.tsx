@@ -193,7 +193,9 @@ function CollectorPopoverBody({ open, onClose, anchorRef }: CollectorPopoverProp
       anchorRef={anchorRef}
       align="end"
       label="Collector"
+      heading="Collector"
       width="21rem"
+      stayBelowAnchor
     >
       <div className={styles.body}>
         {currentRef !== null ? (

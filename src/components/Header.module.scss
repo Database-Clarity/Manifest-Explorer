@@ -395,6 +395,27 @@
   background: var(--pri-hover);
 }
 
+.deepSearchIndicator {
+  width: 0.375rem;
+  height: 0.375rem;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.searchDone {
+  @include ctl.quiet-button;
+  flex: 0 0 auto;
+  height: var(--search-row-height);
+  min-width: max(var(--tap), 3.125rem);
+  padding: 0 0.4375rem;
+  border: 0;
+  border-left: 1px solid var(--line);
+  border-radius: 0 0.1875rem 0.1875rem 0;
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
 .filterCount {
   display: inline-flex;
   align-items: center;

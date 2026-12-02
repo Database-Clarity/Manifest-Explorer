@@ -94,7 +94,7 @@ const refB: DefinitionRef = {
 };
 
 const dataA = {
-  displayProperties: { name: 'Sunshot', description: 'Cannon' },
+  displayProperties: { name: 'Sunshot', description: 'Cannon', icon: '/img/sunshot.png' },
   sockets: {
     socketEntries: [
       { socketTypeHash: 1, plug: { itemHash: 101, name: 'Corkscrew Rifling' } },
@@ -230,6 +230,139 @@ afterEach(() => {
 });
 
 describe('Explorer formatted JSON expansion persistence', () => {
+  it('restores both unwrapped Raw scroll offsets across view and session switches', () => {
+    const host = mount(createElement(InspectorHarness));
+    const clickView = (label: string) => act(() =>
+      host.querySelector(`[data-label="${label}"]`)?.closest('button')?.click(),
+    );
+    clickView('Raw');
+    clickButton(host, 'Wrap');
+    const raw = () => host.querySelector<HTMLPreElement>('pre[data-inspector-scroll]')!;
+    raw().scrollTop = 214;
+    raw().scrollLeft = 542;
+    clickView('Formatted');
+    clickView('Raw');
+    expect([raw().scrollTop, raw().scrollLeft]).toEqual([214, 542]);
+
+    clickSessionTab(host, 'Ace of Spades');
+    clickView('Raw');
+    expect(raw().scrollLeft).toBe(0);
+    raw().scrollTop = 80;
+    raw().scrollLeft = 125;
+    clickSessionTab(host, 'Sunshot');
+    expect([raw().scrollTop, raw().scrollLeft]).toEqual([214, 542]);
+    clickSessionTab(host, 'Ace of Spades');
+    expect([raw().scrollTop, raw().scrollLeft]).toEqual([80, 125]);
+  });
+
+  it('roves keyboard focus in both tab strips and keeps selection until activation', () => {
+    const host = mount(createElement(InspectorHarness));
+    const [sessions, views] = host.querySelectorAll('[role="tablist"]');
+    for (const list of [sessions!, views!]) {
+      const tabs = Array.from(list.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      const first = tabs[0]!;
+      const last = tabs.at(-1)!;
+      const press = (key: string) => act(() => document.activeElement?.dispatchEvent(
+        new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+      ));
+      act(() => first.focus());
+      expect(tabs.filter((tab) => tab.tabIndex === 0)).toEqual([first]);
+      press('ArrowRight');
+      expect(document.activeElement).toBe(tabs[1]);
+      expect(first.getAttribute('aria-selected')).toBe('true');
+      press('End');
+      expect(document.activeElement).toBe(last);
+      expect(tabs.filter((tab) => tab.tabIndex === 0)).toEqual([last]);
+      press('ArrowRight');
+      expect(document.activeElement).toBe(first);
+      press('ArrowLeft');
+      expect(document.activeElement).toBe(last);
+      press('Home');
+      expect(document.activeElement).toBe(first);
+    }
+  });
+
+  it('reveals the focused session again when activating it leaves pinned Diff', async () => {
+    useExplorerStore.getState().switchSession(1);
+    useDiffBucketStore.getState().openDiffTab(false);
+    const host = mount(createElement(InspectorHarness));
+    await act(async () => { await import('../DiffTab'); });
+    const tabList = host.querySelector('[aria-label="Open definitions"]')!;
+    const [diff, , last] = Array.from(tabList.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const wrapper = last!.parentElement!;
+    const strip = wrapper.parentElement!;
+    vi.spyOn(strip, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 125, 44));
+    vi.spyOn(wrapper, 'getBoundingClientRect').mockImplementation(() =>
+      new DOMRect((useDiffBucketStore.getState().diffTabActive ? 180 : 240) - strip.scrollLeft, 0, 120, 44),
+    );
+    Object.defineProperties(strip, {
+      clientWidth: { value: 125 },
+      scrollWidth: { value: 400 },
+    });
+
+    act(() => {
+      diff!.focus();
+      diff!.click();
+      diff!.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+    });
+    expect(document.activeElement).toBe(last);
+    expect(useDiffBucketStore.getState().diffTabActive).toBe(true);
+    act(() => last!.click());
+    expect(useExplorerStore.getState().activeSessionIndex).toBe(1);
+    expect(useDiffBucketStore.getState().diffTabActive).toBe(false);
+    expect(wrapper.getBoundingClientRect().right).toBeLessThanOrEqual(125);
+  });
+
+  it('shares the selected comparison and keeps the existing session link on definition tabs', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    try {
+      const host = mount(createElement(InspectorHarness));
+      const sessionLink = useExplorerStore.getState().buildTabGroupShareUrl();
+      await act(async () => { clickButton(host, 'Share tabs (2)'); });
+      expect(writeText).toHaveBeenLastCalledWith(sessionLink);
+      await act(async () => {
+        useDiffBucketStore.getState().openPairInDiff(
+          { ...refA, name: 'Sunshot', subtitle: '' },
+          { ...refB, name: 'Ace of Spades', subtitle: '' },
+        );
+        await import('../DiffTab');
+      });
+      await act(async () => {
+        const share = clickButton(host, 'Share diff');
+        expect(share.title).toBe('Share comparison');
+      });
+      const url = new URL(writeText.mock.lastCall![0]);
+      const params = new URLSearchParams(url.hash.split('?')[1]);
+      expect(params.get('diffBase')).toBe(`${refA.table}:${refA.hash}`);
+      expect(params.get('diffTarget')).toBe(`${refB.table}:${refB.hash}`);
+      clickSessionTab(host, 'Sunshot');
+      await act(async () => { clickButton(host, 'Share tabs (2)'); });
+      expect(writeText).toHaveBeenLastCalledWith(sessionLink);
+    } finally {
+      if (original) Object.defineProperty(navigator, 'clipboard', original);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
+  });
+
+  it('opens the header icon preview and returns focus on Escape', async () => {
+    const host = mount(createElement(InspectorHarness));
+    const previewButton = host.querySelector<HTMLButtonElement>('[aria-label="Preview Sunshot icon"]')!;
+    await act(async () => {
+      previewButton.click();
+      await import('../ImageLightbox');
+    });
+    const dialog = document.querySelector('[aria-label="Image viewer"]')!;
+    expect(dialog.textContent).toContain('/img/sunshot.png');
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    act(() => document.activeElement?.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    ));
+    expect(dialog.isConnected).toBe(false);
+    expect(document.activeElement).toBe(previewButton);
+  });
+
   it('restores manually expanded nested paths and scroll position across tab switches', () => {
     const host = mount(createElement(InspectorHarness));
 
@@ -289,7 +422,7 @@ describe('Explorer formatted JSON expansion persistence', () => {
     expect(row(host, 'sockets.socketEntries[0]')).toBeNull();
   });
 
-  it('restores expansions after the Diff tab unmounts and remounts Formatted', () => {
+  it('restores expansions after the Diff tab unmounts and remounts Formatted', async () => {
     const host = mount(createElement(InspectorHarness));
 
     toggleRow(host, 'sockets');
@@ -298,7 +431,10 @@ describe('Explorer formatted JSON expansion persistence', () => {
     toggleRow(host, 'sockets.socketEntries[0].plug');
     expect(row(host, 'sockets.socketEntries[0].plug.itemHash')).not.toBeNull();
 
-    clickButton(host, 'Open Diff tab');
+    await act(async () => {
+      clickButton(host, 'Open Diff tab');
+      await import('../DiffTab');
+    });
     clickSessionTab(host, 'Sunshot');
 
     expect(row(host, 'sockets.socketEntries[0].plug.itemHash')).not.toBeNull();

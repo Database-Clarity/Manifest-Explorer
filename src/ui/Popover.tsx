@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { CloseIcon } from './Icons';
 import styles from './Popover.module.scss';
 
 export interface PopoverProps {
@@ -20,12 +21,18 @@ export interface PopoverProps {
   align?: 'start' | 'end';
   /** Accessible name for the dialog surface. */
   label: string;
+  /** Show a sticky heading with a close button. */
+  heading?: string;
   /** Optional fixed width, for example `18rem`. Clamped to the viewport. */
   width?: string;
+  /** Keep the anchor usable by limiting the panel to the space beneath it. */
+  stayBelowAnchor?: boolean;
   /** Focus this element when the panel opens, instead of leaving focus on the anchor. */
   initialFocusRef?: RefObject<HTMLElement | null>;
   /** Return focus to the anchor on close. Defaults to true; set false for mobile flows. */
   restoreFocus?: boolean;
+  /** Override the return target when the anchor is a layout container. */
+  returnFocusRef?: RefObject<HTMLElement | null>;
   /** Extra class merged onto the panel, for panel-owned layout (padding, scroll regions). */
   panelClassName?: string;
   children: ReactNode;
@@ -41,26 +48,54 @@ interface Position {
 const VIEWPORT_INSET = 8;
 const ANCHOR_GAP = 6;
 
+/** Consume the dismissal gesture even if the overlay unmounts before its click. */
+export function consumeOutsidePress(event: PointerEvent): void {
+  event.preventDefault();
+  event.stopImmediatePropagation();
+
+  const cleanup = (): void => {
+    window.removeEventListener('click', consumeClick, true);
+    window.removeEventListener('auxclick', consumeClick, true);
+    window.removeEventListener('pointerdown', cleanup, true);
+  };
+  const consumeClick = (click: MouseEvent): void => {
+    if (click.type === 'click' && click.isTrusted && click.detail === 0) return;
+    click.preventDefault();
+    click.stopImmediatePropagation();
+    cleanup();
+  };
+  window.addEventListener('click', consumeClick, true);
+  window.addEventListener('auxclick', consumeClick, true);
+  window.addEventListener('pointerdown', cleanup, true);
+}
+
 export function Popover({
   open,
   onClose,
   anchorRef,
   align = 'start',
   label,
+  heading,
   width,
+  stayBelowAnchor = false,
   initialFocusRef,
   restoreFocus = true,
+  returnFocusRef,
   panelClassName,
   children,
 }: PopoverProps) {
   const panelRef = useRef<HTMLDivElement>(null);
+  const closeButtonRef = useRef<HTMLButtonElement>(null);
   const onCloseRef = useRef(onClose);
+  const restoreOnCloseRef = useRef(true);
   const [position, setPosition] = useState<Position | null>(null);
+  const placed = position !== null;
 
   onCloseRef.current = onClose;
 
   useLayoutEffect(() => {
     if (!open) {
+      setPosition(null);
       return;
     }
 
@@ -80,7 +115,12 @@ export function Popover({
       const viewportWidth = visualViewport?.width ?? window.innerWidth;
       const viewportHeight = visualViewport?.height ?? window.innerHeight;
       const maxWidth = Math.max(0, viewportWidth - VIEWPORT_INSET * 2);
-      const maxHeight = Math.max(0, viewportHeight - VIEWPORT_INSET * 2);
+      const viewportBottom = viewportTop + viewportHeight - VIEWPORT_INSET;
+      const belowAnchor = Math.max(viewportTop + VIEWPORT_INSET, rect.bottom + ANCHOR_GAP);
+      const maxHeight = Math.max(
+        0,
+        stayBelowAnchor ? viewportBottom - belowAnchor : viewportHeight - VIEWPORT_INSET * 2,
+      );
       const panelWidth = Math.min(panel?.offsetWidth ?? rect.width, maxWidth);
       const panelHeight = Math.min(panel?.offsetHeight ?? 0, maxHeight);
 
@@ -97,8 +137,8 @@ export function Popover({
         minTop,
         viewportTop + viewportHeight - panelHeight - VIEWPORT_INSET,
       );
-      let top = rect.bottom + ANCHOR_GAP;
-      if (top + panelHeight > viewportTop + viewportHeight - VIEWPORT_INSET) {
+      let top = belowAnchor;
+      if (!stayBelowAnchor && top + panelHeight > viewportBottom) {
         const above = rect.top - panelHeight - ANCHOR_GAP;
         top = above >= minTop && above <= maxTop ? above : maxTop;
       }
@@ -131,14 +171,13 @@ export function Popover({
       observer?.disconnect();
       window.cancelAnimationFrame(frame);
     };
-  }, [open, align, anchorRef]);
+  }, [open, align, anchorRef, stayBelowAnchor]);
 
   useLayoutEffect(() => {
-    if (!open || !initialFocusRef?.current) {
-      return;
-    }
-    initialFocusRef.current.focus({ preventScroll: true });
-  }, [open, initialFocusRef]);
+    if (!open || !placed) return;
+    const control = initialFocusRef?.current ?? closeButtonRef.current;
+    control?.focus({ preventScroll: true });
+  }, [open, placed, initialFocusRef]);
 
   useEffect(() => {
     if (!open) {
@@ -151,14 +190,21 @@ export function Popover({
         return;
       }
       const targetElement = target instanceof Element ? target : target.parentElement;
-      if (targetElement?.closest('[data-select-popup]')) {
-        return;
-      }
+      if (targetElement?.closest('[data-select-popup]')) return;
       if (panelRef.current?.contains(target)) {
         return;
       }
       if (anchorRef.current?.contains(target)) {
         return;
+      }
+      const desktopToolbarSwitch =
+        event.pointerType === 'mouse' &&
+        window.matchMedia('(min-width: 701px)').matches &&
+        targetElement?.closest('[data-popover-switch]');
+      if (desktopToolbarSwitch) {
+        restoreOnCloseRef.current = false;
+      } else {
+        consumeOutsidePress(event);
       }
       onCloseRef.current();
     };
@@ -189,13 +235,16 @@ export function Popover({
       return;
     }
 
+    restoreOnCloseRef.current = true;
+    const origin = returnFocusRef?.current ?? anchorRef.current;
     return () => {
-      const anchor = anchorRef.current;
-      if (anchor?.isConnected) {
-        anchor.focus({ preventScroll: true });
+      const active = document.activeElement;
+      if (restoreOnCloseRef.current && origin?.isConnected &&
+          (active === document.body || panelRef.current?.contains(active))) {
+        origin.focus({ preventScroll: true });
       }
     };
-  }, [open, anchorRef, restoreFocus]);
+  }, [open, anchorRef, restoreFocus, returnFocusRef]);
 
   if (!open) {
     return null;
@@ -220,6 +269,21 @@ export function Popover({
       data-popover="true"
       tabIndex={-1}
     >
+      {heading && (
+        <div className={styles.heading} data-popover-heading>
+          <h2>{heading}</h2>
+          <button
+            ref={closeButtonRef}
+            type="button"
+            className={styles.close}
+            aria-label={`Close ${label}`}
+            data-popover-close
+            onClick={onClose}
+          >
+            <CloseIcon size={14} />
+          </button>
+        </div>
+      )}
       {children}
     </div>,
     document.body,

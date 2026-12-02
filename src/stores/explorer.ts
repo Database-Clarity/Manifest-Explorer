@@ -91,6 +91,7 @@ export interface ExplorerState {
   versionDates: number[];
   entryDatesStatus: 'idle' | 'loading' | 'ready' | 'unavailable';
   searching: boolean;
+  deepScanRunning: boolean;
   selectedResultIndex: number;
 
   sessions: InspectorSession[];
@@ -125,7 +126,7 @@ export interface ExplorerState {
       appliedSearch: AppliedSearch;
     },
   ) => void;
-  setSearching: (searching: boolean) => void;
+  setSearching: (searching: boolean, deepScanRunning?: boolean) => void;
   setManifestStatus: (status: Partial<ManifestStatus>) => void;
   setTables: (tables: TableStatus[]) => void;
   setFilterCatalog: (catalog: FilterCatalog) => void;
@@ -420,6 +421,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
   versionDates: [],
   entryDatesStatus: 'idle',
   searching: false,
+  deepScanRunning: false,
   selectedResultIndex: 0,
 
   sessions: [],
@@ -522,6 +524,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       versionDates,
       entryDatesStatus,
       searching: false,
+      deepScanRunning: false,
       collapsedResultGroups: preserveCursor
         ? state.collapsedResultGroups
         : EMPTY_COLLAPSED_GROUPS,
@@ -530,8 +533,10 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
         : 0,
     })),
 
-  setSearching: (searching) =>
-    set((state) => (searching === state.searching ? state : { searching })),
+  setSearching: (searching, deepScanRunning = false) =>
+    set((state) => searching === state.searching && deepScanRunning === state.deepScanRunning
+      ? state
+      : { searching, deepScanRunning }),
 
   setManifestStatus: (status) =>
     set((state) => ({
@@ -1070,10 +1075,27 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
         ];
         activeIdx = 0;
       }
+    } else {
+      const item = params.get('item');
+      const ref = item ? parseRefSegment(item) : null;
+      if (ref) {
+        sessions = [{ id: createSessionId(), history: [createHistoryEntry(ref)], historyIndex: 0 }];
+        activeIdx = 0;
+      }
     }
 
-    if (sessions.length > 0) {
-      useDiffBucketStore.getState().blurDiffTab();
+    const baseParam = params.get('diffBase');
+    const targetParam = params.get('diffTarget');
+    const diffBase = baseParam ? parseRefSegment(baseParam) : null;
+    const diffTarget = targetParam ? parseRefSegment(targetParam) : null;
+    const diff = useDiffBucketStore.getState();
+    if (diffBase && diffTarget) {
+      diff.openPairInDiff(
+        { ...diffBase, name: '', subtitle: shortTableName(diffBase.table) },
+        { ...diffTarget, name: '', subtitle: shortTableName(diffTarget.table) },
+      );
+    } else {
+      diff.blurDiffTab();
     }
     set((state) => ({
       query,
@@ -1085,7 +1107,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
         includeUnnamed: unnamedMode === 'always',
       },
       ...syncActiveSession(sessions, activeIdx),
-      mobileInspectorOpen: sessions.length > 0,
+      mobileInspectorOpen: sessions.length > 0 || Boolean(diffBase && diffTarget),
       selectedResultIndex: 0,
       collapsedResultGroups: EMPTY_COLLAPSED_GROUPS,
     }));
@@ -1105,6 +1127,15 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     }
     if (filters.unnamedMode && filters.unnamedMode !== 'auto') {
       params.set('unnamedMode', filters.unnamedMode);
+    }
+    const diff = useDiffBucketStore.getState();
+    if (diff.diffTabActive) {
+      const base = diff.items.find((item) => item.key === diff.baseKey);
+      const target = diff.items.find((item) => item.key === diff.targetKey);
+      if (base && target) {
+        params.set('diffBase', `${shortTableName(base.table)}:${base.hash}`);
+        params.set('diffTarget', `${shortTableName(target.table)}:${target.hash}`);
+      }
     }
 
     let base = '#/';

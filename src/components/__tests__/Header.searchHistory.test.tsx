@@ -89,6 +89,7 @@ afterEach(() => {
   useExplorerStore.getState().setQuery('');
   vi.useRealTimers();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe('Header search history menu', () => {
@@ -163,6 +164,65 @@ describe('Header search history menu', () => {
         ?.getAttribute('aria-pressed'),
     ).toBe('true');
     expect(useSearchHistoryStore.getState().entries[0]?.saved).toBe(true);
+  });
+
+  it('moves focus into visible History and restores desktop search without suggestions', () => {
+    const { host, field } = mountHeader();
+    act(() => field.focus());
+    const historyOption = [...host.querySelectorAll<HTMLElement>('[role="option"]')]
+      .find((option) => option.textContent?.includes('Search history…'));
+    expect(historyOption).toBeDefined();
+    act(() => historyOption?.click());
+
+    const close = document.querySelector<HTMLButtonElement>('[aria-label="Close search history"]');
+    expect(close).toBe(document.activeElement);
+    if (!close) throw new Error('Search history did not open');
+    pressKey(close, 'Escape');
+
+    expect(document.activeElement).toBe(field);
+    expect(field.getAttribute('aria-expanded')).toBe('false');
+    expect(close.isConnected).toBe(false);
+  });
+
+  it('keeps mobile History and suggestions exclusive, with a dismissal-only outside press', () => {
+    vi.stubGlobal('matchMedia', (media: string) => ({
+      matches: media === '(max-width: 700px)',
+      addEventListener: noop,
+      removeEventListener: noop,
+    }));
+    const { host, field } = mountHeader();
+    act(() => field.focus());
+    const historyOption = [...host.querySelectorAll<HTMLElement>('[role="option"]')]
+      .find((option) => option.textContent?.includes('Search history…'));
+    act(() => historyOption?.click());
+    expect(document.querySelector('[aria-label="Search history"]')).not.toBeNull();
+    expect(field.getAttribute('aria-expanded')).toBe('false');
+    act(() => field.focus());
+    expect(document.querySelector('[aria-label="Search history"]')).toBeNull();
+    expect(field.getAttribute('aria-expanded')).toBe('true');
+
+    type(field, 'Accuracy');
+    const done = [...host.querySelectorAll('button')].find((button) => button.textContent === 'Done');
+    expect(done).toBeDefined();
+    act(() => done?.click());
+    expect(document.activeElement).not.toBe(field);
+    expect(field.value).toBe('Accuracy');
+
+    const activate = vi.fn();
+    const outside = document.createElement('button');
+    outside.addEventListener('click', activate);
+    document.body.append(outside);
+    act(() => field.focus());
+    const press = () => outside.dispatchEvent(new MouseEvent('pointerdown', {
+      bubbles: true,
+      cancelable: true,
+    }));
+    act(() => { press(); outside.click(); });
+    expect(activate).not.toHaveBeenCalled();
+    expect(document.activeElement).not.toBe(field);
+    act(() => { press(); outside.click(); });
+    expect(activate).toHaveBeenCalledOnce();
+    outside.remove();
   });
 
   it('does not run a highlighted history row on Tab, but Enter runs it and restores scope', () => {

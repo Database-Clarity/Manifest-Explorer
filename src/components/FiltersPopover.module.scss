@@ -477,6 +477,12 @@
   input:focus-visible {
     @include ctl.focus-ring;
   }
+
+  &:has(:disabled) {
+    color: var(--text3);
+    opacity: 0.65;
+    cursor: default;
+  }
 }
 
 .fuzzinessInline {
@@ -608,7 +614,3 @@
     min-width: 3rem;
   }
 }
-  &:has(:disabled) {
-    color: var(--text3);
-    opacity: 0.65;
-  }

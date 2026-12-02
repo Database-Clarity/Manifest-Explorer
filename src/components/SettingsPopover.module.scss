@@ -158,18 +158,26 @@
 
   @include ctl.control-size;
 
+  &:disabled {
+    cursor: default;
+
+    .switch {
+      opacity: 0.6;
+    }
+  }
+
   &:focus-visible {
     @include ctl.focus-ring;
     border-radius: 0.25rem;
   }
 
   @media (hover: hover) {
-    &[aria-checked='false']:hover .switch {
+    &[aria-checked='false']:hover:not(:disabled) .switch {
       border-color: var(--ctl-hover-edge);
       background: var(--ctl-hover);
     }
 
-    &[aria-checked='true']:hover .switch {
+    &[aria-checked='true']:hover:not(:disabled) .switch {
       border-color: var(--on-accent);
     }
   }

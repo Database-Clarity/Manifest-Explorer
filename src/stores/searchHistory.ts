@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import { getShortTableName } from '../manifest/tables';
 
 export const SEARCH_HISTORY_STORAGE_KEY = 'clarity-manifest-search-history';
 export const MAX_RECENT_SEARCHES = 50;
@@ -44,6 +45,14 @@ const SMART_DOUBLE_QUOTES = /[\u201C\u201D]/g;
 const INCOMPLETE_TAIL = /[:(-]$/;
 const INCOMPLETE_OPERATOR = /\b(?:or|and|not)$/i;
 const HAS_WORD_CHARACTER = /[\p{L}\p{N}]/u;
+
+function tableScopeKey(table: string): string {
+  return getShortTableName(table).toLowerCase();
+}
+
+export function matchesSearchScope(entry: SearchHistoryEntry, queryKey: string, table: string): boolean {
+  return entry.key === queryKey && tableScopeKey(entry.scope.table) === tableScopeKey(table);
+}
 
 /** Stable identity for a query: trimmed, whitespace-collapsed, straight quotes, lowercase. */
 export function normalizeSearchKey(query: string): string {
@@ -307,8 +316,9 @@ export function sanitizeEntries(value: unknown): SearchHistoryEntry[] {
     const entry = sanitizeEntry(candidate, now);
     if (!entry) continue;
 
-    const existing = byKey.get(entry.key);
-    byKey.set(entry.key, existing ? mergeDuplicateEntries(existing, entry) : entry);
+    const key = JSON.stringify([entry.key, tableScopeKey(entry.scope.table)]);
+    const existing = byKey.get(key);
+    byKey.set(key, existing ? mergeDuplicateEntries(existing, entry) : entry);
   }
 
   const entries = [...byKey.values()];
@@ -336,7 +346,7 @@ export interface SearchHistoryState {
     now?: number,
   ) => void;
   saveQuery: (query: string, scope: SearchScope, now?: number) => void;
-  unsaveByQuery: (query: string) => void;
+  unsaveByQuery: (query: string, table?: string) => void;
   toggleSaveQuery: (query: string, scope: SearchScope, now?: number) => boolean;
   toggleSaved: (id: string) => void;
   rename: (id: string, name: string) => void;
@@ -363,7 +373,10 @@ export const useSearchHistoryStore = create<SearchHistoryState>()(
           }
 
           const entries = [...state.entries];
-          const existingIndex = entries.findIndex((entry) => entry.key === key);
+          const scopedIndex = entries.findIndex((entry) => matchesSearchScope(entry, key, scope.table));
+          const existingIndex = scopedIndex >= 0
+            ? scopedIndex
+            : entries.findIndex((entry) => entry.key === key && !isPinnedEntry(entry));
 
           if (existingIndex >= 0) {
             const existing = entries[existingIndex];
@@ -448,7 +461,10 @@ export const useSearchHistoryStore = create<SearchHistoryState>()(
           }
 
           const entries = [...state.entries];
-          const existingIndex = entries.findIndex((entry) => entry.key === key);
+          const scopedIndex = entries.findIndex((entry) => matchesSearchScope(entry, key, scope.table));
+          const existingIndex = scopedIndex >= 0
+            ? scopedIndex
+            : entries.findIndex((entry) => entry.key === key && !isPinnedEntry(entry));
 
           if (existingIndex >= 0) {
             const existing = entries[existingIndex];
@@ -478,29 +494,29 @@ export const useSearchHistoryStore = create<SearchHistoryState>()(
           return { entries: pruneEntries(entries) };
         }),
 
-      unsaveByQuery: (query) =>
+      unsaveByQuery: (query, table = 'all') =>
         set((state) => {
           const key = normalizeSearchKey(query);
-          if (!state.entries.some((entry) => entry.key === key && entry.saved)) {
+          if (!state.entries.some((entry) => matchesSearchScope(entry, key, table) && entry.saved)) {
             return {};
           }
           return {
             entries: pruneEntries(
               state.entries.map((entry) =>
-                entry.key === key ? { ...entry, saved: false } : entry,
+                matchesSearchScope(entry, key, table) ? { ...entry, saved: false } : entry,
               ),
             ),
           };
         }),
 
       toggleSaveQuery: (query, scope, now = Date.now()) => {
-        const displayQuery = query.trim();
+        const displayQuery = query.trim().slice(0, MAX_QUERY_LENGTH);
         if (displayQuery.length === 0) {
           return false;
         }
 
         const key = normalizeSearchKey(displayQuery);
-        const existing = get().entries.find((entry) => entry.key === key);
+        const existing = get().entries.find((entry) => matchesSearchScope(entry, key, scope.table));
 
         if (existing?.saved) {
           set((state) => ({

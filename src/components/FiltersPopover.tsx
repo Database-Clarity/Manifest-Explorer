@@ -310,6 +310,7 @@ function FiltersPopoverBody({
     (filterCatalog as { sources?: SourceFilterOption[] }).sources ?? [];
   const categories = filterCatalog.categories;
   const tableFilter = filters.table;
+  const showQueryTableScope = !deepSearch && queryTokens.tableTerms.length > 0;
   const uniqueTables = useMemo(() => dedupeTables(tables), [tables]);
   const orderedTables = useMemo(
     () =>
@@ -560,6 +561,7 @@ function FiltersPopoverBody({
       align={align}
       label="Search filters"
       width="min(46rem, calc(100vw - 1.5rem))"
+      stayBelowAnchor
     >
       <div className={styles.body}>
         <div className={styles.header}>
@@ -683,7 +685,7 @@ function FiltersPopoverBody({
               <span className={styles.groupTitle}>Table</span>
               <span className={styles.tableScope}>
                 <span className={styles.tableSelection} title={activeTableLabel}>
-                  {queryTokens.tableTerms.length > 0 ? 'Selected · ' : '· '}
+                  {showQueryTableScope ? 'Selected · ' : '· '}
                   {activeTableLabel}
                 </span>
                 {tableFilter !== 'all' && (
@@ -701,11 +703,11 @@ function FiltersPopoverBody({
                   </button>
                 )}
               </span>
-              {queryTokens.tableTerms.length > 0 && (
+              {showQueryTableScope && (
                 <span className={styles.tableScope}>
                   <span
                     className={styles.tableSelection}
-                    title={deepSearch ? REGULAR_SEARCH_ONLY : query}
+                    title={query}
                   >
                     Query · {queryTokens.tableTerms.join(', ')}
                   </span>
@@ -713,8 +715,7 @@ function FiltersPopoverBody({
                     type="button"
                     className={styles.clearTableScope}
                     aria-label="Clear query table terms"
-                    title={deepSearch ? REGULAR_SEARCH_ONLY : 'Clear query table terms'}
-                    disabled={deepSearch}
+                    title="Clear query table terms"
                     onClick={(event) => {
                       event.preventDefault();
                       setQuery(clearQueryTableTerms(query));

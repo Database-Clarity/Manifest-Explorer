@@ -316,6 +316,22 @@ describe('Search history store', () => {
     );
   });
 
+  it('keeps saved queries independent by table across recording and hydration', () => {
+    const stat = { table: 'DestinyStatDefinition', deepSearch: false };
+    const history = useSearchHistoryStore.getState();
+    expect(history.toggleSaveQuery('Accuracy', stat, 1000)).toBe(true);
+    history.recordSearch('Accuracy', ALL_TABLES, 'enter', 4000);
+    expect(history.toggleSaveQuery(' accuracy ', ALL_TABLES, 5000)).toBe(true);
+
+    const restored = sanitizeEntries(entries());
+    expect(restored).toHaveLength(2);
+    expect(restored.every((entry) => entry.saved)).toBe(true);
+    expect(history.toggleSaveQuery('ACCURACY', { ...stat, table: 'Stat' })).toBe(false);
+    expect(entries().filter((entry) => entry.saved).map((entry) => entry.scope.table)).toEqual([
+      'all',
+    ]);
+  });
+
   it('clears recent searches without touching saved ones, and clearAll empties', () => {
     const state = useSearchHistoryStore.getState();
     state.recordSearch('recent one', ALL_TABLES, 'enter', 1000);
@@ -358,7 +374,7 @@ describe('Search history persistence', () => {
         createdAt: 100,
         lastUsage: 200,
         usageCount: -2,
-        scope: null,
+        scope: { table: 'InventoryItem', deepSearch: false },
         lastSource: 'bogus',
       },
       {

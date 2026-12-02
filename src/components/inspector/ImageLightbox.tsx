@@ -33,7 +33,7 @@ export interface ImageLightboxProps {
 }
 
 type BackdropMode = 'dark' | 'checker' | 'light';
-type ZoomSelection = 'fit' | 1 | 2 | 3 | 4 | 6;
+type ZoomSelection = 'fit' | number;
 /** Lightbox-specific scaling modes. `original` is the browser's own rendering. */
 type ScalingMode = 'anime4k' | 'perk-sdf' | 'mitchell' | 'nearest' | 'original';
 
@@ -85,6 +85,78 @@ interface DragState {
   originY: number;
 }
 
+interface PinchState {
+  distance: number;
+  midpoint: PanOffset;
+  pan: PanOffset;
+  lastPan: PanOffset;
+  display: DisplaySize;
+}
+
+function measurePinch(first: PanOffset, second: PanOffset, stage: HTMLElement) {
+  const bounds = stage.getBoundingClientRect();
+  return {
+    distance: Math.hypot(second.x - first.x, second.y - first.y),
+    midpoint: {
+      x: (first.x + second.x) / 2 - bounds.left - bounds.width / 2,
+      y: (first.y + second.y) / 2 - bounds.top - bounds.height / 2,
+    },
+  };
+}
+
+function StageControlButton({
+  label,
+  title,
+  children,
+  onActivate,
+}: {
+  label: string;
+  title: string;
+  children: ReactNode;
+  onActivate: () => void;
+}): ReactNode {
+  const tap = useRef<{ id: number; x: number; y: number } | null>(null);
+
+  return (
+    <button
+      type="button"
+      className={styles.stageControlBtn}
+      aria-label={label}
+      title={title}
+      onClick={onActivate}
+      onPointerDown={(event) => {
+        if (event.pointerType !== 'touch') return;
+        tap.current = event.isPrimary && event.button === 0
+          ? { id: event.pointerId, x: event.clientX, y: event.clientY }
+          : null;
+      }}
+      onPointerMove={(event) => {
+        const start = tap.current;
+        if (start?.id === event.pointerId &&
+          Math.hypot(event.clientX - start.x, event.clientY - start.y) > 10) {
+          tap.current = null;
+        }
+      }}
+      onPointerCancel={() => { tap.current = null; }}
+      onLostPointerCapture={() => { tap.current = null; }}
+      onPointerUp={(event) => {
+        const start = tap.current;
+        tap.current = null;
+        if (start?.id !== event.pointerId ||
+          Math.hypot(event.clientX - start.x, event.clientY - start.y) > 10) return;
+        const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < left || event.clientX > right ||
+          event.clientY < top || event.clientY > bottom) return;
+        // A browser can suppress the synthesized click immediately after a
+        // stage drag. Activate a completed touch tap through the same button.
+        event.currentTarget.click();
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
 type FeedbackKind = 'copied' | 'copy-unavailable' | 'export-unavailable';
 type UpscaleResult =
   | 'idle'
@@ -107,7 +179,10 @@ interface PngExport {
   filename: string;
 }
 
-const ZOOM_LEVELS: readonly (1 | 2 | 3 | 4 | 6)[] = [1, 2, 3, 4, 6];
+const MAX_PRESET_ZOOM = 6;
+const ZOOM_LEVELS = [1, 2, 3, 4, MAX_PRESET_ZOOM] as const;
+const KEYBOARD_ZOOM_STEP = 1.25;
+const ZOOM_SCALE_EPSILON = 0.0001;
 const MAX_CANVAS_SOURCE_DIMENSION = 2048;
 const MAX_EXPORT_DIMENSION = 4096;
 const MAX_EXPORT_PIXELS = 8_000_000;
@@ -554,12 +629,15 @@ export function ImageLightbox({
   const [copying, setCopying] = useState(false);
   const [pan, setPan] = useState<PanOffset>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
+  const [pinchDisplay, setPinchDisplay] = useState<DisplaySize | null>(null);
   const [spaceHeld, setSpaceHeld] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<DragState | null>(null);
+  const touchPointers = useRef(new Map<number, PanOffset>());
+  const pinchRef = useRef<PinchState | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
 
   const dpr = readDevicePixelRatio();
@@ -636,6 +714,11 @@ export function ImageLightbox({
   useEffect(() => {
     setZoom('fit');
     setPan({ x: 0, y: 0 });
+    setPinchDisplay(null);
+    setIsDragging(false);
+    touchPointers.current.clear();
+    dragRef.current = null;
+    pinchRef.current = null;
     setCompletedJob(null);
     setNativeExport(null);
     setFeedback(null);
@@ -733,21 +816,22 @@ export function ImageLightbox({
     };
   }, [url]);
 
+  const availableFit = asset && view.width > 0 && view.height > 0
+    ? Math.min(view.width / asset.width, view.height / asset.height) : 1;
+  const fitScale = mode === 'nearest' ? Math.max(1, Math.floor(availableFit)) : availableFit;
+  const maxZoomScale = Math.max(MAX_PRESET_ZOOM, fitScale * 4);
   const display = useMemo<DisplaySize>(() => {
     if (!asset || asset.width <= 0 || asset.height <= 0) {
       return { width: 0, height: 0, scale: 1 };
     }
-    const fitScale = view.width > 0 && view.height > 0
-      ? Math.min(view.width / asset.width, view.height / asset.height) : 1;
-    const baseScale = zoom === 'fit'
-      ? mode === 'nearest' ? Math.max(1, Math.floor(fitScale)) : fitScale : zoom;
+    const baseScale = zoom === 'fit' ? fitScale : zoom;
     const scale = mode === 'nearest' && exactDevicePixels ? baseScale / dpr : baseScale;
     return {
       width: Math.max(1, asset.width * scale),
       height: Math.max(1, asset.height * scale),
       scale: baseScale,
     };
-  }, [asset, view.width, view.height, zoom, mode, exactDevicePixels, dpr]);
+  }, [asset, fitScale, zoom, mode, exactDevicePixels, dpr]);
 
   const clampedPan = useMemo(
     () => clampPanOffset(pan, display, view),
@@ -819,6 +903,7 @@ export function ImageLightbox({
       if (event.target.isContentEditable || event.target.matches('input, select, textarea')) return;
       if (event.key === '0' || event.key.toLowerCase() === 'r') {
         event.preventDefault();
+        if (overlayRef.current?.contains(event.target)) stageRef.current?.focus({ preventScroll: true });
         setZoom('fit');
         setPan({ x: 0, y: 0 });
         return;
@@ -826,21 +911,31 @@ export function ImageLightbox({
       const direction = event.key === '+' || event.key === '=' ? 1 : event.key === '-' ? -1 : 0;
       if (!direction || !asset) return;
       event.preventDefault();
-      const availableFit = Math.min(view.width / asset.width, view.height / asset.height);
-      const fit = mode === 'nearest' ? Math.max(1, Math.floor(availableFit)) : availableFit;
-      const preset = direction > 0
-        ? ZOOM_LEVELS.find((level) => level > display.scale + 0.0001)
-        : ZOOM_LEVELS.filter((level) => level < display.scale - 0.0001).at(-1);
-      const next = preset ?? (direction < 0 && fit < display.scale ? 'fit' : null);
-      if (next === null) return;
-      const ratio = (next === 'fit' ? fit : next) / display.scale;
+      const { scale } = display;
+      let next: ZoomSelection;
+      if (direction > 0) {
+        next = ZOOM_LEVELS.find((level) => level > scale + ZOOM_SCALE_EPSILON)
+          ?? Math.min(maxZoomScale, scale * KEYBOARD_ZOOM_STEP);
+      } else if (zoom !== 'fit' && scale > MAX_PRESET_ZOOM + ZOOM_SCALE_EPSILON) {
+        const step = Math.max(MAX_PRESET_ZOOM, scale / KEYBOARD_ZOOM_STEP);
+        next = fitScale > MAX_PRESET_ZOOM && fitScale < scale - ZOOM_SCALE_EPSILON &&
+          step <= fitScale + ZOOM_SCALE_EPSILON ? 'fit' : step;
+      } else {
+        next = ZOOM_LEVELS.filter((level) => level < scale - ZOOM_SCALE_EPSILON).at(-1) ?? 'fit';
+      }
+      const nextScale = next === 'fit' ? fitScale : next;
+      if (direction * (nextScale - scale) <= ZOOM_SCALE_EPSILON) return;
+      if (next === 'fit' && overlayRef.current?.contains(event.target)) {
+        stageRef.current?.focus({ preventScroll: true });
+      }
+      const ratio = nextScale / scale;
       // Preserve the image point at the viewport center before clamping to the new bounds.
       setPan({ x: clampedPan.x * ratio, y: clampedPan.y * ratio });
       setZoom(next);
     };
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, [asset, clampedPan, display.scale, mode, view]);
+  }, [asset, clampedPan, display.scale, fitScale, maxZoomScale, zoom]);
 
   // Non-passive wheel listener so preventDefault() reliably claims trackpad
   // and mouse-wheel deltas for panning instead of scrolling the page.
@@ -867,8 +962,10 @@ export function ImageLightbox({
     return () => stage.removeEventListener('wheel', handleWheel);
   }, [canPan, display, view]);
 
+  // Keep the current image output during the gesture and resample once on release.
+  const outputDisplay = pinchDisplay ?? display;
   const target = asset
-    ? computeUpscaleTarget(asset.width, asset.height, display.width, display.height, dpr, mobileOutputBudget())
+    ? computeUpscaleTarget(asset.width, asset.height, outputDisplay.width, outputDisplay.height, dpr, mobileOutputBudget())
     : { width: 0, height: 0 };
   const expectedResult: UpscaleResult =
     !asset ? 'idle'
@@ -949,7 +1046,7 @@ export function ImageLightbox({
   const isCorsTainted = upscaleResult === 'cors';
   const nativeSize = asset && mode === 'original'
     ? { width: asset.width, height: asset.height }
-    : clampExportSize(display.width * dpr, display.height * dpr);
+    : clampExportSize(outputDisplay.width * dpr, outputDisplay.height * dpr);
   const nativeRequest = useMemo(
     () => asset && !isCorsTainted && !showingUpscaled && upscaleResult !== 'loading'
       ? { asset, width: nativeSize.width, height: nativeSize.height, mode } : null,
@@ -1002,7 +1099,7 @@ export function ImageLightbox({
   const scaleLabel =
     zoom === 'fit'
       ? `Fit ${display.scale.toFixed(2)}×`
-      : `${zoom}×`;
+      : `${Number(zoom.toFixed(2))}×`;
 
   const upscaleStatus =
     upscaleResult === 'ready-anime4k'
@@ -1102,24 +1199,6 @@ export function ImageLightbox({
     }
   };
 
-  const endDrag = (pointerId: number): void => {
-    if (dragRef.current?.pointerId !== pointerId) return;
-    dragRef.current = null;
-    setIsDragging(false);
-    const stage = stageRef.current;
-    try {
-      if (
-        stage &&
-        typeof stage.hasPointerCapture === 'function' &&
-        stage.hasPointerCapture(pointerId)
-      ) {
-        stage.releasePointerCapture(pointerId);
-      }
-    } catch {
-      // Pointer capture can be unavailable in some embedded webviews.
-    }
-  };
-
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
     // Only the primary button pans. Never prevent or capture right-click so
     // the native image context menu stays 100% intact.
@@ -1130,6 +1209,23 @@ export function ImageLightbox({
     // Programmatically focus the stage so Space+drag keeps working after the
     // user has previously interacted with the image itself.
     stage.focus({ preventScroll: true });
+
+    if (event.pointerType === 'touch' && asset) {
+      const touches = touchPointers.current;
+      if (touches.size >= 2) return;
+      touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (touches.size === 2) {
+        const [first, second] = touches.values();
+        const pinch = measurePinch(first!, second!, stage);
+        pinchRef.current = { ...pinch, pan: clampedPan, lastPan: clampedPan, display };
+        setPinchDisplay(display);
+        dragRef.current = null;
+        setIsDragging(true);
+        event.preventDefault();
+        return;
+      }
+    }
+
     if (!canPan && !spaceHeld) return;
 
     event.preventDefault();
@@ -1149,6 +1245,38 @@ export function ImageLightbox({
   };
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const touches = touchPointers.current;
+    if (touches.has(event.pointerId)) {
+      touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      const pinch = pinchRef.current;
+      if (pinch && asset) {
+        event.preventDefault();
+        const [first, second] = touches.values();
+        const current = measurePinch(first!, second!, event.currentTarget);
+        if (pinch.distance < 1) {
+          if (current.distance >= 1) Object.assign(pinch, current);
+          return;
+        }
+        const scale = Math.min(
+          maxZoomScale,
+          Math.max(Math.min(fitScale, 1), pinch.display.scale * current.distance / pinch.distance),
+        );
+        const ratio = scale / pinch.display.scale;
+        const cssScale = mode === 'nearest' && exactDevicePixels ? scale / dpr : scale;
+        pinch.lastPan = clampPanOffset(
+          {
+            x: current.midpoint.x + (pinch.pan.x - pinch.midpoint.x) * ratio,
+            y: current.midpoint.y + (pinch.pan.y - pinch.midpoint.y) * ratio,
+          },
+          { width: asset.width * cssScale, height: asset.height * cssScale },
+          view,
+        );
+        setPan(pinch.lastPan);
+        setZoom(scale);
+        return;
+      }
+    }
+
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     event.preventDefault();
@@ -1165,7 +1293,29 @@ export function ImageLightbox({
   };
 
   const handlePointerEnd = (event: ReactPointerEvent<HTMLDivElement>): void => {
-    endDrag(event.pointerId);
+    const { pointerId, currentTarget: stage } = event;
+    const touches = touchPointers.current;
+    const pinch = touches.delete(pointerId) ? pinchRef.current : null;
+    if (pinch) {
+      pinchRef.current = null;
+      setPinchDisplay(null);
+      const remaining = touches.entries().next().value;
+      if (remaining) {
+        const [id, point] = remaining;
+        dragRef.current = {
+          pointerId: id,
+          startX: point.x,
+          startY: point.y,
+          originX: pinch.lastPan.x,
+          originY: pinch.lastPan.y,
+        };
+      }
+      setIsDragging(remaining !== undefined);
+    } else if (dragRef.current?.pointerId === pointerId) {
+      dragRef.current = null;
+      setIsDragging(false);
+    }
+    if (stage.hasPointerCapture?.(pointerId)) stage.releasePointerCapture(pointerId);
   };
 
   const handleStageDoubleClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
@@ -1314,6 +1464,9 @@ export function ImageLightbox({
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerEnd}
           onPointerCancel={handlePointerEnd}
+          onLostPointerCapture={(event) => {
+            if (event.target === event.currentTarget) handlePointerEnd(event);
+          }}
           onDoubleClick={handleStageDoubleClick}
         >
           {loadError ? (
@@ -1336,28 +1489,28 @@ export function ImageLightbox({
           {asset && !loadError && (isPanned || zoom !== 'fit') && (
             <div ref={overlayRef} className={styles.stageControls}>
               {isPanned && (
-                <button
-                  type="button"
-                  className={styles.stageControlBtn}
-                  onClick={() => setPan({ x: 0, y: 0 })}
-                  aria-label="Center image"
+                <StageControlButton
+                  label="Center image"
                   title="Center image"
+                  onActivate={() => {
+                    stageRef.current?.focus({ preventScroll: true });
+                    setPan({ x: 0, y: 0 });
+                  }}
                 >
                   Center
-                </button>
+                </StageControlButton>
               )}
-              <button
-                type="button"
-                className={styles.stageControlBtn}
-                onClick={() => {
+              <StageControlButton
+                label="Reset view to fit"
+                title="Fit image & reset pan (0)"
+                onActivate={() => {
+                  stageRef.current?.focus({ preventScroll: true });
                   setZoom('fit');
                   setPan({ x: 0, y: 0 });
                 }}
-                aria-label="Reset view to fit"
-                title="Fit image & reset pan (0)"
               >
                 Fit
-              </button>
+              </StageControlButton>
             </div>
           )}
         </div>

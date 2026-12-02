@@ -28,13 +28,15 @@ import { useExplorerStore } from '../stores/explorer';
 import { useSettingsStore } from '../stores/settings';
 import {
   isRecordableSearch,
+  MAX_QUERY_LENGTH,
+  matchesSearchScope,
   normalizeSearchKey,
   useSearchHistoryStore,
   type SearchHistoryEntry,
   type SearchRecordSource,
   type SearchScope,
 } from '../stores/searchHistory';
-import { countQueryFilterTokens, isDeepSearchActive } from '../utils/queryTokens';
+import { countQueryFilterTokens, isDeepSearchActive, stripDeepSearchPrefix } from '../utils/queryTokens';
 import {
   ArrowLeftIcon,
   BookmarkIcon,
@@ -57,6 +59,7 @@ import {
   type SearchSuggestion,
 } from './SearchAutocomplete';
 import { SearchHistoryPopover } from './SearchHistoryPopover';
+import { consumeOutsidePress } from '../ui/Popover';
 import { Select } from '../ui/Select';
 import styles from './Header.module.scss';
 
@@ -113,8 +116,8 @@ function cx(...parts: Array<string | false | null | undefined>): string {
 
 /**
  * Active filter count for the Filters button badge: structured filter tokens
- * currently in the query (each chip writes one) plus the popover-only
- * "include unnamed definitions" toggle.
+ * and unnamed definitions are regular search constraints. Deep Search scans
+ * raw text and uses only the explicit table scope.
  */
 function countActiveFilters(
   query: string,
@@ -123,10 +126,10 @@ function countActiveFilters(
   tableFilter: string,
   isMobileViewport: boolean,
 ): number {
+  if (deepSearch) return tableFilter === 'all' ? 0 : 1;
   return (
     countQueryFilterTokens(query) +
     (includeUnnamed ? 1 : 0) +
-    (deepSearch ? 1 : 0) +
     (isMobileViewport && tableFilter !== 'all' ? 1 : 0)
   );
 }
@@ -250,6 +253,10 @@ export const Header = memo(function Header({
     tableFilter,
     isMobileViewport,
   );
+  const filtersLabel = [
+    activeFilterCount > 0 ? `Filters, ${activeFilterCount} active` : 'Filters',
+    deepSearch ? 'Deep Search on' : '',
+  ].filter(Boolean).join(' · ');
   const hasNonDefaultFilters =
     filters.table !== 'all' ||
     filters.includeUnnamed ||
@@ -290,6 +297,12 @@ export const Header = memo(function Header({
     return () => media.removeEventListener('change', updateViewport);
   }, []);
 
+  useEffect(() => {
+    if (activePage !== 'history') return;
+    setSearchFocused(false);
+    setHistoryPopoverOpen(false);
+  }, [activePage]);
+
   // Typing anything new invalidates the snapshot taken by the clear button.
   useEffect(() => {
     if (query.length > 0 && undoQuery !== null) {
@@ -312,7 +325,7 @@ export const Header = memo(function Header({
       resizeSearchTextarea(input, document.activeElement === input);
     window.addEventListener('resize', resizeSearch);
     return () => window.removeEventListener('resize', resizeSearch);
-  }, [searchInputRef]);
+  }, [activePage, searchInputRef]);
 
   useEffect(() => {
     const field = searchFieldRef.current;
@@ -341,17 +354,17 @@ export const Header = memo(function Header({
       window.visualViewport?.removeEventListener('scroll', updateDropdownSpace);
       window.removeEventListener('resize', updateDropdownSpace);
     };
-  }, [searchFieldRef]);
+  }, [activePage]);
 
   // Tokenizing the catalog (115 sources, 28 seasons, categories) only matters
   // while the dropdown can actually appear; skip it whenever the input is not
   // focused or the list was dismissed with Escape.
   const suggestions: readonly SearchSuggestion[] = useMemo(
     () =>
-      searchFocused
+      searchFocused && !deepSearch
         ? buildSearchSuggestions(query, searchCaret, filterCatalog, tables)
         : EMPTY_SUGGESTIONS,
-    [searchFocused, query, searchCaret, filterCatalog, tables],
+    [searchFocused, deepSearch, query, searchCaret, filterCatalog, tables],
   );
   const isEmptySearch = query.trim().length === 0;
   const normalizedQuery = normalizeSearchKey(query);
@@ -365,7 +378,7 @@ export const Header = memo(function Header({
 
     const queryText = query.trim().toLocaleLowerCase();
     const matches = (entry: SearchHistoryEntry): boolean =>
-      normalizeSearchKey(entry.query) !== normalizedQuery &&
+      !matchesSearchScope(entry, normalizedQuery, tableFilter) &&
       (entry.query.toLocaleLowerCase().includes(queryText) ||
         (entry.name?.toLocaleLowerCase().includes(queryText) ?? false) ||
         normalizeSearchKey(entry.query).includes(normalizedQuery) ||
@@ -374,7 +387,7 @@ export const Header = memo(function Header({
       ...savedEntries.filter(matches).slice(0, 4).map((entry) => ({ kind: 'saved' as const, entry })),
       ...recentEntries.filter(matches).slice(0, 4).map((entry) => ({ kind: 'recent' as const, entry })),
     ].slice(0, 4);
-  }, [isEmptySearch, savedEntries, recentEntries, query, normalizedQuery]);
+  }, [isEmptySearch, savedEntries, recentEntries, query, normalizedQuery, tableFilter]);
 
   const menuItems: readonly SearchMenuItem[] = useMemo(() => {
     if (!searchFocused) return [];
@@ -391,13 +404,15 @@ export const Header = memo(function Header({
       ...(historyEntries.length > 0 ? [{ kind: 'history' as const }] : []),
     ];
   }, [searchFocused, isEmptySearch, matchingHistoryItems, suggestions, historyEntries.length]);
-  const autocompleteOpen = searchFocused && !suggestionsDismissed && menuItems.length > 0;
+  const autocompleteOpen = searchFocused && !historyPopoverOpen &&
+    !suggestionsDismissed && menuItems.length > 0;
   const activeSuggestionIndex =
     autocompleteOpen && suggestionIndex >= 0 && suggestionIndex < menuItems.length
       ? suggestionIndex
       : -1;
+  const savedQueryKey = normalizeSearchKey(query.trim().slice(0, MAX_QUERY_LENGTH));
   const savedEntry = historyEntries.find(
-    (entry) => entry.saved && normalizeSearchKey(entry.query) === normalizedQuery,
+    (entry) => entry.saved && matchesSearchScope(entry, savedQueryKey, tableFilter),
   );
   const isCurrentSaved = savedEntry !== undefined;
   const savedTitle = savedEntry
@@ -405,6 +420,17 @@ export const Header = memo(function Header({
       ? `Saved as "${savedEntry.name}" — click to unsave`
       : 'Saved search — click to unsave'
     : 'Save search';
+
+  useEffect(() => {
+    if (!isMobileViewport || !searchFocused || historyPopoverOpen) return;
+    const dismissSearch = (event: PointerEvent): void => {
+      if (!(event.target instanceof Node) || searchFieldRef.current?.contains(event.target)) return;
+      consumeOutsidePress(event);
+      searchInputRef.current?.blur();
+    };
+    document.addEventListener('pointerdown', dismissSearch, true);
+    return () => document.removeEventListener('pointerdown', dismissSearch, true);
+  }, [isMobileViewport, searchFocused, historyPopoverOpen, searchInputRef]);
 
   const recordSearch = useCallback((value: string, scope: SearchScope, source: SearchRecordSource) => {
     if (!isRecordableSearch(value)) return;
@@ -528,6 +554,7 @@ export const Header = memo(function Header({
   }
 
   function handleSearchFocus(event: FocusEvent<HTMLTextAreaElement>): void {
+    if (historyPopoverOpen) setHistoryPopoverOpen(false);
     setSearchFocused(true);
     setSearchCaret(event.currentTarget.selectionStart ?? event.currentTarget.value.length);
     if (closeMenuOnFocusRef.current) {
@@ -555,7 +582,18 @@ export const Header = memo(function Header({
   }
 
   function handleSearchClick(event: MouseEvent<HTMLTextAreaElement>): void {
+    if (historyPopoverOpen) {
+      setHistoryPopoverOpen(false);
+    }
+    setSuggestionsDismissed(false);
     syncSearchCaret(event.currentTarget);
+  }
+
+  function closeSearchHistory(): void {
+    closeMenuOnFocusRef.current = !isMobileViewport && document.activeElement !== searchInputRef.current;
+    window.requestAnimationFrame(() => { closeMenuOnFocusRef.current = false; });
+    setHistoryPopoverOpen(false);
+    suppressBlurRecordRef.current = false;
   }
 
   function handleSearchKeyUp(event: KeyboardEvent<HTMLTextAreaElement>): void {
@@ -606,7 +644,7 @@ export const Header = memo(function Header({
 
     const input = searchInputRef.current;
     if (input && isMobileViewport) {
-      suppressBlurRecordRef.current = true;
+      suppressBlurRecordRef.current = document.activeElement === input;
       input.blur();
       window.requestAnimationFrame(() => {
         input.setSelectionRange(entry.query.length, entry.query.length);
@@ -622,6 +660,7 @@ export const Header = memo(function Header({
   }, [isMobileViewport, onSearchCommit, recordSearch, setDeepSearch, setQuery, setTableFilter]);
 
   function openSearchHistory(): void {
+    setMenu(null);
     setSuggestionsDismissed(true);
     setSuggestionIndex(-1);
     setHistoryPopoverOpen(true);
@@ -673,7 +712,7 @@ export const Header = memo(function Header({
     const currentSuggestions =
       caret === searchCaret
         ? suggestions
-        : buildSearchSuggestions(query, caret, filterCatalog, tables);
+        : deepSearch ? EMPTY_SUGGESTIONS : buildSearchSuggestions(query, caret, filterCatalog, tables);
     const current =
       caret === searchCaret
         ? menuItems
@@ -684,7 +723,7 @@ export const Header = memo(function Header({
             })),
             ...menuItems.filter((item) => item.kind !== 'filter'),
           ];
-    const open = searchFocused && !suggestionsDismissed && current.length > 0;
+    const open = searchFocused && !historyPopoverOpen && !suggestionsDismissed && current.length > 0;
 
     if (event.key === 'Escape') {
       if (open) {
@@ -979,25 +1018,39 @@ export const Header = memo(function Header({
                 <button
                   ref={filtersDesktopRef}
                   type="button"
+                  data-popover-switch
                   className={cx(
                     styles.filtersBtn,
-                    activeFilterCount > 0 && styles.filtersBtnOn,
+                    (activeFilterCount > 0 || deepSearch) && styles.filtersBtnOn,
                   )}
                   onClick={() => toggleMenu('filters', isMobileViewport ? 'mobile' : 'desktop')}
-                  aria-label={
-                    activeFilterCount > 0 ? `Filters, ${activeFilterCount} active` : 'Filters'
-                  }
+                  aria-label={filtersLabel}
                   aria-expanded={filtersOpen}
                   aria-haspopup="dialog"
-                  title="Filters — table scope and search tokens like is:enhanced"
+                  title={deepSearch ? filtersLabel : 'Filters — table scope and search tokens like is:enhanced'}
                 >
                   <FilterIcon size={15} />
+                  {deepSearch && <span className={styles.deepSearchIndicator} aria-hidden="true" />}
                   {activeFilterCount > 0 && (
                     <span className={styles.filterCount} aria-hidden="true">
                       {formatBadge(activeFilterCount)}
                     </span>
                   )}
                 </button>
+                {searchFocused && isMobileViewport && (
+                  <button
+                    type="button"
+                    className={styles.searchDone}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      setSuggestionsDismissed(true);
+                      searchInputRef.current?.blur();
+                      window.requestAnimationFrame(() => filtersDesktopRef.current?.focus({ preventScroll: true }));
+                    }}
+                  >
+                    Done
+                  </button>
+                )}
               </div>
               {autocompleteOpen && (
                 <SearchAutocomplete
@@ -1017,6 +1070,7 @@ export const Header = memo(function Header({
           {activePage !== 'history' &&
             !searching &&
             totalMatches >= 0 &&
+            (!deepSearch || stripDeepSearchPrefix(query).trim().length > 0) &&
             (query.trim().length > 0 || hasNonDefaultFilters || deepSearch) && (
               <span className={styles.searchDuration} aria-label="Search duration">
                 {formatSearchDuration(searchDurationMs)}
@@ -1040,6 +1094,7 @@ export const Header = memo(function Header({
           <button
             ref={collectorDesktopRef}
             type="button"
+            data-popover-switch
             className={cx(styles.iconBtn, styles.desktopOnly, collectMode && styles.iconBtnOn)}
             onClick={() => toggleMenu('collector', 'desktop')}
             aria-label={
@@ -1059,6 +1114,7 @@ export const Header = memo(function Header({
 
           <button
             type="button"
+            data-popover-switch
             className={cx(styles.iconBtn, styles.desktopOnly)}
             onClick={() => {
               setMenu(null);
@@ -1073,6 +1129,7 @@ export const Header = memo(function Header({
           <button
             ref={settingsRef}
             type="button"
+            data-popover-switch
             className={cx(styles.iconBtn, styles.settingsBtn)}
             onClick={() => toggleMenu('settings', 'desktop')}
             aria-label="Settings"
@@ -1088,14 +1145,11 @@ export const Header = memo(function Header({
 
       <SearchHistoryPopover
         open={historyPopoverOpen}
-        onClose={() => {
-          setHistoryPopoverOpen(false);
-          suppressBlurRecordRef.current = false;
-        }}
+        onClose={closeSearchHistory}
         anchorRef={searchFieldRef}
+        returnFocusRef={isMobileViewport ? filtersDesktopRef : searchInputRef}
         onRunEntry={runHistoryEntry}
         onOpenHelp={onOpenHelp}
-        restoreFocus={!isMobileViewport}
       />
 
       {brandOpen && isMobileViewport && (

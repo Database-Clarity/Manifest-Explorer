@@ -213,3 +213,9 @@
       calc(0.75rem + env(safe-area-inset-left));
   }
 }
+.shortcutGroupTitle {
+  margin: 0.75rem 0 0.25rem;
+  color: var(--text2);
+  font-size: 0.75rem;
+  font-weight: 600;
+}

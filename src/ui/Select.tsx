@@ -13,6 +13,7 @@ import {
 import { createPortal } from 'react-dom';
 import { applyPlacement, followPlacement, placeAnchored, visibleArea } from './anchorPlacement';
 import { ClearSearchInput } from './ClearSearchInput';
+import { consumeOutsidePress } from './Popover';
 import styles from './Select.module.scss';
 
 export interface SelectOption<T extends string = string> {
@@ -229,6 +230,10 @@ export function Select<T extends string = string>({
 
     const triggerRect = trigger.getBoundingClientRect();
     const area = visibleArea(window);
+    const popoverHeading = trigger.closest('[data-popover]')?.querySelector('[data-popover-heading]');
+    if (popoverHeading) {
+      area.top = Math.min(area.bottom, Math.max(area.top, popoverHeading.getBoundingClientRect().bottom + 2));
+    }
     const requestedWidth = minimumWidthInPixels(minPopupWidth);
     const maximumWidth =
       maxPopupWidth === undefined
@@ -297,17 +302,18 @@ export function Select<T extends string = string>({
 
   useEffect(() => {
     if (!open) return;
-    const outside = (event: Event): void => {
+    const outside = (event: PointerEvent): void => {
       const target = event.target;
       if (!(target instanceof Node)) return;
       if (popupRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
+      if (!(target instanceof Element && target.closest('[data-popover-close]'))) {
+        consumeOutsidePress(event);
+      }
       close();
     };
     document.addEventListener('pointerdown', outside, true);
-    document.addEventListener('mousedown', outside, true);
     return () => {
       document.removeEventListener('pointerdown', outside, true);
-      document.removeEventListener('mousedown', outside, true);
     };
   }, [close, open]);
 

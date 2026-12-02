@@ -1,6 +1,28 @@
 @use '../../styles/controls' as ctl;
 @use '../../styles/variables' as theme;
 
+// Size the label using its selected weight, independently of the visible text.
+@mixin stable-tab-label($weight) {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+
+  &::before {
+    display: block;
+    content: attr(data-label);
+    font-weight: $weight;
+    visibility: hidden;
+  }
+
+  > span {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
 .pane {
   position: relative;
   flex: 1 1 0;
@@ -56,6 +78,7 @@
   align-items: stretch;
   flex: 1 1 0%;
   min-width: 0;
+  padding-inline: 1px;
   overflow-x: auto;
   scrollbar-width: none;
 
@@ -330,7 +353,7 @@
 .sessionTab {
   display: inline-flex;
   align-items: center;
-  max-width: 14rem;
+  max-width: min(14rem, calc(100% - 2px));
   min-height: 1.875rem;
   border-right: 1px solid var(--hair);
   border-top: 2px solid transparent;
@@ -425,31 +448,37 @@
   }
 }
 
-// Mobile-only mirror of DiffTab's bucket trigger: at <=900px the compare
-// header hides its own bucket button, leaving no way to clear or assign the
-// Diff bucket. Hidden on desktop, where DiffTab's button remains visible.
-.sessionBucketBtn {
+// Keep the narrow-layout bucket action with the comparison, leaving room
+// for session labels in the strip above it.
+.mobileDiffActions {
   display: none;
 
   @media (max-width: 900px) {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0.25rem;
-    flex-shrink: 0;
-    height: 100%;
+    display: flex;
+    justify-content: flex-end;
+    flex: 0 0 auto;
     padding: 0 0.5rem;
-    border: 0;
-    border-left: 1px solid var(--hair);
+    border-bottom: 1px solid var(--line);
     background: var(--col);
-    color: var(--text2);
-    font: inherit;
-    font-size: 0.6875rem;
-    font-weight: 500;
-    white-space: nowrap;
-    cursor: pointer;
-    font-variant-numeric: tabular-nums;
   }
+}
+
+.mobileBucketBtn {
+  @include ctl.contain-focus-rings;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-height: 1.75rem;
+  padding: 0 0.5rem;
+  border: 0;
+  background: transparent;
+  color: var(--text2);
+  font: inherit;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
 
   @media (hover: hover) {
     &:hover {
@@ -473,9 +502,7 @@
 }
 
 .sessionTabLabel {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  @include stable-tab-label(600);
 }
 
 .sessionTabCat {
@@ -533,7 +560,7 @@
   }
 
   .sessionTab {
-    max-width: 10.5rem;
+    max-width: min(10.5rem, calc(100% - 2px));
   }
 }
 
@@ -786,6 +813,25 @@
   align-items: flex-start;
   gap: 0.625rem;
   min-width: 0;
+}
+
+.entityIconButton {
+  flex: 0 0 auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0.25rem;
+  background: transparent;
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover {
+      box-shadow: 0 0 0 1px var(--ctl-edge);
+    }
+  }
+
+  &:focus-visible {
+    @include ctl.focus-ring;
+  }
 }
 
 .entityTitleGroup {
@@ -1077,46 +1123,21 @@
   border-bottom-color: var(--accent-ink);
 }
 
+.tabLabelShort,
+.tabLabelFull {
+  @include stable-tab-label(700);
+  text-align: center;
+}
+
 .tabLabelShort {
   display: none;
 
-  &::after {
-    content: attr(data-label);
-    font-weight: 700;
-    height: 0;
-    overflow: hidden;
-    visibility: hidden;
-    pointer-events: none;
-    user-select: none;
-  }
-
   @include theme.mobile {
-    display: inline-flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    display: block;
   }
 }
 
 .tabLabelFull {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-
-  &::after {
-    content: attr(data-label);
-    font-weight: 700;
-    height: 0;
-    overflow: hidden;
-    visibility: hidden;
-    pointer-events: none;
-    user-select: none;
-  }
-
   @include theme.mobile {
     display: none;
   }
@@ -1185,10 +1206,7 @@
   }
 
   .tabLabelShort {
-    display: inline-flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
+    display: block;
   }
 }
 

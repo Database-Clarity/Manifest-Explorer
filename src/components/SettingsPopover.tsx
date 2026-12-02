@@ -22,6 +22,7 @@ import {
 } from '../ui/Icons';
 import { Popover } from '../ui/Popover';
 import { Select } from '../ui/Select';
+import { isDeepSearchActive } from '../utils/queryTokens';
 import styles from './SettingsPopover.module.scss';
 
 export interface SettingsPopoverProps {
@@ -154,6 +155,7 @@ function SettingsPopoverBody({
   const resetSettings = useSettingsStore((state) => state.resetSettings);
 
   const manifestStatus = useExplorerStore((state) => state.manifestStatus);
+  const deepSearch = useExplorerStore((state) => isDeepSearchActive(state.query, state.deepSearch));
   const tableTotal = manifestStatus.totalTableCount > 0 ? manifestStatus.totalTableCount : 98;
   const fuzzinessPercent = Math.round(fuzziness * 100);
   const fuzzinessTier = fuzzinessLevel(fuzziness);
@@ -170,11 +172,12 @@ function SettingsPopoverBody({
       anchorRef={anchorRef}
       align="end"
       label="Settings"
+      heading="Appearance"
       width="20rem"
+      stayBelowAnchor
     >
       <div className={styles.body}>
-        <section className={styles.section}>
-          <h2 className={styles.sectionTitle}>Appearance</h2>
+        <section className={styles.section} aria-label="Appearance">
           <div className={styles.row}>
             <span className={styles.rowLabel}>Theme</span>
             <div className={styles.segmented} role="group" aria-label="Theme">
@@ -254,12 +257,13 @@ function SettingsPopoverBody({
             role="switch"
             aria-checked={fuzzySearch}
             className={styles.switchRow}
+            disabled={deepSearch}
             onClick={() => setFuzzySearch(!fuzzySearch)}
           >
             <span className={styles.switchLabel}>
               <span className={styles.rowLabel}>Fuzzy search</span>
               <span className={styles.rowHint}>
-                Match results through typos across the manifest
+                {deepSearch ? 'Paused during Deep Search' : 'Match results through typos across the manifest'}
               </span>
             </span>
             <span
@@ -270,7 +274,7 @@ function SettingsPopoverBody({
             </span>
           </button>
           <div
-            className={`${styles.sliderBlock} ${fuzzySearch ? '' : styles.sliderBlockOff}`}
+            className={`${styles.sliderBlock} ${fuzzySearch && !deepSearch ? '' : styles.sliderBlockOff}`}
           >
             <div className={styles.sliderHead}>
               <span className={styles.rowLabel}>Fuzziness</span>
@@ -285,7 +289,7 @@ function SettingsPopoverBody({
               max={FUZZINESS_MAX}
               step={FUZZINESS_STEP}
               value={fuzziness}
-              disabled={!fuzzySearch}
+              disabled={!fuzzySearch || deepSearch}
               onChange={(event) => setFuzziness(Number(event.target.value))}
               aria-label="Search fuzziness"
               aria-valuetext={`${fuzzinessTier}, ${fuzzinessPercent}%`}
@@ -307,6 +311,7 @@ function SettingsPopoverBody({
                       value === queryPrecedence ? `${styles.segBtn} ${styles.segOn}` : styles.segBtn
                     }
                     aria-pressed={value === queryPrecedence}
+                    disabled={deepSearch}
                     onClick={() => setQueryPrecedence(value)}
                   >
                     {label}
@@ -315,7 +320,7 @@ function SettingsPopoverBody({
               </div>
             </div>
             <p className={styles.precedenceHint} aria-live="polite">
-              {queryPrecedence === 'dim' ? (
+              {deepSearch ? 'Paused during Deep Search' : queryPrecedence === 'dim' ? (
                 <>
                   <code>a b or c</code> → <code>a AND (b OR c)</code> — matches DIM.
                   Explicit &quot;and&quot; binds tighter than &quot;or&quot;.

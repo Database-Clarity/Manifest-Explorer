@@ -220,14 +220,18 @@ export const useDiffBucketStore = create<DiffBucketState>()(
       clearAll: () => set({ items: [], baseKey: null, targetKey: null }),
 
       setBase: (key) =>
-        set((state) => ({
-          baseKey: key !== null && state.items.some((item) => item.key === key) ? key : null,
-        })),
+        set((state) =>
+          key !== null && key === state.targetKey
+            ? state
+            : { baseKey: state.items.some((item) => item.key === key) ? key : null },
+        ),
 
       setTarget: (key) =>
-        set((state) => ({
-          targetKey: key !== null && state.items.some((item) => item.key === key) ? key : null,
-        })),
+        set((state) =>
+          key !== null && key === state.baseKey
+            ? state
+            : { targetKey: state.items.some((item) => item.key === key) ? key : null },
+        ),
 
       swapBaseTarget: () =>
         set((state) => ({ baseKey: state.targetKey, targetKey: state.baseKey })),
@@ -253,7 +257,11 @@ export const useDiffBucketStore = create<DiffBucketState>()(
           return {
             items,
             baseKey: base.key,
-            targetKey: target.key,
+            targetKey:
+              target.key === base.key
+                ? (state.targetKey !== base.key ? state.targetKey : null) ??
+                  items.find((item) => item.key !== base.key)?.key ?? null
+                : target.key,
             diffTabOpen: true,
             diffTabActive: true,
           };
@@ -288,7 +296,9 @@ export const useDiffBucketStore = create<DiffBucketState>()(
           items,
           baseKey: nextBaseKey,
           targetKey:
-            typeof value.targetKey === 'string' && validKeys.has(value.targetKey)
+            typeof value.targetKey === 'string' &&
+            value.targetKey !== nextBaseKey &&
+            validKeys.has(value.targetKey)
               ? value.targetKey
               : items.find((item) => item.key !== nextBaseKey)?.key ?? null,
           diffTabOpen: value.diffTabOpen === true,

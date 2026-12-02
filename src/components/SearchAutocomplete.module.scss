@@ -276,3 +276,12 @@
     display: none;
   }
 }
+.historyScope {
+  flex: 0 1 auto;
+  max-width: 7rem;
+  overflow: hidden;
+  color: var(--text3);
+  font-size: 0.6875rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

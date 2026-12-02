@@ -74,19 +74,24 @@
   white-space: nowrap;
 }
 
-.toolbarActions {
+.toolbarActions,
+.toolbarExports {
   display: flex;
   align-items: center;
   flex: 0 0 auto;
   justify-content: flex-end;
   min-width: 0;
-  margin-left: auto;
   gap: 0.25rem;
+}
+
+.toolbarActions {
+  margin-inline-start: auto;
 }
 
 .toolbarLeading {
   display: inline-flex;
   align-items: center;
+  flex: 0 0 auto;
   gap: 0.25rem;
   min-width: 0;
 }
@@ -175,10 +180,16 @@
   gap: 0.25rem;
 }
 
+.findToggle[aria-expanded='true'],
+.findToggle[aria-expanded='true']:hover:not(:disabled) {
+  border-color: var(--accent-ink);
+  background: color-mix(in srgb, var(--accent) 14%, var(--ctl));
+  color: var(--accent-ink);
+}
+
 .btnLabel {
   white-space: nowrap;
 }
-
 
 .changeNav {
   display: inline-flex;
@@ -186,10 +197,19 @@
   gap: 0.1875rem;
 }
 
+.previousChangeIcon {
+  transform: rotate(180deg);
+}
+
 .changePosition,
 .findCount {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.findCount {
+  margin-inline: 0.25rem 0.375rem;
+  text-align: end;
 }
 
 .layoutIcon {
@@ -233,6 +253,7 @@
 
   .toolbarInfo,
   .toolbarActions,
+  .toolbarExports,
   .changeNav {
     gap: 0.125rem;
   }
@@ -242,8 +263,15 @@
     font-size: 0.6875rem;
   }
 
+  .toolbarInfo,
   .summary {
+    flex-shrink: 1;
+  }
+
+  .summary {
+    overflow: hidden;
     font-size: 0.6875rem;
+    text-overflow: ellipsis;
     white-space: nowrap;
   }
 
@@ -258,7 +286,7 @@
   }
 }
 
-@container (max-width: 32rem) {
+@container (max-width: 44rem) {
   .layoutLabel,
   .wrapLabel {
     @include visually-hidden;
@@ -279,11 +307,24 @@
   }
 }
 
-@container (max-width: 24rem) {
-  .toolbarInfo:has(.toolbarLeading) .summary {
-    @include visually-hidden;
-  }
+@container (32rem < width <= 52rem) {
+  .exportButton {
+    width: auto;
+    padding-inline: 0.375rem;
 
+    .btnLabel {
+      display: inline;
+    }
+  }
+}
+
+@container (32rem < width <= 40rem) {
+  .exportButton svg {
+    display: none;
+  }
+}
+
+@container (max-width: 24rem) {
   .toolbarBtn,
   .wrapToggle,
   .iconToolbarBtn {
@@ -754,11 +795,86 @@
   .layoutToggle {
     display: none;
   }
+
+  @container (max-width: 26rem) {
+    .toolbarInfo:has(.toolbarLeading) .summary {
+      @include visually-hidden;
+    }
+  }
 }
 
-// Keep narrow toolbar actions in a single row even on touch screens.
 @container (max-width: 32rem) {
-  .iconToolbarBtn {
-    min-width: 1.75rem;
+  .toolbar .iconToolbarBtn {
+    min-width: 0;
+  }
+}
+
+@container (max-width: 21rem) {
+  .toolbar .toolbarBtn,
+  .toolbar .wrapToggle {
+    width: 1.625rem;
+    min-width: 1.625rem;
+  }
+}
+
+// A narrow desktop inspector keeps the export labels and split layout controls
+// on separate rows. The mobile viewer hides the layout control and uses one row.
+@media (width > 700px) {
+  @container (max-width: 32rem) {
+    .toolbar {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) max-content;
+      grid-template-areas:
+        'mode actions'
+        'summary exports';
+    }
+
+    .toolbarInfo {
+      display: contents;
+    }
+
+    .toolbarLeading {
+      grid-area: mode;
+    }
+
+    .summary {
+      grid-area: summary;
+    }
+
+    .toolbarActions {
+      grid-area: actions;
+      margin-inline-start: 0;
+    }
+
+    .toolbarExports {
+      grid-area: exports;
+    }
+
+    .toolbar .exportButton {
+      width: auto;
+      min-width: 2rem;
+      padding-inline: 0.375rem;
+
+      svg {
+        display: none;
+      }
+
+      .btnLabel {
+        display: inline;
+      }
+    }
+  }
+
+  @container (max-width: 22rem) {
+    .toolbar {
+      grid-template-areas:
+        'mode summary'
+        'actions actions'
+        'exports exports';
+    }
+
+    .summary {
+      text-align: end;
+    }
   }
 }

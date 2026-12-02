@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent,
   type PointerEvent,
   type ReactNode,
   type RefObject,
@@ -21,7 +22,7 @@ import type {
   ReverseReferenceResponse,
   VariantItem,
 } from '../../types/manifest';
-import { toSignedHash, toUnsignedHash } from '../../manifest/hash';
+import { bungieAssetUrl, toSignedHash, toUnsignedHash } from '../../manifest/hash';
 import { getShortTableName } from '../../manifest/tables';
 import {
   fallbackEntryLabel,
@@ -72,6 +73,9 @@ const LazyDiffTab = lazy(() =>
 );
 const LazyHistoryTab = lazy(() =>
   import('./HistoryTab').then((module) => ({ default: module.HistoryTab })),
+);
+const LazyImageLightbox = lazy(() =>
+  import('./ImageLightbox').then((module) => ({ default: module.ImageLightbox })),
 );
 
 function InspectorTabFallback(): ReactNode {
@@ -155,6 +159,10 @@ export interface DefinitionInspectorProps {
   onLoadFullItem: () => void;
   onLoadPriorityTable: (table: string) => void;
   onRetry: () => void;
+  /** Navigate directly to a release in `/history` (optionally opening the matching entry). */
+  onOpenHistoryRelease?: (versionIndex: number, table: string, hash: number) => void;
+  /** Mobile Results-pane back handler that distinguishes pushed history vs cold shared links. */
+  onCloseMobileInspector?: () => void;
 }
 
 type InspectorViewTab = Exclude<InspectorTab, 'diff'> | 'history';
@@ -167,6 +175,26 @@ const TABS: ReadonlyArray<{ id: InspectorViewTab; label: string; shortLabel: str
   { id: 'raw', label: 'Raw', shortLabel: 'Raw' },
   { id: 'history', label: 'History', shortLabel: 'Hist' },
 ];
+
+function moveTabFocus(event: KeyboardEvent<HTMLDivElement>, scrollContainer: HTMLElement | null): void {
+  const { key, target, currentTarget: tabList } = event;
+  if (!(target instanceof HTMLButtonElement) || target.getAttribute('role') !== 'tab') return;
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
+
+  const tabs = Array.from(tabList.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+  const index = tabs.indexOf(target);
+  const nextIndex = key === 'Home' ? 0 : key === 'End' ? tabs.length - 1
+    : (index + (key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+  const nextTab = tabs[nextIndex];
+  if (!nextTab) return;
+  event.preventDefault();
+  nextTab.focus({ preventScroll: true });
+  if (scrollContainer?.contains(nextTab)) {
+    const scrollTarget = scrollContainer === tabList ? nextTab : nextTab.parentElement ?? nextTab;
+    scrollTabIntoView(scrollContainer, scrollTarget, 1);
+  }
+}
 
 function DefinitionInspectorImpl({
   width,
@@ -202,6 +230,8 @@ function DefinitionInspectorImpl({
   onLoadFullItem,
   onLoadPriorityTable,
   onRetry,
+  onOpenHistoryRelease,
+  onCloseMobileInspector,
 }: DefinitionInspectorProps): ReactNode {
   const sessions = useExplorerStore((s) => s.sessions);
   const activeSessionIndex = useExplorerStore((s) => s.activeSessionIndex);
@@ -212,6 +242,8 @@ function DefinitionInspectorImpl({
   const activeViewTab = activeTab as InspectorViewTab;
   const diffTabOpen = useDiffBucketStore((s) => s.diffTabOpen);
   const diffTabActive = useDiffBucketStore((s) => s.diffTabActive);
+  const diffBaseKey = useDiffBucketStore((s) => s.baseKey);
+  const diffTargetKey = useDiffBucketStore((s) => s.targetKey);
   const bucketItems = useDiffBucketStore((s) => s.items);
   const openDiffTab = useDiffBucketStore((s) => s.openDiffTab);
   const closeDiffTab = useDiffBucketStore((s) => s.closeDiffTab);
@@ -249,6 +281,7 @@ function DefinitionInspectorImpl({
     (detail.hash >>> 0) === (currentRef.hash >>> 0);
 
   const treeSessions = useRef(new Map<string, JsonTreeSession>());
+  const rawHorizontalScroll = useRef(new Map<string, number>());
   const [referenceJump, setReferenceJump] = useState<{ entryKey: string; path: string } | null>(null);
   const requestedFullForJump = useRef<typeof referenceJump>(null);
   const entryKey = currentRef
@@ -269,6 +302,9 @@ function DefinitionInspectorImpl({
     )));
     for (const key of treeSessions.current.keys()) {
       if (!liveKeys.has(key)) treeSessions.current.delete(key);
+    }
+    for (const key of rawHorizontalScroll.current.keys()) {
+      if (!liveKeys.has(key)) rawHorizontalScroll.current.delete(key);
     }
   }, [sessions]);
 
@@ -296,6 +332,10 @@ function DefinitionInspectorImpl({
   const [tabsOverflowing, setTabsOverflowing] = useState(false);
   const [tabsMenuOpen, setTabsMenuOpen] = useState(false);
   const [tabsMenuFilter, setTabsMenuFilter] = useState('');
+  const [focusedSessionTab, setFocusedSessionTab] = useState<string | null>(null);
+  const [focusedViewTab, setFocusedViewTab] = useState<InspectorViewTab | null>(null);
+  const [iconPreview, setIconPreview] = useState<{ entryKey: string; path: string } | null>(null);
+  const closeIconPreview = useCallback(() => setIconPreview(null), []);
   const definitionKey = detail ? `${detail.table}:${detail.hash}` : '';
   const [visitedTabState, setVisitedTabState] = useState<{
     definitionKey: string;
@@ -359,8 +399,12 @@ function DefinitionInspectorImpl({
   useLayoutEffect(() => {
     const scrollActiveTab = (): void => {
       const container = sessionTabsScrollRef.current;
-      const tab = activeSessionTabRef.current;
-      if (container && tab) scrollTabIntoView(container, tab);
+      if (!container) return;
+      const focused = document.activeElement;
+      const tab = focused?.getAttribute('role') === 'tab' && container.contains(focused)
+        ? focused.parentElement
+        : activeSessionTabRef.current;
+      if (tab) scrollTabIntoView(container, tab, 1);
     };
     scrollActiveTab();
 
@@ -371,9 +415,9 @@ function DefinitionInspectorImpl({
 
     const timer = window.setTimeout(scrollActiveTab, 0);
     return () => window.clearTimeout(timer);
-  }, [activeSessionIndex, sessions.length, mobileInspectorOpen, tabsOverflowing, width]);
+  }, [activeSessionIndex, diffTabActive, diffTabOpen, sessions.length, mobileInspectorOpen, tabsOverflowing, width]);
 
-  // Synchronously persist the current scroll container's scrollTop before leaving
+  // Synchronously persist the current scroll offsets before leaving.
   const flushScroll = useCallback(() => {
     if (scrollTimerRef.current !== null) {
       window.clearTimeout(scrollTimerRef.current);
@@ -385,8 +429,11 @@ function DefinitionInspectorImpl({
     );
     if (scroller) {
       saveEntryScroll(activeTab, scroller.scrollTop);
+      if (activeTab === 'raw' && !rawWrapped && entryKey) {
+        rawHorizontalScroll.current.set(entryKey, scroller.scrollLeft);
+      }
     }
-  }, [activeTab, saveEntryScroll]);
+  }, [activeTab, entryKey, rawWrapped, saveEntryScroll]);
 
   const handlePanelScrollCapture = useCallback(
     (event: UIEvent<HTMLDivElement>) => {
@@ -396,6 +443,9 @@ function DefinitionInspectorImpl({
       }
       const top = target.scrollTop;
       liveScrollRef.current = { tab: activeTab, top };
+      if (activeTab === 'raw' && !rawWrapped && entryKey) {
+        rawHorizontalScroll.current.set(entryKey, target.scrollLeft);
+      }
 
       if (scrollTimerRef.current !== null) {
         window.clearTimeout(scrollTimerRef.current);
@@ -405,7 +455,7 @@ function DefinitionInspectorImpl({
         saveEntryScroll(liveScrollRef.current.tab, liveScrollRef.current.top);
       }, 120);
     },
-    [activeTab, saveEntryScroll],
+    [activeTab, entryKey, rawWrapped, saveEntryScroll],
   );
 
   useEffect(
@@ -436,10 +486,14 @@ function DefinitionInspectorImpl({
       );
       if (scroller) {
         scroller.scrollTop = targetScrollTop;
+        if (activeTab === 'raw' && !rawWrapped) {
+          scroller.scrollLeft = rawHorizontalScroll.current.get(entryKey) ?? 0;
+        }
       }
     };
 
     apply();
+    if (activeTab === 'raw') return;
     raf1 = window.requestAnimationFrame(() => {
       apply();
       if (targetScrollTop > 0) {
@@ -455,11 +509,13 @@ function DefinitionInspectorImpl({
     activeSession?.id,
     historyIndex,
     activeTab,
+    entryKey,
     jumpPathAvailable,
     diffTabActive,
     detail?.table,
     detail?.hash,
     detail?.isLite,
+    rawWrapped,
     targetScrollTop,
   ]);
 
@@ -516,13 +572,17 @@ function DefinitionInspectorImpl({
 
   const handleMobileBackToResults = useCallback(() => {
     flushScroll();
+    if (onCloseMobileInspector) {
+      onCloseMobileInspector();
+      return;
+    }
     const state = window.history.state as { mobileInspector?: boolean } | null;
     if (state?.mobileInspector === true) {
       window.history.back();
     } else {
       setMobileInspectorOpen(false);
     }
-  }, [flushScroll, setMobileInspectorOpen]);
+  }, [flushScroll, onCloseMobileInspector, setMobileInspectorOpen]);
 
   const handleForwardClick = useCallback(() => {
     flushScroll();
@@ -674,9 +734,9 @@ function DefinitionInspectorImpl({
   const parentArtifact = (detail?.overview as OverviewWithParentArtifact | undefined)
     ?.parentArtifact;
   const iconPath =
-    typeof displayProps?.icon === 'string'
-      ? displayProps.icon
-      : activeEntry?.icon;
+    (detailMatchesCurrentRef && typeof displayProps?.icon === 'string' && displayProps.icon.trim()) ||
+    activeEntry?.icon || currentRef?.icon;
+  const canPreviewIcon = Boolean(iconPath && !iconPath.includes('/img/misc/missing_icon_d2.png'));
   const watermarkPath =
     typeof detail?.data.iconWatermark === 'string'
       ? detail.data.iconWatermark
@@ -799,11 +859,38 @@ function DefinitionInspectorImpl({
 
   const wrapToggle = (
     <button type="button" className={`${styles.actionBtn} ${styles.wrapToggle}`}
-      aria-pressed={rawWrapped} onClick={() => setRawWrapped((wrapped) => !wrapped)}
+      aria-pressed={rawWrapped} onClick={() => {
+        flushScroll();
+        setRawWrapped((wrapped) => !wrapped);
+      }}
       title="Wrap long JSON lines">
       Wrap
     </button>
   );
+  const shareComparison = diffTabActive && diffBaseKey !== null && diffTargetKey !== null;
+  const shareTabsLabel = sessions.length > 1 ? `Share tabs (${sessions.length})` : 'Share tab';
+  const rovingSessionTab =
+    focusedSessionTab && (focusedSessionTab === 'diff'
+      ? diffTabOpen
+      : sessions.some((session) => session.id === focusedSessionTab))
+      ? focusedSessionTab
+      : diffTabActive ? 'diff' : activeSession?.id;
+  const handleShare = (): void => {
+    if (shareComparison) {
+      const params = new URLSearchParams({ diffBase: diffBaseKey, diffTarget: diffTargetKey });
+      void copyText(
+        `${window.location.origin}${window.location.pathname}#/?${params}`,
+        'Copied shareable comparison link',
+      );
+      return;
+    }
+    void copyText(
+      buildTabGroupShareUrl(),
+      sessions.length > 1
+        ? `Copied shareable link for ${sessions.length} open tabs`
+        : 'Copied shareable tab link',
+    );
+  };
 
   if (!currentRef && !diffTabOpen) {
     return null;
@@ -854,7 +941,14 @@ function DefinitionInspectorImpl({
 
       {/* Open-definitions tab strip with tab-group sharing */}
       {(sessions.length >= 1 || diffTabOpen) && (
-        <div className={styles.sessionBar} role="tablist" aria-label="Open definitions">
+        <div
+          className={styles.sessionBar} role="tablist" aria-label="Open definitions"
+          onKeyDown={(event) => moveTabFocus(event, sessionTabsScrollRef.current)}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget) ||
+              event.relatedTarget?.getAttribute('role') !== 'tab') setFocusedSessionTab(null);
+          }}
+        >
           <button
             type="button"
             className={styles.sessionBackBtn}
@@ -875,6 +969,8 @@ function DefinitionInspectorImpl({
                 type="button"
                 role="tab"
                 aria-selected={diffTabActive}
+                tabIndex={rovingSessionTab === 'diff' ? 0 : -1}
+                onFocus={() => setFocusedSessionTab('diff')}
                 className={styles.sessionTabBtn}
                 onClick={() => {
                   flushScroll();
@@ -884,7 +980,7 @@ function DefinitionInspectorImpl({
                 title="Compare definitions in the Diff bucket"
               >
                 <DiffIcon size={13} />
-                <span className={styles.sessionTabLabel}>Diff</span>
+                <span className={styles.sessionTabLabel} data-label="Diff"><span>Diff</span></span>
                 {bucketItems.length > 0 ? (
                   <span className={styles.diffCount}>{bucketItems.length}</span>
                 ) : null}
@@ -944,6 +1040,8 @@ function DefinitionInspectorImpl({
                     type="button"
                     role="tab"
                     aria-selected={isActive}
+                    tabIndex={rovingSessionTab === session.id ? 0 : -1}
+                    onFocus={() => setFocusedSessionTab(session.id)}
                     className={styles.sessionTabBtn}
                     onClick={() => handleSessionSwitch(idx)}
                     title={
@@ -953,7 +1051,9 @@ function DefinitionInspectorImpl({
                     }
                   >
                     {cur?.icon && <BungieIcon icon={cur.icon} size={16} />}
-                    <span className={styles.sessionTabLabel}>{tabLabel}</span>
+                    <span className={styles.sessionTabLabel} data-label={tabLabel}>
+                      <span>{tabLabel}</span>
+                    </span>
                     {cur?.hasCoTables && cur.label && (
                       <span className={styles.sessionTabCat}>
                         {getShortTableName(cur.table)}
@@ -996,31 +1096,16 @@ function DefinitionInspectorImpl({
               </button>
             </div>
           )}
-          {sessions.length > 0 ? <button
+          {sessions.length > 0 || shareComparison ? <button
             type="button"
             className={styles.sessionShareBtn}
-            onClick={() =>
-              copyText(
-                buildTabGroupShareUrl(),
-                sessions.length > 1
-                  ? `Copied shareable link for ${sessions.length} open tabs`
-                  : 'Copied shareable tab link',
-              )
-            }
-            title={
-              sessions.length > 1
-                ? `Share tabs (${sessions.length})`
-                : 'Share tab'
-            }
-            aria-label={
-              sessions.length > 1
-                ? `Share tabs (${sessions.length})`
-                : 'Share tab'
-            }
+            onClick={handleShare}
+            title={shareComparison ? 'Share comparison' : shareTabsLabel}
+            aria-label={shareComparison ? 'Share diff' : shareTabsLabel}
           >
             <LinkIcon size={12} />
             <span className={styles.shareTabsLabel}>
-              {sessions.length > 1 ? `Share tabs (${sessions.length})` : 'Share'}
+              {shareComparison ? 'Share diff' : sessions.length > 1 ? shareTabsLabel : 'Share'}
             </span>
           </button>
           : null}
@@ -1194,20 +1279,6 @@ function DefinitionInspectorImpl({
             <>
               <button
                 type="button"
-                className={styles.sessionBucketBtn}
-                aria-haspopup="dialog"
-                aria-expanded={diffBucketPopoverOpen}
-                title="Manage or clear Diff bucket"
-                onClick={(event) => {
-                  diffBucketTriggerRef.current = event.currentTarget;
-                  setDiffBucketPopoverOpen((open) => !open);
-                }}
-              >
-                <DiffIcon size={13} />
-                <span>Bucket ({bucketItems.length})</span>
-              </button>
-              <button
-                type="button"
                 className={`${styles.iconBtn} ${styles.sessionAction} ${styles.desktopCloseBtn}`}
                 onClick={toggleInspectorMaximized}
                 aria-label={inspectorMaximized ? 'Restore split view' : 'Maximize inspector'}
@@ -1350,12 +1421,18 @@ function DefinitionInspectorImpl({
       {!diffTabActive && currentRef ? (
       <div className={styles.entityHeader}>
         <div className={styles.entityIdentity}>
-          <BungieIcon
-            icon={iconPath}
-            watermark={watermarkPath}
-            isEnhanced={isEnhanced}
-            size={44}
-          />
+          {canPreviewIcon && iconPath ? (
+            <button type="button" className={styles.entityIconButton}
+              aria-label={`Preview ${itemName} icon`} title="Preview icon"
+              onClick={(event) => {
+                event.currentTarget.focus({ preventScroll: true });
+                setIconPreview({ entryKey, path: iconPath });
+              }}>
+              <BungieIcon icon={iconPath} watermark={watermarkPath} isEnhanced={isEnhanced} size={44} />
+            </button>
+          ) : (
+            <BungieIcon icon={iconPath} watermark={watermarkPath} isEnhanced={isEnhanced} size={44} />
+          )}
           <div className={styles.entityTitleGroup}>
             <div className={styles.entityNameRow}>
               <h2 className={styles.entityTitle}>{itemName}</h2>
@@ -1487,7 +1564,14 @@ function DefinitionInspectorImpl({
 
       {/* Equal-width centered tabs on phones, compact left-aligned on desktop */}
       {!diffTabActive && currentRef ? (
-      <div className={styles.tabBar} role="tablist" aria-label="Inspector views">
+      <div
+        className={styles.tabBar} role="tablist" aria-label="Inspector views"
+        onKeyDown={(event) => moveTabFocus(event, event.currentTarget)}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget) ||
+            event.relatedTarget?.getAttribute('role') !== 'tab') setFocusedViewTab(null);
+        }}
+      >
         {TABS.map((tab) => {
           const selected = activeViewTab === tab.id;
           let countBadge = '';
@@ -1502,16 +1586,16 @@ function DefinitionInspectorImpl({
               type="button"
               role="tab"
               aria-selected={selected}
+              tabIndex={(focusedViewTab ?? activeViewTab) === tab.id ? 0 : -1}
+              onFocus={() => setFocusedViewTab(tab.id)}
               className={`${styles.tabBtn} ${selected ? styles.tabActive : ''}`}
               onClick={() => handleSubTabChange(tab.id)}
             >
               <span className={styles.tabLabelFull} data-label={`${tab.label}${countBadge}`}>
-                {tab.label}
-                {countBadge}
+                <span>{tab.label}{countBadge}</span>
               </span>
               <span className={styles.tabLabelShort} data-label={`${tab.shortLabel}${countBadge}`}>
-                {tab.shortLabel}
-                {countBadge}
+                <span>{tab.shortLabel}{countBadge}</span>
               </span>
             </button>
           );
@@ -1547,6 +1631,22 @@ function DefinitionInspectorImpl({
       {/* Tab panel (captures scroll across every tab for history state persistence) */}
       {diffTabOpen ? (
         <div className={styles.diffPanel} hidden={!diffTabActive}>
+          <div className={styles.mobileDiffActions}>
+            <button
+              type="button"
+              className={styles.mobileBucketBtn}
+              aria-haspopup="dialog"
+              aria-expanded={diffBucketPopoverOpen}
+              title="Manage or clear Diff bucket"
+              onClick={(event) => {
+                diffBucketTriggerRef.current = event.currentTarget;
+                setDiffBucketPopoverOpen((open) => !open);
+              }}
+            >
+              <DiffIcon size={13} />
+              <span>Bucket ({bucketItems.length})</span>
+            </button>
+          </div>
           <Suspense fallback={<InspectorTabFallback />}>
             <LazyDiffTab
               baseDetail={baseDetail}
@@ -1723,6 +1823,8 @@ function DefinitionInspectorImpl({
                     key={`${detail.table}:${detail.hash}`}
                     table={currentRef.table}
                     hash={currentRef.hash}
+                    isLite={detail.isLite}
+                    onOpenHistoryRelease={onOpenHistoryRelease}
                     currentData={detail.data}
                     resolvedRefs={detail.resolvedRefs}
                     imageScaling={imageScaling}
@@ -1741,6 +1843,17 @@ function DefinitionInspectorImpl({
           </div>
         )}
       </div>
+      ) : null}
+      {!diffTabActive && iconPreview?.entryKey === entryKey ? (
+        <Suspense fallback={null}>
+          <LazyImageLightbox
+            url={bungieAssetUrl(iconPreview.path)}
+            path={iconPreview.path}
+            defaultScaling={imageScaling}
+            onClose={closeIconPreview}
+            onCopy={copyText}
+          />
+        </Suspense>
       ) : null}
     </aside>
   );

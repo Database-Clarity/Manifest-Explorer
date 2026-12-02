@@ -316,3 +316,47 @@ it('reconstructs the Compare snapshots only when the inspector enters Compare mo
   expect(reconstructRevisionSnapshot).toHaveBeenCalledOnce();
   expect(host.querySelector('[aria-label="JSON diff"]')).not.toBeNull();
 });
+
+it('keeps archive cards and comparison controls browsable while waiting for the full definition', async () => {
+  const openRelease = vi.fn();
+  const props: React.ComponentProps<typeof HistoryTab> = {
+    table: entryA.table,
+    hash: entryA.hash,
+    currentData: { displayProperties: { name: 'History A' } },
+    resolvedRefs: {},
+    imageScaling: 'sharp',
+    onNavigateRef: vi.fn(),
+    onCopy: vi.fn(),
+    onOpenHistoryRelease: openRelease,
+    isLite: true,
+  };
+  const host = mount(createElement(HistoryTab, props));
+  await settle();
+  const root = mounted.find((view) => view.host === host)!.root;
+  const release = host.querySelector<HTMLAnchorElement>('a[href="/history/5"]')!;
+  expect(release.textContent).toBe('View release');
+  act(() => release.click());
+  expect(openRelease).toHaveBeenCalledWith(5, entryA.table, entryA.hash);
+
+  expect(host.textContent).toContain('Modified · 1 field');
+  expect(host.querySelector('article [role="status"]')?.textContent).toContain('Waiting for the full definition');
+  expect(reconstructRevisionPair).not.toHaveBeenCalled();
+  expect(host.querySelector('button[aria-label="Download JSON snapshot"]')).toBeNull();
+
+  clickButton(host, 'Compare');
+  expect(host.querySelector('[role="status"]')?.textContent).toContain('Waiting for the full definition');
+  expect(reconstructRevisionSnapshot).not.toHaveBeenCalled();
+  expect(host.querySelector('[aria-label="JSON diff"]')).toBeNull();
+
+  act(() => root.render(createElement(HistoryTab, {
+    ...props,
+    currentData: { payload: { nested: { value: 'after' } } },
+    isLite: false,
+  })));
+  expect(host.querySelector('[aria-label="JSON diff"]')).not.toBeNull();
+  expect(reconstructRevisionSnapshot).toHaveBeenCalledOnce();
+
+  clickButton(host, 'Updates');
+  expect(host.querySelector('article [aria-label="JSON diff"]')).not.toBeNull();
+  expect(reconstructRevisionPair).toHaveBeenCalledOnce();
+});

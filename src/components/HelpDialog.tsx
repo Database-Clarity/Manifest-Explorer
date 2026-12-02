@@ -26,6 +26,22 @@ const SHORTCUTS: ReadonlyArray<readonly [string, string]> = [
   ['?', 'Open this reference'],
 ];
 
+const VIEW_SHORTCUTS = [
+  ['Formatted', [
+    ['Enter / Shift+Enter', 'Next or previous match in Find'],
+  ]],
+  ['Diff', [
+    ['Ctrl/Cmd+F', 'Open Find while focused in the diff'],
+    ['Enter / Shift+Enter', 'Next or previous match in Find'],
+    ['Alt+↑ / Alt+↓', 'Jump to the previous or next change'],
+  ]],
+  ['Image viewer', [
+    ['+ / −', 'Zoom in or out'],
+    ['0 / R', 'Reset the image to fit'],
+    ['Space + drag', 'Pan the image'],
+  ]],
+] as const;
+
 const OPERATORS: ReadonlyArray<readonly [string, string]> = [
   ['tier:exotic element:solar', 'Filters AND together by default'],
   ['element:solar or element:arc', 'OR two alternatives — parenthesize to group them'],
@@ -182,6 +198,19 @@ export function HelpDialog({ open, onClose }: HelpDialogProps): ReactNode {
                 </div>
               ))}
             </div>
+            {VIEW_SHORTCUTS.map(([heading, shortcuts]) => (
+              <section key={heading}>
+                <h4 className={styles.shortcutGroupTitle}>{heading}</h4>
+                <div className={styles.rows}>
+                  {shortcuts.map(([keys, description]) => (
+                    <div key={keys} className={styles.row}>
+                      <kbd className={styles.kbd}>{keys}</kbd>
+                      <span className={styles.rowText}>{description}</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            ))}
           </section>
 
           <section className={styles.column} aria-labelledby={operatorsId}>

@@ -324,16 +324,27 @@ describe('Select', () => {
     expect(popup().querySelectorAll('[role="option"]')).toHaveLength(0);
   });
 
-  it('closes when the pointer goes outside the trigger and popup', () => {
+  it('closes on an outside press and activates the outside control on the next press', () => {
     renderSelect();
     act(() => trigger().click());
 
     const outside = document.createElement('button');
+    const activate = vi.fn();
+    outside.addEventListener('click', activate);
     document.body.append(outside);
+    const press = () => outside.dispatchEvent(new MouseEvent('pointerdown', {
+      bubbles: true,
+      cancelable: true,
+    }));
     act(() => {
-      outside.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+      press();
     });
     expect(document.querySelector('[data-select-popup]')).toBeNull();
+    outside.click();
+    expect(activate).not.toHaveBeenCalled();
+    press();
+    outside.click();
+    expect(activate).toHaveBeenCalledOnce();
     outside.remove();
   });
 

@@ -40,30 +40,39 @@ function bucketLabel(item: DiffBucketItem): string {
   return item.name.trim() || `${getShortTableName(item.table)} #${item.hash}`;
 }
 
-function triggerLabel(item: DiffBucketItem): ReactNode {
-  const name = item.name.trim();
-  const prefix = name || `${getShortTableName(item.table)}\u00a0`;
-
+function triggerLabel(side: 'Base' | 'Target', item: DiffBucketItem | null): ReactNode {
+  const name = item?.name.trim();
   return (
-    <span className={`${styles.triggerValue} ${!name ? styles.triggerValueUnnamed : ''}`}>
-      {item.icon ? <BungieIcon icon={item.icon} size={18} className={styles.triggerIcon} /> : null}
-      <span className={styles.triggerName}>{prefix}</span>
-      <span className={styles.triggerHash}>{name ? item.hash : `#${item.hash}`}</span>
+    <span className={styles.triggerContent}>
+      <span className={styles.triggerSide} aria-hidden="true">{side}</span>
+      {item ? (
+        <span className={`${styles.triggerValue} ${!name ? styles.triggerValueUnnamed : ''}`}>
+          <span className={styles.triggerIdentity}>
+            {item.icon ? <BungieIcon icon={item.icon} size={18} className={styles.triggerIcon} /> : null}
+            <span className={styles.triggerName}>{name || getShortTableName(item.table)}</span>
+          </span>
+          <span className={styles.triggerHash}>{name ? item.hash : `#${item.hash}`}</span>
+        </span>
+      ) : <span className={styles.triggerPlaceholder}>Choose {side.toLowerCase()}</span>}
     </span>
   );
 }
 
-function optionFor(item: DiffBucketItem): SelectOption<string> {
+function optionFor(item: DiffBucketItem, assignedSide?: 'Base' | 'Target'): SelectOption<string> {
   return {
     value: item.key,
     label: bucketLabel(item),
     keywords: `${item.table} ${getShortTableName(item.table)} ${item.hash} ${item.subtitle}`,
+    disabled: assignedSide !== undefined,
     renderOption: (_option, state) => (
       <span className={styles.selectOption}>
         <BungieIcon icon={item.icon} size={22} />
         <span className={styles.selectOptionText}>
           <strong>{bucketLabel(item)}</strong>
-          <small>{getShortTableName(item.table)} · {item.hash}</small>
+          <small>
+            {assignedSide && `Selected as ${assignedSide} · `}
+            {getShortTableName(item.table)} · {item.hash}
+          </small>
         </span>
         {state.current ? <CheckIcon size={13} /> : null}
       </span>
@@ -119,7 +128,14 @@ export const DiffTab = memo(function DiffTab({
   const targetItem = items.find((item) => item.key === targetKey) ?? null;
   const searchResultAddCount = Math.min(searchResults.length, DIFF_BUCKET_BULK_CAP);
 
-  const selectOptions = useMemo(() => items.map(optionFor), [items]);
+  const baseOptions = useMemo(
+    () => items.map((item) => optionFor(item, item.key === targetKey ? 'Target' : undefined)),
+    [items, targetKey],
+  );
+  const targetOptions = useMemo(
+    () => items.map((item) => optionFor(item, item.key === baseKey ? 'Base' : undefined)),
+    [baseKey, items],
+  );
   const mergedResolvedRefs = useMemo(
     () => ({
       ...(baseDetail?.resolvedRefs ?? {}),
@@ -171,7 +187,20 @@ export const DiffTab = memo(function DiffTab({
     },
     [onNavigateRef, setBucketOpen],
   );
-  const showDiffEmptyActions = (items.length < 2);
+  const removeBucketItem = (key: string): void => {
+    const previous = useDiffBucketStore.getState();
+    removeItem(key);
+    const next = useDiffBucketStore.getState();
+    const changes = (['baseKey', 'targetKey'] as const).flatMap((side) => {
+      if (previous[side] === next[side]) return [];
+      const label = side === 'baseKey' ? 'Base' : 'Target';
+      const replacement = next.items.find((item) => item.key === next[side]);
+      return replacement ? [`Set ${bucketLabel(replacement)} as ${label}`] : [`${label} is now empty`];
+    });
+    if (changes.length > 0) {
+      pushNotice({ id: DIFF_BUCKET_NOTICE_ID, tone: 'info', message: changes.join('. ') });
+    }
+  };
 
   const modeToggle = (
     <div className={styles.modeToggle} role="group" aria-label="Diff view">
@@ -200,21 +229,21 @@ export const DiffTab = memo(function DiffTab({
   return (
     <section className={styles.diffTab} aria-label="Compare definitions">
       <header className={styles.compareHeader}>
-        <label className={styles.selectGroup}>
-          <span>Base</span>
+        <div className={styles.selectGroup}>
+          <span aria-hidden="true">Base</span>
           <Select
             className={styles.itemSelect}
             value={baseKey ?? ''}
-            options={selectOptions}
+            options={baseOptions}
             aria-label="Base definition"
             disabled={items.length === 0}
-            displayLabel={baseItem ? triggerLabel(baseItem) : 'Choose base'}
+            displayLabel={triggerLabel('Base', baseItem)}
             minPopupWidth={356}
             searchable={items.length > 8}
             searchPlaceholder="Search bucket…"
             onChange={chooseBase}
           />
-        </label>
+        </div>
         <button
           type="button"
           className={styles.swapButton}
@@ -225,21 +254,21 @@ export const DiffTab = memo(function DiffTab({
         >
           <SwapIcon size={14} />
         </button>
-        <label className={styles.selectGroup}>
-          <span>Target</span>
+        <div className={styles.selectGroup}>
+          <span aria-hidden="true">Target</span>
           <Select
             className={styles.itemSelect}
             value={targetKey ?? ''}
-            options={selectOptions}
+            options={targetOptions}
             aria-label="Target definition"
             disabled={items.length === 0}
-            displayLabel={targetItem ? triggerLabel(targetItem) : 'Choose target'}
+            displayLabel={triggerLabel('Target', targetItem)}
             minPopupWidth={356}
             searchable={items.length > 8}
             searchPlaceholder="Search bucket…"
             onChange={chooseTarget}
           />
-        </label>
+        </div>
         <button
           ref={bucketTriggerRef}
           type="button"
@@ -260,11 +289,12 @@ export const DiffTab = memo(function DiffTab({
           anchorRef={bucketTriggerRef}
           align="end"
           label="Diff bucket"
+          heading="Diff bucket"
           width="min(30rem, calc(100vw - 1rem))"
         >
           <div className={styles.bucketPanel}>
             {items.length === 0 ? (
-              <p className={styles.bucketEmpty}>No entries in the Diff bucket.</p>
+              <p className={styles.bucketEmpty}>Add two definitions to compare them.</p>
             ) : (
               <div className={styles.bucketList}>
                 {items.map((item) => (
@@ -282,7 +312,11 @@ export const DiffTab = memo(function DiffTab({
                       <BungieIcon icon={item.icon} size={20} />
                       <span>
                         <strong>{bucketLabel(item)}</strong>
-                        <small>{getShortTableName(item.table)} · {item.hash}</small>
+                        <small>
+                          {item.key === baseKey && 'Selected as Base · '}
+                          {item.key === targetKey && 'Selected as Target · '}
+                          {getShortTableName(item.table)} · {item.hash}
+                        </small>
                       </span>
                     </button>
                     <span className={styles.assignActions}>
@@ -293,7 +327,8 @@ export const DiffTab = memo(function DiffTab({
                         }`}
                         onClick={() => setBase(item.key)}
                         aria-pressed={item.key === baseKey}
-                        title="Set as Base"
+                        disabled={item.key === targetKey}
+                        title={item.key === targetKey ? 'Selected as Target' : 'Set as Base'}
                         aria-label={`Set ${bucketLabel(item)} as Base`}
                       >
                         Base
@@ -305,7 +340,8 @@ export const DiffTab = memo(function DiffTab({
                         }`}
                         onClick={() => setTarget(item.key)}
                         aria-pressed={item.key === targetKey}
-                        title="Set as Target"
+                        disabled={item.key === baseKey}
+                        title={item.key === baseKey ? 'Selected as Base' : 'Set as Target'}
                         aria-label={`Set ${bucketLabel(item)} as Target`}
                       >
                         Target
@@ -314,7 +350,7 @@ export const DiffTab = memo(function DiffTab({
                     <button
                       type="button"
                       className={styles.removeButton}
-                      onClick={() => removeItem(item.key)}
+                      onClick={() => removeBucketItem(item.key)}
                       aria-label={`Remove ${bucketLabel(item)} from Diff bucket`}
                     >
                       <CloseIcon size={12} />
@@ -323,6 +359,7 @@ export const DiffTab = memo(function DiffTab({
                 ))}
               </div>
             )}
+            {items.length === 1 && <p className={styles.bucketEmpty}>Add another definition to fill both sides.</p>}
             <div className={styles.bucketFooter}>
               {activeItem && !activeItemAlreadyInBucket ? (
                 <button type="button" onClick={addActive}><PlusIcon size={12} /> Active tab</button>
@@ -370,7 +407,6 @@ export const DiffTab = memo(function DiffTab({
         <div className={styles.emptyState}>
           <strong>Select a base and target</strong>
           <span>Choose two different entries from the bucket to compare.</span>
-          {showDiffEmptyActions && activeItem && !activeItemAlreadyInBucket ? <button type="button" onClick={addActive}><PlusIcon size={13} /> Add active tab</button> : null}
         </div>
       ) : baseItem.key === targetItem.key ? (
         <div className={styles.emptyState}>
@@ -407,6 +443,7 @@ export const DiffTab = memo(function DiffTab({
               layout={layout}
               onLayoutChange={setLayout}
               onCopy={onCopy}
+              downloadFilename={`${targetItem.name || getShortTableName(targetItem.table)}-${targetItem.hash}.json`}
               toolbarLeading={modeToggle}
             />
           ) : (

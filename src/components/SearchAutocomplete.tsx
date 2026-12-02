@@ -1,6 +1,7 @@
 /// <reference types="vite/client" />
 import { memo, useLayoutEffect, useRef, type ReactNode } from 'react';
 import type { FilterOption, TableStatus } from '../types/manifest';
+import { getShortTableName } from '../manifest/tables';
 import { ClockIcon, StarFilledIcon } from '../ui/Icons';
 import type { SearchHistoryEntry } from '../stores/searchHistory';
 import styles from './SearchAutocomplete.module.scss';
@@ -934,6 +935,9 @@ export const SearchAutocomplete = memo(function SearchAutocomplete({
                     ) : (
                       <span className={styles.historyQuery}>{entry.query}</span>
                     )}
+                  </span>
+                  <span className={styles.historyScope}>
+                    {entry.scope.table === 'all' ? 'All tables' : getShortTableName(entry.scope.table)}
                   </span>
                   {item.kind === 'recent' && (
                     <button

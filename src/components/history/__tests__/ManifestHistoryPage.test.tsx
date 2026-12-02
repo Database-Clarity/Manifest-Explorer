@@ -197,6 +197,11 @@ describe('ManifestHistoryPage workspace', () => {
     expect(ensureManifestInitialized).toHaveBeenCalledOnce();
     expect(definitionRequest).not.toHaveBeenCalled();
 
+    await flushHistoryLoads();
+    expect(host.querySelector('[role="tabpanel"] [role="status"]')?.textContent)
+      .toContain('Archived revisions loaded. Loading live definition…');
+    expect(host.querySelector('[aria-label="JSON diff"]')).toBeNull();
+
     await act(async () => finishBoot());
     expect(definitionRequest).toHaveBeenCalledExactlyOnceWith(table, 1234, true);
     const diff = host.querySelector('[aria-label="JSON diff"]');
@@ -216,10 +221,51 @@ describe('ManifestHistoryPage workspace', () => {
     openTestEntry(host);
     await flushHistoryLoads();
 
-    expect(host.querySelector('[role="tabpanel"] [role="status"]')?.textContent)
-      .toContain('Entry diff unavailable');
+    const status = host.querySelector('[role="tabpanel"] [role="status"]')?.textContent;
+    expect(status).toContain('Entry diff unavailable');
+    expect(status).toContain('Live definition could not load. Network failed');
     expect(host.querySelector('[aria-label="JSON diff"]')).toBeNull();
 
+    host.remove();
+  });
+
+  it('shows the current definition without historical diff actions when the archive fails', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = mountPage(host);
+    type HistoryResult = Awaited<ReturnType<typeof fetchItemHistory>>;
+    let finishArchive!: (result: HistoryResult) => void;
+    vi.mocked(fetchItemHistory).mockReturnValueOnce(new Promise((resolve) => {
+      finishArchive = resolve;
+    }));
+    vi.mocked(getDefinition).mockResolvedValueOnce({
+      table: 'DestinyInventoryItemDefinition',
+      hash: 1234,
+      data: { hash: 1234 },
+      coTables: [],
+      resolvedRefs: {},
+    });
+
+    await import('../../inspector/JsonDiffView');
+    await renderHistory(root);
+    expandRelease(host);
+    openTestEntry(host);
+    await flushHistoryLoads();
+    expect(host.querySelector('[role="tabpanel"] [role="status"]')?.textContent)
+      .toContain('Live definition loaded. Loading archived revisions…');
+
+    await act(async () => finishArchive({
+      available: false,
+      versions: [],
+      revisions: [],
+      error: 'Archive request failed',
+    }));
+    expect(host.querySelector('[role="tabpanel"] [role="status"]')?.textContent)
+      .toContain('Archived revisions could not load. Archive request failed Showing the current definition.');
+    expect(host.querySelector('[data-json-row-path="hash"]')?.textContent).toContain('1234');
+    expect(host.querySelector('[aria-label="JSON diff"]')).toBeNull();
+    expect(host.querySelector('[aria-label="Entry view"]')).toBeNull();
+    expect(host.querySelector('[aria-label="Copy diff"], [aria-label="Download JSON snapshot"]')).toBeNull();
     host.remove();
   });
 
@@ -336,6 +382,12 @@ describe('ManifestHistoryPage workspace', () => {
     expect(tabs[1]?.textContent).toContain('Jul 7, 2020');
     expect(tabs[1]?.getAttribute('aria-selected')).toBe('true');
     expect(useHistoryWorkspaceStore.getState().tabs.map((entry) => entry.versionIndex)).toEqual([2, 1]);
+
+    act(() => tabs[0]?.click());
+    const releaseDate = host.querySelector('[role="tabpanel"]:not([hidden]) header time');
+    expect(releaseDate?.textContent).toBe('Jun 9, 2026');
+    expect(releaseDate?.parentElement?.className).toContain('entryVersionLineOtherRelease');
+    expect(releaseDate?.parentElement?.getAttribute('title')).toBe('Manifest build test.2');
     host.remove();
   });
 

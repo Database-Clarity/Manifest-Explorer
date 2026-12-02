@@ -235,22 +235,8 @@ function resolveObjectKeyRef(
   return resolvedRefs[nodeKey] ?? resolvedRefs[String(unsigned)] ?? null;
 }
 
-/**
- * Nested values are walked up to this many levels below the node the filter is
- * invoked on. Object results are memoized per call depth in a per-filter-pass
- * cache, so repeated renders never re-walk deep values.
- */
-const FILTER_MAX_DEPTH = 8;
 const CHILDREN_CHUNK_SIZE = 120;
-
-type FilterCache = ReadonlyArray<WeakMap<object, boolean>>;
-
-function createFilterCache(): FilterCache {
-  return Array.from(
-    { length: FILTER_MAX_DEPTH + 1 },
-    () => new WeakMap<object, boolean>(),
-  );
-}
+type FilterCache = WeakMap<object, boolean>;
 
 function refLabelMatches(
   table: string,
@@ -346,25 +332,22 @@ function matchesFilter(
   key: string,
   value: unknown,
   filterLower: string,
-  depth: number,
   cache: FilterCache,
   parentKey: string | undefined,
   resolvedRefs: Record<string, ResolvedHashSummary>,
 ): boolean {
-  if (!filterLower) {
-    return true;
-  }
-  if (matchesNodeSelf(key, parentKey, value, filterLower, resolvedRefs)) {
-    return true;
-  }
-  if (typeof value !== 'object' || value === null || depth > FILTER_MAX_DEPTH) {
-    return false;
-  }
-  const bucket = cache[depth];
-  if (!bucket) {
-    return false;
-  }
-  const cached = bucket.get(value);
+  return matchesNodeSelf(key, parentKey, value, filterLower, resolvedRefs) ||
+    (isTreeContainer(value) && matchesDescendant(key, value, filterLower, cache, resolvedRefs));
+}
+
+function matchesDescendant(
+  key: string,
+  value: Record<string, unknown> | unknown[],
+  filterLower: string,
+  cache: FilterCache,
+  resolvedRefs: Record<string, ResolvedHashSummary>,
+): boolean {
+  const cached = cache.get(value);
   if (cached !== undefined) {
     return cached;
   }
@@ -376,7 +359,6 @@ function matchesFilter(
           String(index),
           value[index],
           filterLower,
-          depth + 1,
           cache,
           key,
           resolvedRefs,
@@ -396,7 +378,6 @@ function matchesFilter(
           entry[0],
           entry[1],
           filterLower,
-          depth + 1,
           cache,
           key,
           resolvedRefs,
@@ -407,7 +388,7 @@ function matchesFilter(
       }
     }
   }
-  bucket.set(value, result);
+  cache.set(value, result);
   return result;
 }
 
@@ -1130,6 +1111,7 @@ interface TreeLayoutConfig {
   searchMode: 'filter' | 'find';
   expandMode: JsonExpandMode;
   filterCache: FilterCache;
+  filterExpansion: ReadonlyMap<string, boolean>;
   diffMode: boolean;
   fullMode: boolean;
   diffNodes: ReadonlyMap<string, JsonNodeDiff> | null;
@@ -1332,7 +1314,7 @@ function PreviousScalarValue({
 
 function readContainerLayout(
   { nodeKey, parentKey, path, value, depth, ancestorMatched, isContextSibling }: NodeAddress,
-  { filterLower, searchMode, expandMode, filterCache, diffMode, fullMode, diffNodes,
+  { filterLower, searchMode, expandMode, filterCache, filterExpansion, diffMode, fullMode, diffNodes,
     revealedContextPaths, restoredPaths, resolvedRefs }: TreeLayoutConfig,
   manualOpen: boolean | undefined,
   savedChildLimit: number | undefined,
@@ -1352,26 +1334,14 @@ function readContainerLayout(
     (nodeKey === 'displayProperties' || nodeKey === 'inventory' || nodeKey === 'equippingBlock');
 
   const isArray = Array.isArray(value);
-  const hasDescendantMatch =
-    filterActive &&
-    !selfMatches &&
-    !ancestorMatched &&
-    matchesFilter(
-      nodeKey,
-      value,
-      filterLower,
-      0,
-      filterCache,
-      parentKey,
-      resolvedRefs,
-    );
-  const isAutoExpandedForSearch = filterActive && !isContextSibling &&
-    (selfMatches || hasDescendantMatch);
-  const isExpanded = revealChild !== undefined || (manualOpen ?? (
-    expandMode === 'expand' || (expandMode === 'default' && (
-      isAutoExpandedForSearch || (diffMode && diffHasChanges && !isContextSibling) || defaultExpanded
-    ))
-  ));
+  const hasDescendantMatch = filterActive &&
+    matchesDescendant(nodeKey, value, filterLower, filterCache, resolvedRefs);
+  const autoExpanded = filterActive && (selfMatches || hasDescendantMatch);
+  const savedExpanded = manualOpen ?? (expandMode === 'expand' ||
+    (expandMode === 'default' && ((diffMode && diffHasChanges && !isContextSibling) || defaultExpanded)));
+  const filterOverride = filterActive ? filterExpansion.get(path) : undefined;
+  const isExpanded = revealChild !== undefined || (filterOverride ?? (autoExpanded || savedExpanded));
+  const hidesMatches = filterOverride === false && !isExpanded && (hasDescendantMatch || selfMatches);
 
   const arrayValue = isArray ? value : null;
   const objectValue = isArray ? null : value;
@@ -1417,7 +1387,6 @@ function readContainerLayout(
             entry[0],
             entry[1],
             filterLower,
-            0,
             filterCache,
             nodeKey,
             resolvedRefs,
@@ -1511,7 +1480,11 @@ function readContainerLayout(
     }
   }
 
-  return { count, childLimit, isExpanded, isArray, preserveSubtree, chunkChildren, renderSegments, remainingChildren };
+  return { count, childLimit, isExpanded, isArray, preserveSubtree, chunkChildren, renderSegments, remainingChildren, hidesMatches };
+}
+
+function formatCopyValue(value: unknown): string {
+  return isTreeContainer(value) ? JSON.stringify(value, null, 2) : String(value ?? 'null');
 }
 
 const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
@@ -1536,7 +1509,7 @@ const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
     readContainerLayout(props, config, manualOpen, savedChildLimit, revealChild, !flat);
 
   if (container) {
-    const { count, childLimit, isExpanded, isArray, preserveSubtree, chunkChildren, renderSegments, remainingChildren } = container;
+    const { count, childLimit, isExpanded, isArray, preserveSubtree, chunkChildren, renderSegments, remainingChildren, hidesMatches } = container;
     const swatch = !isArray ? asColorSwatch(value) : null;
     const objectKeyRef = isArray
       ? null
@@ -1621,6 +1594,7 @@ const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
             <span className={styles.colon}>:</span>
           </button>
           <span className={styles.containerMeta}>{summary}</span>
+          {hidesMatches && <span className={styles.hiddenMatches}>Matches hidden</span>}
           {diffKind && diffKind !== 'same' && (
             <span
               className={`${styles.diffStatus} ${
@@ -1779,7 +1753,7 @@ const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
             <button
               type="button"
               className={styles.microAction}
-              onClick={() => onCopy(JSON.stringify(value, null, 2), `Copied ${nodeKey}`)}
+              onClick={() => onCopy(formatCopyValue(value), `Copied ${nodeKey}`)}
               title={`Copy ${nodeKey} JSON`}
             >
               <CopyIcon size={12} />
@@ -1799,7 +1773,7 @@ const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
             <button
               type="button"
               className={styles.rowActionButton}
-              onClick={() => onCopy(JSON.stringify(value, null, 2), `Copied ${nodeKey}`)}
+              onClick={() => onCopy(formatCopyValue(value), `Copied ${nodeKey}`)}
             >
               Copy value
             </button>
@@ -2175,7 +2149,7 @@ const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
           <button
             type="button"
             className={styles.microAction}
-            onClick={() => onCopy(String(value ?? 'null'), `Copied ${nodeKey}`)}
+            onClick={() => onCopy(formatCopyValue(value), `Copied ${nodeKey}`)}
             title="Copy value"
           >
             <CopyIcon size={12} />
@@ -2195,7 +2169,7 @@ const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
           <button
             type="button"
             className={styles.rowActionButton}
-            onClick={() => onCopy(JSON.stringify(value, null, 2), `Copied ${nodeKey}`)}
+            onClick={() => onCopy(formatCopyValue(value), `Copied ${nodeKey}`)}
           >
             Copy value
           </button>
@@ -2439,8 +2413,14 @@ export const JsonTree = memo(function JsonTree({
   );
   const [selectedActionPath, setSelectedActionPath] = useState<string | null>(null);
   const [expandMode, setExpandMode] = useState<JsonExpandMode>(initialExpandMode ?? 'default');
+  const [filterExpansion, setFilterExpansion] = useState<{
+    query: string;
+    paths: ReadonlyMap<string, boolean>;
+  } | null>(null);
+  const [toolbarFocused, setToolbarFocused] = useState(false);
   const [lightbox, setLightbox] = useState<{ url: string; path: string } | null>(null);
   const compactToolbar = useCompactToolbar();
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const treeRef = useRef<HTMLDivElement>(null);
   const store = useMemo(() => createTreeStore(initialExpanded ?? {}, treeSession.childLimits), [treeSession]);
   const structureRevision = useSyncExternalStore(store.subscribe, store.revision, store.revision);
@@ -2533,12 +2513,16 @@ export const JsonTree = memo(function JsonTree({
     pendingFilterPersistRef.current = null;
     clearPersistTimer();
     setFilter(incoming);
+    setFilterExpansion(null);
     setActiveMatchIndex(0);
   }, [clearPersistTimer, initialFilter]);
 
   const handleFilterChange = useCallback(
     (next: string) => {
       setFilter(next);
+      setFilterExpansion((current) =>
+        current?.query === next.trim().toLowerCase() ? current : null,
+      );
       setJumpedPath(null);
       setActiveMatchIndex(0);
       scheduleFilterPersist(next);
@@ -2546,13 +2530,23 @@ export const JsonTree = memo(function JsonTree({
     [scheduleFilterPersist],
   );
 
+  const filterLower = filter.trim().toLowerCase();
+  const activeFilter = searchMode === 'filter' && !hideSearch && !diffMode ? filterLower : '';
   const handleTogglePath = useCallback(
     (targetPath: string, nextOpen: boolean) => {
       setJumpedPath(null);
+      if (activeFilter) {
+        setFilterExpansion((current) => {
+          const paths = new Map(current?.query === activeFilter ? current.paths : undefined);
+          paths.set(targetPath, nextOpen);
+          return { query: activeFilter, paths };
+        });
+        return;
+      }
       const next = store.set(targetPath, nextOpen);
       onExpandedChangeRef.current?.(next);
     },
-    [store],
+    [activeFilter, store],
   );
 
   const handleRowClick = useCallback(
@@ -2603,7 +2597,8 @@ export const JsonTree = memo(function JsonTree({
   const resetExpansion = useCallback(
     (mode: JsonExpandMode): void => {
       setJumpedPath(null);
-    const next = store.reset();
+      setFilterExpansion(null);
+      const next = store.reset();
       onExpandedChangeRef.current?.(next);
       onExpandModeChangeRef.current?.(mode);
       setExpandMode(mode);
@@ -2629,14 +2624,12 @@ export const JsonTree = memo(function JsonTree({
     [resetExpansion],
   );
 
-  const filterLower = filter.trim().toLowerCase();
   // Defer the (potentially expensive) tree/find recompute so the controlled
   // input always commits immediately, even on 10k-line definitions.
   const deferredFilterLower = useDeferredValue(filterLower);
-  // One boolean cache per call depth, recreated per filter pass: JsonNode never
-  // re-walks the same deep subtree twice for the same filter.
+  // Cache descendant matches across all rows for the current query.
   const filterCache = useMemo(
-    () => createFilterCache(),
+    () => new WeakMap<object, boolean>(),
     [deferredFilterLower, resolvedRefs],
   );
 
@@ -2745,7 +2738,6 @@ export const JsonTree = memo(function JsonTree({
               key,
               value,
               deferredFilterLower,
-              0,
               filterCache,
               undefined,
               resolvedRefs,
@@ -2809,16 +2801,41 @@ export const JsonTree = memo(function JsonTree({
     [clampedActiveMatchIndex, findMatches.length],
   );
 
-  const handleSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
-    if (event.key === 'Escape') {
-      if (filter.length > 0) {
-        handleFilterChange('');
-        flushFilterPersist();
-      } else {
-        event.currentTarget.blur();
-      }
-      return;
+  const clearSearchAndFocus = useCallback(() => {
+    handleFilterChange('');
+    flushFilterPersist();
+    toolbarRef.current?.querySelector('input')?.focus({ preventScroll: true });
+  }, [flushFilterPersist, handleFilterChange]);
+
+  useEffect(() => {
+    if (!filter || hideSearch || diffMode) return;
+    const toolbar = toolbarRef.current;
+    // The app also gives a populated toolbar priority when focus has moved
+    // outside the tree, such as to an inspector tab.
+    if (!toolbar?.closest('[data-inspector-panel-active="true"]')) return;
+    const handleInspectorEscape = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.repeat) return;
+      if (document.querySelector('[role="dialog"], [data-popover], [data-select-popup]')) return;
+      event.preventDefault();
+      clearSearchAndFocus();
+    };
+    document.addEventListener('keydown', handleInspectorEscape);
+    return () => document.removeEventListener('keydown', handleInspectorEscape);
+  }, [clearSearchAndFocus, diffMode, filter, hideSearch]);
+
+  const handleSearchEscape = (event: KeyboardEvent<HTMLDivElement>): void => {
+    if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing || hideSearch || diffMode) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    if (filter.length > 0) {
+      clearSearchAndFocus();
+    } else {
+      treeRef.current?.focus({ preventScroll: true });
     }
+  };
+
+  const handleSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
     if (
       searchMode === 'find' &&
       findMatches.length > 0 &&
@@ -2863,10 +2880,12 @@ export const JsonTree = memo(function JsonTree({
   };
 
   const layoutFilter = jumpVisible ? '' : deferredFilterLower;
+  const filterPaths = filterExpansion?.query === layoutFilter ? filterExpansion.paths : undefined;
   const config = useMemo<TreeLayoutConfig>(() => ({
     filterLower: layoutFilter, searchMode, expandMode, filterCache, diffMode,
+    filterExpansion: filterPaths ?? new Map(),
     fullMode, diffNodes, revealedContextPaths, restoredPaths, resolvedRefs,
-  }), [layoutFilter, searchMode, expandMode, filterCache, diffMode, fullMode,
+  }), [layoutFilter, searchMode, expandMode, filterCache, filterPaths, diffMode, fullMode,
     diffNodes, revealedContextPaths, restoredPaths, resolvedRefs]);
   const actions = useMemo<TreeRowActions>(() => ({
     store, onTogglePath: handleTogglePath, onToggleContextPath: toggleContextPath,
@@ -3007,9 +3026,18 @@ export const JsonTree = memo(function JsonTree({
           </div>
         </div>
       ) : (
-        <div className={`${styles.toolbar} ${
-          searchMode === 'find' && deferredFilterLower ? styles.findToolbar : ''
-        }`}>
+        <div
+          ref={toolbarRef}
+          className={`${styles.toolbar} ${
+            searchMode === 'find' && deferredFilterLower ? styles.findToolbar : ''
+          }`}
+          data-escape-owner={!hideSearch && (toolbarFocused || filter.length > 0) ? 'true' : undefined}
+          onFocus={() => setToolbarFocused(true)}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setToolbarFocused(false);
+          }}
+          onKeyDown={handleSearchEscape}
+        >
           {toolbarLeading}
           {!hideSearch ? (
             <>
@@ -3039,7 +3067,10 @@ export const JsonTree = memo(function JsonTree({
                   className={styles.searchModeBtn}
                   aria-pressed={searchMode === 'find'}
                   title="Find — keep full JSON visible and step through every highlighted match"
-                  onClick={() => setSearchMode('find')}
+                  onClick={() => {
+                    setFilterExpansion(null);
+                    setSearchMode('find');
+                  }}
                 >
                   Find
                 </button>
@@ -3102,6 +3133,9 @@ export const JsonTree = memo(function JsonTree({
         className={embedded ? `${styles.tree} ${styles.embeddedTree}` : styles.tree}
         ref={treeRef}
         data-inspector-scroll="true"
+        data-escape-owner={!hideSearch && !diffMode && filter.length > 0 ? 'true' : undefined}
+        onKeyDown={filter.length > 0 ? handleSearchEscape : undefined}
+        tabIndex={-1}
         role="tree"
         aria-label="Definition JSON"
       >

@@ -1179,8 +1179,14 @@
   }
 
   .releaseMetadata p,
-  .entryVersionLine {
+  .entryVersionLine,
+  .entryVersionBuild {
     display: none;
+  }
+
+  .entryVersionLineOtherRelease {
+    display: block;
+    color: var(--text2);
   }
 }
 

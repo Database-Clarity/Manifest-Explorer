@@ -173,6 +173,7 @@ interface PointerInit {
   button?: number;
   pointerId?: number;
   pointerType?: string;
+  isPrimary?: boolean;
 }
 
 function dispatchPointer(
@@ -190,6 +191,7 @@ function dispatchPointer(
   Object.defineProperties(event, {
     pointerId: { value: init.pointerId ?? 1 },
     pointerType: { value: init.pointerType ?? 'mouse' },
+    isPrimary: { value: init.isPrimary ?? true },
   });
   act(() => {
     target.dispatchEvent(event);
@@ -344,6 +346,52 @@ describe('ImageLightbox upscaled image output', () => {
 });
 
 describe('ImageLightbox pan controls', () => {
+  it('zooms beyond the presets when a small icon already fits above 6×', async () => {
+    await renderLightbox();
+    setStageSize(832, 684);
+    click(buttonByText('Original'));
+    const press = (key: string) => act(() => document.activeElement?.dispatchEvent(
+      new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+    ));
+
+    expect(displayedImage().style.width).toBe('652px');
+    press('+');
+    expect(displayedImage().style.width).toBe('815px');
+    press('-');
+    expect(displayedImage().style.width).toBe('652px');
+    expect(buttonByText('Fit').getAttribute('aria-pressed')).toBe('true');
+    press('-');
+    expect(displayedImage().style.width).toBe('576px');
+    await flush();
+  });
+
+  it('pinches from fit around the touch midpoint and continues panning with one finger', async () => {
+    nextImageSize = { width: 525, height: 150 };
+    await renderLightbox();
+    setStageSize(832, 400);
+    const stage = stageElement();
+    vi.spyOn(stage, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 832, 400));
+    const finger = (type: string, pointerId: number, clientX: number) =>
+      dispatchPointer(stage, type, { pointerType: 'touch', pointerId, clientX, clientY: 200 });
+
+    expect(displayedImage().style.width).toBe('525px');
+    finger('pointerdown', 1, 366);
+    finger('pointerdown', 2, 466);
+    finger('pointermove', 2, 566);
+    expect(displayedImage().style.width).toBe('1050px');
+    expect(displayedImage().style.transform).toBe('translate3d(50px, 0px, 0)');
+    finger('pointerup', 2, 566);
+    finger('pointermove', 1, 386);
+    expect(displayedImage().style.transform).toBe('translate3d(70px, 0px, 0)');
+    finger('pointercancel', 1, 386);
+    finger('pointermove', 1, 456);
+    expect(displayedImage().style.transform).toBe('translate3d(70px, 0px, 0)');
+    click(document.querySelector<HTMLButtonElement>('[aria-label="Reset view to fit"]')!);
+    expect(displayedImage().style.width).toBe('525px');
+    expect(displayedImage().style.transform).toBe('translate3d(0px, 0px, 0)');
+    await flush();
+  });
+
   async function renderPannableImage(): Promise<void> {
     nextImageSize = { width: 525, height: 150 };
     await renderLightbox();
@@ -414,6 +462,45 @@ describe('ImageLightbox pan controls', () => {
     expect(
       document.querySelector('button[aria-pressed="true"][title="Fit image to the viewer"]'),
     ).not.toBeNull();
+  });
+
+  it('accepts a touch tap without a synthesized click and keeps keyboard focus after floating actions', async () => {
+    await renderPannableImage();
+    const stage = stageElement();
+    dispatchPointer(stage, 'pointerdown', { clientX: 400, clientY: 200 });
+    dispatchPointer(stage, 'pointermove', { clientX: 445, clientY: 225 });
+    dispatchPointer(stage, 'pointerup', { clientX: 445, clientY: 225 });
+    expect(displayedImage().style.transform).toBe('translate3d(45px, 25px, 0)');
+
+    const center = document.querySelector<HTMLButtonElement>('[aria-label="Center image"]')!;
+    vi.spyOn(center, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 100, 60, 44));
+    const touch = (type: string, clientX = 120) =>
+      dispatchPointer(center, type, { clientX, clientY: 120, pointerType: 'touch', pointerId: 2 });
+    touch('pointerdown');
+    touch('pointermove', 155);
+    touch('pointerup');
+    expect(displayedImage().style.transform).toBe('translate3d(45px, 25px, 0)');
+    touch('pointerdown');
+    touch('pointercancel');
+    touch('pointerup');
+    expect(displayedImage().style.transform).toBe('translate3d(45px, 25px, 0)');
+    touch('pointerdown');
+    touch('pointerup');
+    expect(displayedImage().style.transform).toBe('translate3d(0px, 0px, 0)');
+    expect(center.isConnected).toBe(false);
+    expect(document.activeElement).toBe(stage);
+
+    const fit = document.querySelector<HTMLButtonElement>('[aria-label="Reset view to fit"]')!;
+    act(() => fit.focus());
+    click(fit);
+    expect(fit.isConnected).toBe(false);
+    expect(document.activeElement).toBe(stage);
+    const fitWidth = parseFloat(displayedImage().style.width);
+    act(() => stage.dispatchEvent(
+      new KeyboardEvent('keydown', { key: '+', bubbles: true, cancelable: true }),
+    ));
+    expect(parseFloat(displayedImage().style.width)).toBeGreaterThan(fitWidth);
+    await flush();
   });
 
   it('ignores right-click for dragging and leaves the native context menu alone', async () => {

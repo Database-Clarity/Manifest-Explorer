@@ -19,7 +19,7 @@ import type {
   ViewMode,
 } from '../types/manifest';
 import { hasPositiveTableScopeInQuery } from '../manifest/query';
-import { isDeepSearchActive } from '../utils/queryTokens';
+import { isDeepSearchActive, stripDeepSearchPrefix } from '../utils/queryTokens';
 import {
   ARTIFACT_PERKS_TABLE,
   canonicalTableName,
@@ -104,6 +104,7 @@ const GROUP_HEADER_COARSE_REM = 2.25;
 const MAX_VIRTUAL_HEIGHT = 10_000_000;
 const LOAD_MORE_FOOTER_FALLBACK_HEIGHT = 88;
 const MOBILE_QUERY = '(max-width: 700px)';
+const MOBILE_VIEW_STORAGE_KEY = 'clarity-manifest-mobile-results-view';
 const COARSE_QUERY = '(max-width: 700px), (pointer: coarse)';
 /** Below this scroller width the table column is replaced by an inline badge. */
 const NARROW_TABLE_BADGE_PX = 560;
@@ -302,6 +303,14 @@ function mediaMatches(query: string): boolean {
     typeof window.matchMedia === 'function' &&
     window.matchMedia(query).matches
   );
+}
+
+function readMobileViewMode(): ViewMode {
+  try {
+    return window.localStorage.getItem(MOBILE_VIEW_STORAGE_KEY) === 'grid' ? 'grid' : 'list';
+  } catch {
+    return 'list';
+  }
 }
 
 function formatCount(value: number): string {
@@ -786,6 +795,7 @@ export const ResultsPane = memo(function ResultsPane({
   const totalMatches = useExplorerStore((state) => state.totalMatches);
   const searchDurationMs = useExplorerStore((state) => state.searchDurationMs);
   const searching = useExplorerStore((state) => state.searching);
+  const deepScanRunning = useExplorerStore((state) => state.deepScanRunning);
   const appliedSearch = useExplorerStore((state) => state.appliedSearch);
   const hiddenUnnamedCount = useExplorerStore((state) =>
     hiddenUnnamedCountProp ?? state.hiddenUnnamedCount,
@@ -848,8 +858,8 @@ export const ResultsPane = memo(function ResultsPane({
   const [remPx, setRemPx] = useState(readRootRemPx);
   const [isNarrowPhone, setIsNarrowPhone] = useState(() => mediaMatches(MOBILE_QUERY));
   const [isCoarse, setIsCoarse] = useState(() => mediaMatches(COARSE_QUERY));
-  const [narrowViewChoice, setNarrowViewChoice] = useState<ViewMode | null>(null);
-  const viewMode: ViewMode = isNarrowPhone ? (narrowViewChoice ?? 'list') : storedViewMode;
+  const [narrowViewChoice, setNarrowViewChoice] = useState(readMobileViewMode);
+  const viewMode = isNarrowPhone ? narrowViewChoice : storedViewMode;
   const appliedQuery = appliedSearch?.query;
   const appliedDeepToggle = appliedSearch?.deepSearch;
   const scrollScopeKey = useMemo(
@@ -1116,7 +1126,7 @@ export const ResultsPane = memo(function ResultsPane({
           : LIST_ROW_REM);
 
   const trimmedQuery = query.trim();
-  const advancedFilterCount = countAdvancedFilters(filters);
+  const advancedFilterCount = deepSearch ? 0 : countAdvancedFilters(filters);
   const hasTableFilter = filters.table !== 'all' && filters.table.length > 0;
   const selectedTableStatus = hasTableFilter
     ? tables.find((table) => table.name === filters.table) ??
@@ -1151,7 +1161,8 @@ export const ResultsPane = memo(function ResultsPane({
     : '';
   const hasActiveFilters =
     trimmedQuery.length > 0 || deepSearch || hasTableFilter || advancedFilterCount > 0;
-  const hasResults = results.length > 0;
+  const needsDeepTerm = deepSearch && !stripDeepSearchPrefix(query).trim();
+  const hasResults = !needsDeepTerm && results.length > 0;
   const hasMoreResults = hasResults && results.length < totalMatches;
   const remaining = Math.max(0, totalMatches - results.length);
   const appliedDeepSearch = appliedSearch
@@ -1178,12 +1189,12 @@ export const ResultsPane = memo(function ResultsPane({
     }
   }, [clearCollapsedResultGroups, collapsedResultGroups, groupBy]);
 
-  const showError = phase === 'error' && !hasResults;
+  const showError = !needsDeepTerm && phase === 'error' && !hasResults;
   const tableUnloaded = selectedTableStatus?.loaded === false &&
     (!hasResults || appliedSearch?.table !== filters.table);
   const showTableError = tableUnloaded && !selectedTableStatus.loading && selectedTableError;
   const isBooting = phase === 'idle' || phase === 'fetching-index' || phase === 'loading-core';
-  const showBootSkeleton = !showError && !showTableError &&
+  const showBootSkeleton = !needsDeepTerm && !showError && !showTableError &&
     (tableUnloaded || (!hasResults && (isBooting || searching)));
   const showEmpty = !showError && !showBootSkeleton && !hasResults;
 
@@ -1195,7 +1206,7 @@ export const ResultsPane = memo(function ResultsPane({
         ? 'Indexing core definitions…'
         : searching
           ? deepSearch
-            ? 'Scanning raw JSON definitions…'
+            ? 'Preparing JSON search…'
             : 'Searching definitions…'
           : 'Preparing Destiny 2 manifest…';
 
@@ -1206,18 +1217,23 @@ export const ResultsPane = memo(function ResultsPane({
   const showHeaderChips =
     hasActiveFilters && !(viewportWidth > 0 && viewportWidth < 360);
 
-  const coverageText = deepSearch && appliedDeepSearch && appliedSearch?.table === filters.table &&
+  const coverageText = deepSearch && !needsDeepTerm && !searching && appliedDeepSearch &&
+    appliedSearch?.query === query && appliedSearch.table === filters.table &&
     deepSearchCoverage && deepSearchCoverage.totalTables > 0
     ? `${formatCount(deepSearchCoverage.scannedTables)}/${formatCount(deepSearchCoverage.totalTables)} tables`
     : '';
   const coverageNote = coverageText && deepSearchCoverage?.usedLiteFallback
     ? `${coverageText} · Inventory Lite`
     : coverageText;
-  const pendingSummary = searching
-    ? deepSearch
-      ? coverageText ? `Scanning JSON… · ${coverageText}` : 'Scanning JSON…'
-      : 'Searching…'
-    : '';
+  const deepPending = deepSearch && !needsDeepTerm && searching;
+  const previousDeepResults = deepSearch && hasResults && (searching ||
+    !appliedDeepSearch || appliedSearch?.query !== query || appliedSearch.table !== filters.table);
+  const deepStatus = deepPending
+    ? deepScanRunning ? 'Scanning JSON…' : 'Preparing JSON search…'
+    : coverageNote;
+  const pendingSummary = deepPending || needsDeepTerm
+    ? hasResults ? `${formatCount(totalMatches)} previous` : '—'
+    : searching ? 'Searching…' : '';
   const baseSummaryText = hasActiveFilters
     ? `${formatCount(totalMatches)} matches · ${formatDuration(searchDurationMs)}`
     : `${formatCount(totalMatches)} results`;
@@ -1492,8 +1508,14 @@ export const ResultsPane = memo(function ResultsPane({
     (mode: ViewMode) => {
       if (isNarrowPhone) {
         setNarrowViewChoice(mode);
+        try {
+          window.localStorage.setItem(MOBILE_VIEW_STORAGE_KEY, mode);
+        } catch {
+          // The current view is still usable when storage is unavailable.
+        }
+      } else {
+        setStoredViewMode(mode);
       }
-      setStoredViewMode(mode);
     },
     [isNarrowPhone, setStoredViewMode],
   );
@@ -2048,8 +2070,7 @@ export const ResultsPane = memo(function ResultsPane({
                     type="button"
                     className={styles.chipClear}
                     aria-label="Clear all filters"
-                    title={deepSearch ? 'Filters are unavailable in Deep Search.' : 'Clear all filters'}
-                    disabled={deepSearch}
+                    title="Clear all filters"
                     onClick={resetFilters}
                     onKeyDown={stopActivationKeys}
                   >
@@ -2212,6 +2233,13 @@ export const ResultsPane = memo(function ResultsPane({
         </div>
       </header>
 
+      {(deepStatus || previousDeepResults) && (
+        <div className={styles.deepStatus} role="status">
+          {deepStatus && <span>{deepStatus}</span>}
+          {previousDeepResults && <span>Showing previous results</span>}
+        </div>
+      )}
+
       {diffTabOpen ? (
         <div className={styles.diffBanner} role="status">
           <span className={styles.diffBannerText}>
@@ -2293,9 +2321,15 @@ export const ResultsPane = memo(function ResultsPane({
           aria-activedescendant={activeDescendant}
           aria-busy={searching || loadingMore || showBootSkeleton || undefined}
         >
-          {showBootSkeleton ? (
+          {needsDeepTerm ? (
+            <div className={styles.stateBody} role="status">
+              <p className={styles.stateTitle}>Enter a JSON search term</p>
+            </div>
+          ) : showBootSkeleton ? (
             <div className={styles.stateBody} role="status" aria-live="polite">
-              <p className={styles.stateStatus}>{bootStatus}</p>
+              {(!deepPending || isBooting || tableUnloaded) && (
+                <p className={styles.stateStatus}>{bootStatus}</p>
+              )}
               <div className={styles.skeletonList} aria-hidden="true">
                 {Array.from({ length: 10 }, (_, index) => (
                   <div className={styles.skeletonRow} key={index}>

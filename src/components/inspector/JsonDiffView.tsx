@@ -8,6 +8,7 @@ import {
 import {
   ArrowDownIcon,
   ArrowUpIcon,
+  ChevronDownIcon,
   CopyIcon,
   CloseIcon,
   DownloadIcon,
@@ -24,6 +25,7 @@ export interface JsonDiffViewProps {
   after: unknown;
   filter?: string;
   onCopy?: (text: string, label: string) => void;
+  downloadFilename?: string;
   /** Prefer split on desktop while allowing the view to adapt on narrow screens. */
   defaultLayout?: 'inline' | 'split';
   /** Controlled layout for consumers that own the diff toolbar state. */
@@ -529,6 +531,7 @@ export const JsonDiffView = memo(function JsonDiffView({
   after,
   filter = '',
   onCopy,
+  downloadFilename = 'snapshot.json',
   defaultLayout = 'inline',
   layout: controlledLayout,
   onLayoutChange,
@@ -843,11 +846,19 @@ export const JsonDiffView = memo(function JsonDiffView({
     if (matchIndex >= 0) setJumpedLine(null);
     pendingMatchScroll.current = false;
     setMatchIndex(-1);
-    findToggle.current?.focus();
+    findToggle.current?.focus({ preventScroll: true });
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLElement>): void => {
-    if (event.defaultPrevented || (event.target as HTMLElement).closest('input, textarea, select, [contenteditable="true"]')) return;
+    if (event.defaultPrevented) return;
+    const target = event.target as HTMLElement;
+    if (event.key === 'Escape' && findOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeFind();
+      return;
+    }
+    if (target.closest('input, textarea, select, [contenteditable="true"]')) return;
     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === 'f') {
       event.preventDefault();
       if (findOpen) findInput.current?.focus();
@@ -870,12 +881,16 @@ export const JsonDiffView = memo(function JsonDiffView({
   };
 
   const downloadJson = (): void => {
-    const text = JSON.stringify(after ?? null, null, 2);
+    const text = JSON.stringify(after ?? before ?? null, null, 2);
     const blob = new Blob([text], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'snapshot.json';
+    const stem = downloadFilename.replace(/\.json$/i, '').toLowerCase().normalize('NFKD')
+      .replace(/\p{Mark}/gu, '')
+      .replace(/[^\p{Letter}\p{Number}]+/gu, '-')
+      .replace(/^-|-$/g, '');
+    link.download = `${stem || 'snapshot'}.json`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -942,7 +957,7 @@ export const JsonDiffView = memo(function JsonDiffView({
           <div className={styles.changeNav} role="group" aria-label="Change navigation">
             <button type="button" className={styles.toolbarBtn} aria-label="Previous change"
               title="Previous change (Alt+↑)" disabled={!hunks.length} onClick={() => jumpChange(-1)}>
-              <ArrowUpIcon size={14} />
+              <ChevronDownIcon size={15} className={styles.previousChangeIcon} />
             </button>
             <span className={styles.changePosition} aria-live="polite">
               {hunkIndex < 0
@@ -951,12 +966,13 @@ export const JsonDiffView = memo(function JsonDiffView({
             </span>
             <button type="button" className={styles.toolbarBtn} aria-label="Next change"
               title="Next change (Alt+↓)" disabled={!hunks.length} onClick={() => jumpChange(1)}>
-              <ArrowDownIcon size={14} />
+              <ChevronDownIcon size={15} />
             </button>
           </div>
-          <button type="button" className={`${styles.toolbarBtn} ${styles.iconToolbarBtn}`}
+          <button type="button" className={`${styles.toolbarBtn} ${styles.iconToolbarBtn} ${styles.findToggle}`}
             ref={findToggle} aria-label="Find in diff" title="Find in diff (Ctrl/⌘+F)"
             aria-expanded={findOpen} aria-controls={findOpen ? findId : undefined}
+            data-escape-owner={findOpen ? 'true' : undefined}
             onClick={() => findOpen ? closeFind() : setFindOpen(true)}>
             <SearchIcon size={14} />
             <span className={styles.btnLabel}>Find</span>
@@ -981,32 +997,34 @@ export const JsonDiffView = memo(function JsonDiffView({
               {expandAll ? 'Collapse unchanged' : 'Expand all'}
             </span>
           </button>
+        </div>
+        <div className={styles.toolbarExports}>
           {onCopy && (
             <button
               type="button"
-              className={`${styles.toolbarBtn} ${styles.iconToolbarBtn}`}
+              className={`${styles.toolbarBtn} ${styles.iconToolbarBtn} ${styles.exportButton}`}
               onClick={copyDiff}
-              aria-label="Copy JSON diff"
-              title="Copy JSON diff"
+              aria-label="Copy diff"
+              title="Copy diff"
             >
               <CopyIcon size={14} />
-              <span className={styles.btnLabel}>Copy</span>
+              <span className={styles.btnLabel}>Copy diff</span>
             </button>
           )}
           <button
             type="button"
-            className={`${styles.toolbarBtn} ${styles.iconToolbarBtn}`}
+            className={`${styles.toolbarBtn} ${styles.iconToolbarBtn} ${styles.exportButton}`}
             onClick={downloadJson}
             aria-label="Download JSON snapshot"
             title="Download JSON snapshot"
           >
             <DownloadIcon size={14} />
-            <span className={styles.btnLabel}>Download .json</span>
+            <span className={styles.btnLabel}>Download JSON</span>
           </button>
         </div>
       </div>
       {findOpen && (
-        <div className={styles.findBar} id={findId} role="search" aria-label="Find in diff">
+        <div className={styles.findBar} id={findId} role="search" aria-label="Find in diff" data-escape-owner="true">
           <input
             ref={findInput}
             type="search"
@@ -1025,9 +1043,6 @@ export const JsonDiffView = memo(function JsonDiffView({
               if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 jumpMatch(event.shiftKey ? -1 : 1);
-              } else if (event.key === 'Escape') {
-                event.preventDefault();
-                closeFind();
               }
             }}
           />

@@ -32,7 +32,7 @@ export interface SearchHistoryPopoverProps {
   anchorRef: RefObject<HTMLElement | null>;
   onRunEntry: (entry: SearchHistoryEntry) => void;
   onOpenHelp: () => void;
-  restoreFocus?: boolean;
+  returnFocusRef: RefObject<HTMLElement | null>;
 }
 
 type SortMode = 'recent' | 'usage' | 'alpha';
@@ -109,7 +109,7 @@ function SearchHistoryPopoverBody({
   anchorRef,
   onRunEntry,
   onOpenHelp,
-  restoreFocus,
+  returnFocusRef,
 }: SearchHistoryPopoverProps): ReactNode {
   const entries = useSearchHistoryStore((state) => state.entries);
   const toggleSaved = useSearchHistoryStore((state) => state.toggleSaved);
@@ -125,6 +125,7 @@ function SearchHistoryPopoverBody({
   const [status, setStatus] = useState('');
 
   const panelRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const skipRenameBlurRef = useRef(false);
 
@@ -408,9 +409,10 @@ function SearchHistoryPopoverBody({
       align="start"
       label="Search history"
       width="min(34rem, calc(100vw - 1rem))"
-      restoreFocus={restoreFocus}
+      stayBelowAnchor
+      returnFocusRef={returnFocusRef}
       panelClassName={styles.popoverFlush}
-      initialFocusRef={panelRef}
+      initialFocusRef={closeRef}
     >
       <div
         ref={panelRef}
@@ -424,6 +426,7 @@ function SearchHistoryPopoverBody({
             <span className={styles.count}>{pluralSearches(entries.length)}</span>
           </div>
           <button
+            ref={closeRef}
             type="button"
             className={styles.closeBtn}
             aria-label="Close search history"

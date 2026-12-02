@@ -94,14 +94,25 @@ describe('Diff bucket store', () => {
     const state = useDiffBucketStore.getState();
     state.addItem(item(1));
     state.addItem(item(2));
-    state.setBase('DestinyInventoryItemDefinition:2');
+    state.setTarget(null);
     state.addItems([item(3), item(4)]);
     expect(useDiffBucketStore.getState().baseKey).toBe(
-      'DestinyInventoryItemDefinition:2',
+      'DestinyInventoryItemDefinition:1',
     );
     expect(useDiffBucketStore.getState().targetKey).toBe(
-      'DestinyInventoryItemDefinition:2',
+      'DestinyInventoryItemDefinition:3',
     );
+  });
+
+  it('preserves both assigned sides when either is selected for the opposite side', () => {
+    const state = useDiffBucketStore.getState();
+    state.addItems([item(1), item(2)]);
+    state.setBase('DestinyInventoryItemDefinition:2');
+    state.setTarget('DestinyInventoryItemDefinition:1');
+    expect(useDiffBucketStore.getState()).toMatchObject({
+      baseKey: 'DestinyInventoryItemDefinition:1',
+      targetKey: 'DestinyInventoryItemDefinition:2',
+    });
   });
 
   it('reassigns a removed base or target to the first compatible remaining item', () => {
@@ -164,6 +175,17 @@ describe('Diff bucket store', () => {
     expect(useDiffBucketStore.getState().diffTabActive).toBe(true);
   });
 
+  it('keeps normalized duplicate inputs in one slot when opening a pair', () => {
+    const state = useDiffBucketStore.getState();
+    state.openPairInDiff(item(-1), item(4294967295));
+    expect(useDiffBucketStore.getState().items).toHaveLength(1);
+    expect(useDiffBucketStore.getState().targetKey).toBeNull();
+
+    state.addItem(item(2));
+    state.openPairInDiff(item(2), item(2));
+    expect(useDiffBucketStore.getState().targetKey).toBe('DestinyInventoryItemDefinition:4294967295');
+  });
+
   it('promotes the sole remaining target to base when the base is removed', () => {
     const state = useDiffBucketStore.getState();
     state.addItems([item(1), item(2)]);
@@ -191,37 +213,22 @@ describe('Diff bucket store', () => {
     );
   });
 
-  it('hydration targetKey fallback never collides with baseKey', () => {
-    const options = useDiffBucketStore.persist.getOptions();
-    const merged = options.merge?.(
-      {
-        items: [
-          {
-            key: 'DestinyInventoryItemDefinition:1',
-            table: 'DestinyInventoryItemDefinition',
-            hash: 1,
-            name: 'Item 1',
-            subtitle: 'Weapon',
-            addedAt: 0,
-          },
-          {
-            key: 'DestinyInventoryItemDefinition:2',
-            table: 'DestinyInventoryItemDefinition',
-            hash: 2,
-            name: 'Item 2',
-            subtitle: 'Weapon',
-            addedAt: 0,
-          },
-        ],
-        baseKey: 'DestinyInventoryItemDefinition:2',
-        targetKey: 'missing-key',
-        diffTabOpen: false,
-      },
-      useDiffBucketStore.getState(),
-    );
+  it.each(['missing-key', 'DestinyInventoryItemDefinition:2'])(
+    'restores distinct assignments when the stored target is %s',
+    (targetKey) => {
+      const options = useDiffBucketStore.persist.getOptions();
+      const merged = options.merge?.(
+        {
+          items: [item(1), item(2)],
+          baseKey: 'DestinyInventoryItemDefinition:2',
+          targetKey,
+          diffTabOpen: false,
+        },
+        useDiffBucketStore.getState(),
+      );
 
-    expect(merged?.baseKey).toBe('DestinyInventoryItemDefinition:2');
-    expect(merged?.targetKey).toBe('DestinyInventoryItemDefinition:1');
-    expect(merged?.targetKey).not.toBe(merged?.baseKey);
-  });
+      expect(merged?.baseKey).toBe('DestinyInventoryItemDefinition:2');
+      expect(merged?.targetKey).toBe('DestinyInventoryItemDefinition:1');
+    },
+  );
 });

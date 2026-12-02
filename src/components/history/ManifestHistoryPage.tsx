@@ -91,6 +91,12 @@ interface EntryJsonState {
 }
 
 const EMPTY_ENTRY_JSON_STATE: EntryJsonState = { expanded: {}, expandMode: 'default' };
+const EMPTY_REVISIONS: readonly ItemRevision[] = [];
+
+type EntryLoad<T> =
+  | { status: 'loading' }
+  | { status: 'ready'; value: T }
+  | { status: 'error'; message: string };
 
 const CHANGE_KINDS: ReadonlyArray<{ value: ChangeKind | 'all'; label: string }> = [
   { value: 'all', label: 'All' },
@@ -898,12 +904,14 @@ const ReleaseOverview = memo(function ReleaseOverview({
 
 export const EntryDiffPanel = memo(function EntryDiffPanel({
   entry,
+  overviewVersionIndex,
   onNavigateExplorer,
   ensureManifestInitialized,
   initialJsonState,
   onJsonStateChange,
 }: {
   entry: ChangedEntry;
+  overviewVersionIndex?: number | null;
   onNavigateExplorer: (table: string, hash: number) => void;
   ensureManifestInitialized?: () => Promise<void>;
   initialJsonState?: EntryJsonState;
@@ -912,10 +920,12 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
   const mode = useSettingsStore((state) => state.historyEntryViewMode);
   const setDiffLayout = useSettingsStore((state) => state.setHistoryDiffLayout);
   const diffLayout = useSettingsStore((state) => state.historyDiffLayout);
-  const [definition, setDefinition] = useState<DefinitionDetailPayload | null>(null);
-  const [revisions, setRevisions] = useState<ItemRevision[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [historyError, setHistoryError] = useState<string | null>(null);
+  const [definitionLoad, setDefinitionLoad] = useState<EntryLoad<DefinitionDetailPayload>>({ status: 'loading' });
+  const [archiveLoad, setArchiveLoad] = useState<EntryLoad<readonly ItemRevision[]>>({ status: 'loading' });
+  const definition = definitionLoad.status === 'ready' ? definitionLoad.value : null;
+  const revisions = archiveLoad.status === 'ready' ? archiveLoad.value : EMPTY_REVISIONS;
+  const loading = definitionLoad.status === 'loading' || archiveLoad.status === 'loading';
+  const archiveFailed = archiveLoad.status === 'error';
   const [jsonExpanded, setJsonExpanded] = useState<Record<string, boolean>>(
     () => initialJsonState?.expanded ?? {},
   );
@@ -942,25 +952,29 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
 
   useEffect(() => {
     let active = true;
-    setDefinition(null);
-    setRevisions([]);
-    setHistoryError(null);
-    setLoading(true);
-    const loadDefinition = async (): Promise<DefinitionDetailPayload | null> => {
-      await ensureManifestInitialized?.();
-      if (!active) return null;
-      const detail = await manifestClient.getDefinition(entry.table, entry.hash, true);
-      return detail?.isLite ? null : detail;
+    setDefinitionLoad({ status: 'loading' });
+    setArchiveLoad({ status: 'loading' });
+    const loadDefinition = async (): Promise<void> => {
+      try {
+        await ensureManifestInitialized?.();
+        if (!active) return;
+        const detail = await manifestClient.getDefinition(entry.table, entry.hash, true);
+        if (!active) return;
+        if (detail && !detail.isLite) setDefinitionLoad({ status: 'ready', value: detail });
+        else setDefinitionLoad({ status: 'error', message: 'A full live definition is unavailable.' });
+      } catch (error) {
+        if (active) {
+          setDefinitionLoad({ status: 'error', message: error instanceof Error ? error.message : '' });
+        }
+      }
     };
-    void Promise.all([
-      loadDefinition().catch(() => null),
-      fetchItemHistory(entry.table, entry.hash),
-    ]).then(([detail, history]) => {
+
+    void loadDefinition();
+    void fetchItemHistory(entry.table, entry.hash).then((history) => {
       if (!active) return;
-      setDefinition(detail);
-      setRevisions(history.revisions);
-      setHistoryError(history.available ? null : history.error ?? 'Item history is unavailable.');
-      setLoading(false);
+      setArchiveLoad(history.available
+        ? { status: 'ready', value: history.revisions }
+        : { status: 'error', message: history.error ?? '' });
     });
     return () => {
       active = false;
@@ -984,6 +998,7 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
   );
 
   const snapshots = useMemo(() => {
+    if (loading || archiveFailed) return { before: null, after: null };
     const prefix = `${entry.table}:${entry.hash}`;
     const revisionAtRelease = revisions.find((revision) => revision.v === entry.versionIndex);
 
@@ -1051,9 +1066,28 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
               ),
             ),
     };
-  }, [definition, entry.hash, entry.table, entry.versionIndex, readSnapshot, revisions]);
+  }, [archiveFailed, definition, entry.hash, entry.table, entry.versionIndex, loading, readSnapshot, revisions]);
 
-  const treeData = isRecord(snapshots.after) ? snapshots.after : {};
+  const showReleaseContext = overviewVersionIndex != null && overviewVersionIndex !== entry.versionIndex;
+  const hasSnapshots = snapshots.before !== null || snapshots.after !== null;
+  const currentFallback = archiveFailed ? definition?.data : undefined;
+  const archiveError = archiveLoad.status === 'error'
+    ? ['Archived revisions could not load.', archiveLoad.message, currentFallback ? 'Showing the current definition.' : '']
+        .filter(Boolean).join(' ')
+    : null;
+  const definitionError = definitionLoad.status === 'error'
+    ? ['Live definition could not load.', definitionLoad.message].filter(Boolean).join(' ')
+    : null;
+  const messages = [archiveError, !hasSnapshots ? definitionError : null].filter(Boolean);
+  const loadingMessage = definitionLoad.status === 'loading' && archiveLoad.status === 'loading'
+    ? 'Loading live definition and archived revisions…'
+    : definitionLoad.status === 'loading'
+      ? `${archiveLoad.status === 'ready' ? 'Archived revisions loaded. ' : ''}Loading live definition…`
+      : `${definitionLoad.status === 'ready' ? 'Live definition loaded. ' : ''}Loading archived revisions…`;
+  const notices = messages.map((message) => (
+    <div key={message} className={styles.historyNotice} role="status">{message}</div>
+  ));
+  const treeData = currentFallback ?? (isRecord(snapshots.after) ? snapshots.after : {});
   const resolvedRefs = definition?.resolvedRefs ?? {};
   const displayProperties = definition?.data.displayProperties;
   const displayIcon =
@@ -1064,7 +1098,7 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
     (ref: DefinitionRef) => onNavigateExplorer(ref.table, ref.hash),
     [onNavigateExplorer],
   );
-  const entryModeToggle = <EntryModeToggle />;
+  const entryModeToggle = currentFallback ? undefined : <EntryModeToggle />;
 
   return (
     <div className={styles.entryPanel}>
@@ -1073,8 +1107,12 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
         <div className={styles.entryTitle}>
           <span className={styles.eyebrow}>{friendlyTableName(entry.table)} · {entry.hash}</span>
           <h2>{entry.name}</h2>
-          <span className={styles.entryVersionLine}>
-            {formatDate(entry.date)}{entry.version ? ` · ${entry.version}` : ''}
+          <span
+            className={`${styles.entryVersionLine} ${showReleaseContext ? styles.entryVersionLineOtherRelease : ''}`}
+            title={entry.version ? `Manifest build ${entry.version}` : undefined}
+          >
+            <time dateTime={entry.date}>{formatDate(entry.date)}</time>
+            {entry.version && <span className={styles.entryVersionBuild}> · {entry.version}</span>}
           </span>
         </div>
         <KindBadge kind={entry.kind} />
@@ -1095,19 +1133,20 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
       </header>
 
       {loading ? (
-        <div className={styles.entryState}>Loading definition and archived revisions…</div>
-      ) : snapshots.before === null && snapshots.after === null ? (
+        <div className={styles.entryState} role="status">
+          <span>{loadingMessage}</span>
+          {messages.map((message) => <span key={message}>{message}</span>)}
+        </div>
+      ) : !hasSnapshots && !currentFallback ? (
         <div className={styles.entryState} role="status">
           <strong>Entry diff unavailable</strong>
-          <span>{historyError ?? 'The definition could not be reconstructed from the current manifest or archived revisions.'}</span>
+          {messages.length > 0
+            ? messages.map((message) => <span key={message}>{message}</span>)
+            : <span>The definition could not be reconstructed from the current manifest or archived revisions.</span>}
         </div>
-      ) : mode === 'diff' ? (
+      ) : !currentFallback && mode === 'diff' ? (
         <div className={`${styles.entryContent} ${styles.entryContentDiff}`}>
-          {historyError && (
-            <div className={styles.historyNotice} role="status">
-              {historyError} {definition ? 'Showing the current definition where available.' : ''}
-            </div>
-          )}
+          {notices}
           <Suspense fallback={<div className={styles.entryState}>Loading diff viewer…</div>}>
             <JsonDiffView
               before={snapshots.before}
@@ -1117,11 +1156,13 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
               onLayoutChange={setDiffLayout}
               toolbarLeading={entryModeToggle}
               onCopy={copyText}
+              downloadFilename={`${entry.name}-${entry.hash}-rev-${entry.versionIndex}.json`}
             />
           </Suspense>
         </div>
-      ) : mode === 'formatted' ? (
+      ) : (
         <div className={styles.entryContent}>
+          {notices}
           <JsonTree
             key={`${entry.key}:${entry.versionIndex}`}
             data={treeData}
@@ -1134,12 +1175,12 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
             initialExpandMode={jsonExpandMode}
             onExpandModeChange={handleJsonExpandModeChange}
             embedded
-            diffBefore={snapshots.before}
+            diffBefore={currentFallback ? undefined : snapshots.before}
             hideSearch
             toolbarLeading={entryModeToggle}
           />
         </div>
-      ) : null}
+      )}
     </div>
   );
 });
@@ -1816,6 +1857,7 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
                 >
                   <EntryDiffPanel
                     entry={entry}
+                    overviewVersionIndex={activeVersionIndex}
                     onNavigateExplorer={onNavigateExplorer}
                     ensureManifestInitialized={ensureManifestInitialized}
                     initialJsonState={getEntryJsonState(entry.key)}

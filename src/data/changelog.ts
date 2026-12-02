@@ -28,6 +28,30 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.02-6',
+    date: 'Dec 2, 2026',
+    title: 'Daily-use UX, dismissal & mobile polish',
+    summary: 'Fixed Deep Search darkening the page, added clean dismissal across mobile search and popovers, and aligned navigation, keyboard, and diff expectations across the app.',
+    sections: [
+      {
+        heading: 'Search, popovers & mobile dismissal',
+        items: [
+          'Fixed a stray disabled-control stylesheet rule that dimmed the entire page when Deep Search (or other disabled controls) were active.',
+          'Added a mobile Done button in the focused search bar to collapse suggestions cleanly while keeping your query, prevented History and suggestions from stacking, and stopped outside taps on popovers and dropdowns from clicking through onto results or buttons underneath.',
+          'Added explicit close (×) buttons to Settings and Collector popovers, fixed Search History keyboard focus, kept bare deep: from flashing a scan state, made saved-search stars table-scope aware, and persisted mobile Grid/List preferences.',
+        ],
+      },
+      {
+        heading: 'Inspector, Lightbox, Diff & History',
+        items: [
+          'Preserved open Explorer tabs and search when using Open in Explorer from /history, fixed mobile Results back on cold shared links, and gave Formatted Find/Filter and Diff Find clean Escape handling that never discards open tabs.',
+          'Auto-revealed matching paths when using Formatted Filter after Collapse all, unified Copy Value across desktop and mobile, ordered matching References paths first, added inline Socket description reveal on touch/keyboard, added Lightbox stage pinch-to-zoom and clickable header icons, and kept all 3 Pixelated backdrops visible on phones.',
+          'Added shareable Diff comparison links (?diffBase & ?diffTarget), visible 10-digit hashes and side labels on mobile Diff pickers, duplicate Base/Target prevention, clearer Change vs Find navigation and export filenames, View release links on Inspector History cards, and Lite-definition gating on historical diffs.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.02-5',
     date: 'Dec 2, 2026',
     title: 'Site-wide performance & QoL pass',

@@ -167,6 +167,27 @@ describe('history Worker cache policy', () => {
     expect(await response.text()).toBe('');
   });
 
+  it('serves the gzip artifact with its own edge key and ETag', async () => {
+    const { env, ctx, cacheMatch } = setupWorker();
+    const url = 'https://example.test/api/history/entry-dates?fmt=gz&v=321&rev=1764633600000';
+    const response = await worker.fetch(new Request(url), env, ctx);
+    const cacheKey = cacheMatch.mock.calls[0]?.[0] as Request | undefined;
+    expect(cacheKey?.url).toContain('format=gz-v1');
+    expect(response.headers.get('Cache-Control')).toBe(IMMUTABLE);
+    expect(response.headers.get('Content-Type')).toBe('application/gzip');
+    expect(response.headers.get('Content-Encoding')).toBeNull();
+    expect(response.headers.get('ETag')).toBe('"entry-dates-r2:gzip"');
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(compressedEntryDates);
+
+    const head = await worker.fetch(new Request(url, { method: 'HEAD' }), env, ctx);
+    expect(head.headers.get('ETag')).toBe(response.headers.get('ETag'));
+    expect(head.body).toBeNull();
+    const conditional = await worker.fetch(new Request(url, {
+      headers: { 'If-None-Match': '"entry-dates-r2:gzip"' },
+    }), env, ctx);
+    expect(conditional.status).toBe(304);
+  });
+
   it('uses immutable caching and a binary-format edge key only with valid v and rev', async () => {
     const immutable = setupWorker();
     const response = await worker.fetch(

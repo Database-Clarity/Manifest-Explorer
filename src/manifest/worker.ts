@@ -59,9 +59,10 @@ import {
   invalidateTextSearchIndex,
   parseSearchQuery,
   prepareTextSearchIndex,
-  scoreAndFilterEntries,
-  groupSearchResults,
+  rankSearchEntries,
   sortUsesDates,
+  type RankedSearchResults,
+  type SearchEntryLookup,
 } from './query';
 import {
   decodeEntryDates,
@@ -73,18 +74,25 @@ import { streamTopLevelJsonObject } from './streamJson';
 import {
   clearAllCache,
   getCacheStats as getCacheStatsFromIdb,
+  getCachedFullItemCount,
+  getCachedFullItemHashes,
+  getFullItemCompletion,
   getFullItemRaw,
+  getFullItemReferenceIndex,
   getMeta,
   getSearchIndex,
   getTableData,
-  hasFullItemsCached,
+  iterateFullItemHashes,
   iterateFullItems,
+  markFullItemsComplete,
   purgeOldVersions,
   putFullItemEntries,
+  putFullItemReferenceIndex,
   putMeta,
   putSearchIndex,
   putTableData,
   SEARCH_INDEX_SCHEMA_VERSION,
+  type FullItemReferenceIndex,
   type ManifestMeta,
   type SearchIndexCache,
 } from './idb';
@@ -183,6 +191,11 @@ export interface DeepSearchRequest {
   maxResults?: number;
 }
 
+export interface CancelDeepSearchRequest {
+  type: 'cancelDeepSearch';
+  id: number;
+}
+
 export interface GetDefinitionRequest {
   type: 'getDefinition';
   id: number;
@@ -253,6 +266,7 @@ export type WorkerRequest =
   | InitRequest
   | SearchRequest
   | DeepSearchRequest
+  | CancelDeepSearchRequest
   | GetDefinitionRequest
   | LoadTableRequest
   | LoadAllTablesRequest
@@ -275,6 +289,7 @@ export interface WorkerErrorResponse {
   id: number;
   ok: false;
   error: string;
+  aborted?: boolean;
 }
 
 export type WorkerResponse = WorkerSuccessResponse | WorkerErrorResponse;
@@ -351,6 +366,9 @@ const entriesByTableAndHash = new Map<string, Map<number, SearchIndexEntry>>();
 const entryByHash = new Map<number, SearchIndexEntry>();
 const firstTableByHash = new Map<number, string>();
 const coTablesByHash = new Map<number, Set<string>>();
+const unnamedEntriesByTable = new Map<string, number>();
+const artifactPerkEntries: SearchIndexEntry[] = [];
+let unnamedEntryCount = 0;
 const tableStatuses = new Map<string, TableStatus>();
 const tableDataMap = new Map<string, Record<string, Record<string, unknown>>>();
 const tableDataBytes = new Map<string, number>();
@@ -360,11 +378,16 @@ const categoryNameMap = new Map<number, string>();
 const loadingPromises = new Map<string, Promise<void>>();
 const reverseReferenceBlooms = new Map<string, HashBloomFilter>();
 let fullItemCount = 0;
+let fullItemReferenceIndex: { key: string; promise: Promise<FullItemReferenceIndex | undefined> } | undefined;
+let rawCoverageGeneration = 0;
+let manifestGeneration = 0;
 let retainedRawTableBytes = 0;
 let clarityPromise: Promise<Map<number, ClarityDescriptionEntry>> | undefined;
 let indexGeneration = 0;
 let filterCatalogCache: { generation: number; tablesCount: number; catalog: FilterCatalog } | undefined;
-let searchPageCache: { key: string; response: SearchResponse } | undefined;
+let searchPageCache: { key: string; ranked: RankedSearchResults } | undefined;
+let deepSearchCache: { key: string; scan: DeepSearchScan } | undefined;
+let activeDeepSearch: AbortController | undefined;
 let decodedEntryDates: DecodedEntryDates | undefined;
 let entryDatesPromise: Promise<DecodedEntryDates | undefined> | undefined;
 let entryDatesStatus: 'idle' | 'loading' | 'ready' | 'unavailable' = 'idle';
@@ -438,15 +461,15 @@ function estimateRawTableBytes(data: Record<string, Record<string, unknown>>): n
   return sampled === 0 ? 64 : Math.round((sampleBytes / sampled) * count + 64);
 }
 
-function addDefinitionNumbersToBloom(value: unknown, filter: HashBloomFilter): void {
+function visitDefinitionNumbers(value: unknown, visit: (value: number) => void): void {
   if (typeof value === 'number') {
-    if (Number.isInteger(value)) addHashToBloomFilter(filter, value);
+    if (Number.isInteger(value)) visit(value);
     return;
   }
   if (Array.isArray(value)) {
     for (const child of value) {
       if (typeof child === 'number' || (typeof child === 'object' && child !== null)) {
-        addDefinitionNumbersToBloom(child, filter);
+        visitDefinitionNumbers(child, visit);
       }
     }
     return;
@@ -458,7 +481,7 @@ function addDefinitionNumbersToBloom(value: unknown, filter: HashBloomFilter): v
     if (key === 'displayProperties' || key === 'flavorText') continue;
     const child = record[key];
     if (typeof child === 'number' || (typeof child === 'object' && child !== null)) {
-      addDefinitionNumbersToBloom(child, filter);
+      visitDefinitionNumbers(child, visit);
     }
   }
 }
@@ -467,8 +490,9 @@ export function buildTableHashBloomFilter(
   data: Record<string, Record<string, unknown>>,
 ): HashBloomFilter {
   const filter = createHashBloomFilter();
+  const addNumber = (value: number): void => addHashToBloomFilter(filter, value);
   for (const hashKey in data) {
-    addDefinitionNumbersToBloom(data[hashKey], filter);
+    visitDefinitionNumbers(data[hashKey], addNumber);
   }
   return filter;
 }
@@ -512,7 +536,7 @@ function retainRawTable(
   const oldBytes = tableDataBytes.get(table) ?? 0;
   retainedRawTableBytes = Math.max(0, retainedRawTableBytes - oldBytes);
   const bytes = estimateRawTableBytes(data);
-  getTableReferenceBloom(table, data);
+  if (oldBytes > 0) reverseReferenceBlooms.delete(table);
   tableDataBytes.set(table, bytes);
   retainedRawTableBytes += bytes;
   if (persisted) persistedRawTables.add(table);
@@ -537,7 +561,9 @@ async function getRawTableFromCache(
 ): Promise<Record<string, Record<string, unknown>> | undefined> {
   const retained = getRetainedRawTable(table);
   if (retained) return retained;
+  const generation = manifestGeneration;
   const cached = await getTableData(state.locale, state.versionSignature, table);
+  if (generation !== manifestGeneration) return undefined;
   if (cached) retainRawTable(table, cached, true);
   return cached;
 }
@@ -667,7 +693,7 @@ function asRecordArray(value: unknown): Record<string, unknown>[] | undefined {
 }
 
 function toError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
+  return error instanceof Error || error instanceof DOMException ? error : new Error(String(error));
 }
 
 // ---------------------------------------------------------------------------
@@ -931,6 +957,9 @@ function rebuildEntryLookups(): void {
   entryByHash.clear();
   firstTableByHash.clear();
   coTablesByHash.clear();
+  unnamedEntriesByTable.clear();
+  artifactPerkEntries.length = 0;
+  unnamedEntryCount = 0;
   categoryNameMap.clear();
   for (const entry of entries) {
     indexOneEntry(entry);
@@ -938,6 +967,14 @@ function rebuildEntryLookups(): void {
 }
 
 function indexOneEntry(entry: SearchIndexEntry): void {
+  if (!entry.name) {
+    unnamedEntryCount += 1;
+    unnamedEntriesByTable.set(entry.table, (unnamedEntriesByTable.get(entry.table) ?? 0) + 1);
+    if (entry.isArtifactPerk === true) {
+      unnamedEntriesByTable.set(ARTIFACT_PERKS_TABLE, (unnamedEntriesByTable.get(ARTIFACT_PERKS_TABLE) ?? 0) + 1);
+    }
+  }
+  if (entry.isArtifactPerk === true) artifactPerkEntries.push(entry);
   let tableEntries = entriesByTableAndHash.get(entry.table);
   if (!tableEntries) {
     tableEntries = new Map<number, SearchIndexEntry>();
@@ -970,6 +1007,40 @@ function indexOneEntry(entry: SearchIndexEntry): void {
 function getIndexedEntry(table: string, hash: number): SearchIndexEntry | undefined {
   return entriesByTableAndHash.get(table)?.get(hash);
 }
+
+const searchEntryLookup: SearchEntryLookup = {
+  get unnamedCount() {
+    return unnamedEntryCount;
+  },
+  byHash(hash) {
+    const tables = coTablesByHash.get(hash);
+    if (!tables) {
+      const entry = entryByHash.get(hash);
+      return entry ? [entry] : [];
+    }
+    return Array.from(tables, (table) => getIndexedEntry(table, hash)!);
+  },
+  byTable(key) {
+    if (key === getShortTableName(ARTIFACT_PERKS_TABLE).toLowerCase()) {
+      return {
+        entries: artifactPerkEntries,
+        count: artifactPerkEntries.length,
+        unnamedCount: unnamedEntriesByTable.get(ARTIFACT_PERKS_TABLE) ?? 0,
+      };
+    }
+    let result: ReturnType<SearchEntryLookup['byTable']>;
+    for (const [table, lookup] of entriesByTableAndHash) {
+      if (getShortTableName(table).toLowerCase() !== key) continue;
+      if (result) return undefined;
+      result = {
+        entries: lookup.values(),
+        count: lookup.size,
+        unnamedCount: unnamedEntriesByTable.get(table) ?? 0,
+      };
+    }
+    return result ?? { entries: [], count: 0, unnamedCount: 0 };
+  },
+};
 
 function appendEntries(newEntries: SearchIndexEntry[]): void {
   for (const entry of newEntries) {
@@ -1442,6 +1513,12 @@ function getOrCreateTableStatus(table: string): TableStatus {
 }
 
 function resetEngineState(): void {
+  manifestGeneration += 1;
+  activeDeepSearch?.abort();
+  deepSearchCache = undefined;
+  fullItemReferenceIndex = undefined;
+  fullItemWaiters.clear();
+  rawCoverageGeneration = 0;
   entryDatesLoadGeneration += 1;
   decodedEntryDates = undefined;
   entryDatesPromise = undefined;
@@ -1453,6 +1530,9 @@ function resetEngineState(): void {
   entryByHash.clear();
   firstTableByHash.clear();
   coTablesByHash.clear();
+  unnamedEntriesByTable.clear();
+  artifactPerkEntries.length = 0;
+  unnamedEntryCount = 0;
   tableStatuses.clear();
   tableDataMap.clear();
   tableDataBytes.clear();
@@ -1478,11 +1558,7 @@ function applyCachedState(
   meta: ManifestMeta,
   cached: SearchIndexCache,
 ): void {
-  entryDatesLoadGeneration += 1;
-  decodedEntryDates = undefined;
-  entryDatesPromise = undefined;
-  entryDatesStatus = 'idle';
-  entryDateLookupCache = undefined;
+  resetEngineState();
   state.version = meta.version;
   state.versionSignature = meta.versionSignature;
   state.componentPaths = meta.componentPaths;
@@ -1490,8 +1566,6 @@ function applyCachedState(
   state.initialized = true;
   entries = cached.entries;
   for (const entry of entries) internEntryStrings(entry);
-  invalidateIndexDerivedCaches();
-  indexedTables.clear();
   for (const table of cached.indexedTables) indexedTables.add(table);
   rebuildEntryLookups();
   recomputeLatestSeasonFromEntries();
@@ -1574,18 +1648,6 @@ export function deriveCachedTableStatuses(
 }
 
 /**
- * Number of cached search entries for the canonical inventory table. Lite and
- * full inventory entries both canonicalize to DestinyInventoryItemDefinition.
- */
-function countInventoryEntries(): number {
-  let count = 0;
-  for (const entry of entries) {
-    if (canonicalTableName(entry.table) === INVENTORY_ITEM_TABLE) count += 1;
-  }
-  return count;
-}
-
-/**
  * Cache boots restore item summaries only; the full-item buckets live in a
  * separate IndexedDB store. Verify them asynchronously so the canonical
  * inventory table reports `hasFullData` accurately without delaying the
@@ -1595,11 +1657,12 @@ async function refreshCachedFullItemStatus(): Promise<void> {
   if (!state.componentPaths[INVENTORY_ITEM_TABLE]) return;
   const status = getOrCreateTableStatus(INVENTORY_ITEM_TABLE);
   if (status.hasFullData || status.loading) return;
-  const hasFull = await hasFullItemsCached(state.locale, state.versionSignature);
-  if (!hasFull || status.hasFullData || status.loading) return;
+  const generation = manifestGeneration;
+  const count = await getFullItemCompletion(state.locale, state.versionSignature);
+  if (count === undefined || generation !== manifestGeneration || status.hasFullData || status.loading) return;
   status.hasFullData = true;
   status.loaded = true;
-  if (status.count === 0) status.count = countInventoryEntries();
+  status.count = count;
   emitStatus();
   emitTables();
 }
@@ -1822,13 +1885,15 @@ async function loadTable(table: string, explicit = false): Promise<void> {
   try {
     await promise;
   } finally {
-    loadingPromises.delete(table);
+    if (loadingPromises.get(table) === promise) loadingPromises.delete(table);
     status.loading = false;
     emitTables(explicit);
   }
 }
 
 async function doLoadTable(table: string, explicit: boolean): Promise<void> {
+  const generation = manifestGeneration;
+  const { locale, versionSignature } = state;
   const status = getOrCreateTableStatus(table);
   const path = state.componentPaths[table];
   if (!path) throw new Error(`No component path for table ${table}`);
@@ -1838,19 +1903,23 @@ async function doLoadTable(table: string, explicit: boolean): Promise<void> {
     emitStatus();
     // Full inventory data lives in per-item IndexedDB buckets. If those
     // buckets are already cached, never re-download the (very large) table.
-    if (await hasFullItemsCached(state.locale, state.versionSignature)) {
+    const cachedCount = await getFullItemCompletion(locale, versionSignature);
+    if (generation !== manifestGeneration) return;
+    if (cachedCount !== undefined) {
       status.loaded = true;
       status.hasFullData = true;
       status.indexed =
         indexedTables.has(table) || indexedTables.has(INVENTORY_ITEM_LITE_TABLE);
-      if (status.count === 0) status.count = countInventoryEntries();
+      status.count = cachedCount;
       state.currentTable = undefined;
     } else {
       const res = await fetchComponentResponse(path);
+      if (generation !== manifestGeneration) return;
       if (!res.body) throw new Error(`No response body for ${table}`);
-      await streamIntoBuckets(res.body);
-      status.loaded = true;
-      status.hasFullData = true;
+      const complete = await streamIntoBuckets(res.body);
+      if (generation !== manifestGeneration) return;
+      status.loaded ||= complete;
+      status.hasFullData = complete;
       status.count = fullItemCount;
       status.indexed =
         indexedTables.has(table) || indexedTables.has(INVENTORY_ITEM_LITE_TABLE);
@@ -1863,16 +1932,21 @@ async function doLoadTable(table: string, explicit: boolean): Promise<void> {
     // already on disk instead of re-downloading it from Bungie. Cache boots
     // restore only the search summaries, so this is the hot path for loading
     // raw definitions of a table that is already indexed.
-    let data = await getTableData(state.locale, state.versionSignature, table);
+    let data = await getTableData(locale, versionSignature, table);
+    if (generation !== manifestGeneration) return;
     let persisted = data !== undefined;
     if (!data) {
       data = await fetchComponentJson(path);
-      await putTableData(state.locale, state.versionSignature, table, data);
+      if (generation !== manifestGeneration) return;
+      await putTableData(locale, versionSignature, table, data);
       // The IndexedDB wrapper degrades silently when unavailable. Only make
       // newly fetched data evictable when the browser exposes a backing store;
       // cache reads are independently confirmed by getTableData above.
       persisted = typeof indexedDB !== 'undefined';
     }
+    if (generation !== manifestGeneration) return;
+    rawCoverageGeneration += 1;
+    reverseReferenceCache.clear();
     retainRawTable(table, data, persisted);
     status.loaded = true;
     status.hasFullData = true;
@@ -1938,40 +2012,144 @@ function buildEntries(
   return out;
 }
 
-async function streamIntoBuckets(body: ReadableStream<Uint8Array>): Promise<void> {
+/** Reject a clean EOF inside the inventory object, including after a complete item. */
+export function requireCompleteInventoryBody(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  let depth = 0;
+  let started = false;
+  let inString = false;
+  let escaped = false;
+  return body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      for (const byte of chunk) {
+        if (started && depth === 0) {
+          if (byte !== 0x20 && byte !== 0x09 && byte !== 0x0a && byte !== 0x0d) {
+            throw new Error('Unexpected data after full inventory object');
+          }
+          continue;
+        }
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (byte === 0x5c) escaped = true;
+          else if (byte === 0x22) inString = false;
+        } else if (byte === 0x7b) {
+          depth += 1;
+          started = true;
+        } else if (byte === 0x7d) {
+          depth -= 1;
+        } else if (byte === 0x22) {
+          inString = true;
+        }
+      }
+      controller.enqueue(chunk);
+    },
+    flush() {
+      if (!started || depth !== 0 || inString) throw new Error('Incomplete full inventory data');
+    },
+  }));
+}
+
+type FullItemReferencePostings = Map<number, number | number[]>;
+
+export function addFullItemReferenceCandidates(
+  index: FullItemReferencePostings,
+  sourceHash: number,
+  raw: unknown,
+): void {
+  visitDefinitionNumbers(raw, (value) => {
+    const referencedHash = toUnsignedHash(value);
+    const sources = index.get(referencedHash);
+    if (sources === undefined) index.set(referencedHash, sourceHash);
+    else if (typeof sources === 'number') {
+      if (sources !== sourceHash) index.set(referencedHash, [sources, sourceHash]);
+    } else if (sources[sources.length - 1] !== sourceHash) {
+      sources.push(sourceHash);
+    }
+  });
+}
+
+export function packFullItemReferenceIndex(postings: FullItemReferencePostings): FullItemReferenceIndex {
+  const hashes = Uint32Array.from(postings.keys()).sort();
+  const offsets = new Uint32Array(hashes.length + 1);
+  let length = 0;
+  for (let i = 0; i < hashes.length; i += 1) {
+    offsets[i] = length;
+    const posting = postings.get(hashes[i]!)!;
+    length += typeof posting === 'number' ? 1 : posting.length;
+  }
+  offsets[hashes.length] = length;
+  const sources = new Uint32Array(length);
+  for (let i = 0; i < hashes.length; i += 1) {
+    const posting = postings.get(hashes[i]!)!;
+    if (typeof posting === 'number') sources[offsets[i]!] = posting;
+    else sources.set(posting, offsets[i]);
+  }
+  return { hashes, offsets, sources };
+}
+
+function findFullItemReferenceCandidates(
+  index: FullItemReferenceIndex | undefined,
+  target: number,
+): Uint32Array | undefined {
+  if (!index) return undefined;
+  let start = 0;
+  let end = index.hashes.length;
+  while (start < end) {
+    const middle = (start + end) >>> 1;
+    const hash = index.hashes[middle]!;
+    if (hash === target) return index.sources.subarray(index.offsets[middle]!, index.offsets[middle + 1]!);
+    if (hash < target) start = middle + 1;
+    else end = middle;
+  }
+  return undefined;
+}
+
+function fullInventoryKey(locale: string, version: string): string {
+  return `${locale}:${version}`;
+}
+
+async function streamIntoBuckets(body: ReadableStream<Uint8Array>): Promise<boolean> {
   const locale = state.locale;
   const signature = state.versionSignature;
+  const generation = manifestGeneration;
+  const cachedHashes = await getCachedFullItemHashes(locale, signature);
+  const references: FullItemReferencePostings = new Map();
   let pending: Array<readonly [number, string]> = [];
   let pendingBytes = 0;
+  let writesSucceeded = true;
 
   const flush = async (): Promise<void> => {
     if (pending.length === 0) return;
     const batch = pending;
     pending = [];
     pendingBytes = 0;
-    await putFullItemEntries(locale, signature, batch);
+    const written = await putFullItemEntries(locale, signature, batch);
+    writesSucceeded &&= written;
   };
 
   const count = await streamTopLevelJsonObject(
-    body,
+    requireCompleteInventoryBody(body),
     async (batch) => {
+      if (generation !== manifestGeneration) throw new Error('Manifest changed during inventory download');
       for (const [key, raw] of batch) {
         const parsedKey = Number(key);
-        if (!Number.isFinite(parsedKey)) continue;
+        if (!Number.isSafeInteger(parsedKey) || Math.abs(parsedKey) > 0xffff_ffff) {
+          throw new Error('Invalid full inventory hash');
+        }
         const hash = toUnsignedHash(parsedKey);
+        const parsed = asRecord(JSON.parse(raw));
+        if (!parsed || Array.isArray(parsed)) throw new Error('Invalid full inventory definition');
+        addFullItemReferenceCandidates(references, hash, parsed);
         const waiters = fullItemWaiters.get(hash);
         if (waiters && waiters.length > 0) {
           fullItemWaiters.delete(hash);
-          try {
-            const parsed = JSON.parse(raw) as Record<string, unknown>;
-            setLru(hash, parsed);
-            for (const resolve of waiters) resolve(parsed);
-          } catch {
-            // Ignore malformed entry.
-          }
+          setLru(hash, parsed);
+          for (const resolve of waiters) resolve(parsed);
         }
-        pending.push([hash, raw]);
-        pendingBytes += utf8ByteLength(raw);
+        // Existing records use the same immutable manifest version signature.
+        if (!cachedHashes.has(hash)) {
+          pending.push([hash, raw]);
+          pendingBytes += utf8ByteLength(raw);
+        }
       }
       if (pending.length >= STREAM_FLUSH_ENTRIES || pendingBytes >= STREAM_FLUSH_BYTES) {
         await flush();
@@ -1980,8 +2158,23 @@ async function streamIntoBuckets(body: ReadableStream<Uint8Array>): Promise<void
     500,
   );
 
+  if (generation !== manifestGeneration) return false;
   await flush();
+  if (generation !== manifestGeneration) return false;
+  const complete = writesSucceeded && await markFullItemsComplete(locale, signature, count);
+  if (generation !== manifestGeneration) return false;
   fullItemCount = count;
+  if (complete) {
+    rawCoverageGeneration += 1;
+    reverseReferenceCache.clear();
+    const index = packFullItemReferenceIndex(references);
+    fullItemReferenceIndex = {
+      key: fullInventoryKey(locale, signature),
+      promise: Promise.resolve(index),
+    };
+    void putFullItemReferenceIndex(locale, signature, index);
+  }
+  return complete;
 }
 
 /** Count TextEncoder-compatible UTF-8 bytes without allocating an encoded copy. */
@@ -2082,11 +2275,7 @@ async function fetchEntryDates(): Promise<DecodedEntryDates | undefined> {
       // Retry the unkeyed endpoint below rather than failing search.
     }
 
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`Entry dates request failed (${response.status})`);
-    }
-    const decoded = decodeEntryDates(await response.arrayBuffer());
+    const decoded = await fetchEntryDatePayload(url);
     if (generation !== entryDatesLoadGeneration) return undefined;
     decodedEntryDates = decoded;
     entryDateLookupCache = undefined;
@@ -2100,6 +2289,23 @@ async function fetchEntryDates(): Promise<DecodedEntryDates | undefined> {
     }
     return undefined;
   }
+}
+
+export async function fetchEntryDatePayload(url: string): Promise<DecodedEntryDates> {
+  if (typeof DecompressionStream === 'function') {
+    try {
+      const compressed = await fetch(`${url}${url.includes('?') ? '&' : '?'}fmt=gz`);
+      if (compressed.ok && compressed.body) {
+        const stream = compressed.body.pipeThrough(new DecompressionStream('gzip'));
+        return decodeEntryDates(await new Response(stream).arrayBuffer());
+      }
+    } catch {
+      // Older deployments can return raw bytes for the compressed URL.
+    }
+  }
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`Entry dates request failed (${response.status})`);
+  return decodeEntryDates(await response.arrayBuffer());
 }
 
 function loadEntryDates(): Promise<DecodedEntryDates | undefined> {
@@ -2145,6 +2351,11 @@ async function search(
   groupBy: GroupBy = 'none',
 ): Promise<SearchResponse> {
   const startedAt = Date.now();
+  let dateData = decodedEntryDates;
+  if (sortUsesDates(sort) && !dateData && entryDatesStatus !== 'unavailable') {
+    await loadEntryDates();
+    dateData = decodedEntryDates;
+  }
   const cacheKey = JSON.stringify([
     query,
     filters,
@@ -2154,97 +2365,43 @@ async function search(
     groupBy,
     indexGeneration,
   ]);
-  const requestedLimit =
-    maxResults === undefined || !Number.isFinite(maxResults)
-      ? undefined
-      : Math.max(0, Math.trunc(maxResults));
-  if (searchPageCache?.key === cacheKey) {
-    const cached = searchPageCache.response;
-    const page =
-      cached.groups !== undefined
-        ? groupSearchResults(cached.items, requestedLimit)
-        : undefined;
-    return {
-      ...cached,
-      ...(page
-        ? { items: page.items, groups: page.groups }
-        : {
-            items:
-              requestedLimit === undefined
-                ? cached.items
-                : cached.items.slice(0, requestedLimit),
-          }),
-      durationMs: Date.now() - startedAt,
-    };
+  if (searchPageCache?.key !== cacheKey) {
+    searchPageCache = undefined;
+    const availableTables = [...Object.keys(state.componentPaths), ARTIFACT_PERKS_TABLE];
+    const parsed = parseSearchQuery(query, availableTables, precedence);
+    const grouped = groupBy === 'table' && filters.table === 'all' && parsed.tableFilter === undefined;
+    const ranked = rankSearchEntries(
+      entries,
+      parsed,
+      filters,
+      sort,
+      categoryNameMap,
+      {
+        latestSeason: latestSeasonNumber,
+        seasonNameMap: seasonNameByNumber,
+        seasonAliases: SEASON_ALIASES,
+        sourceAliasToKey: getD2aiMappings().sourceAliasToKey,
+        fuzzy,
+        entryDates: getEntryDateLookup(dateData),
+        entryLookup: searchEntryLookup,
+      },
+      grouped,
+    );
+    searchPageCache = { key: cacheKey, ranked };
+    if (state.phase === 'ready' && !fuzzy?.enabled && hasIndexableTextSearchTerms(parsed)) {
+      const generation = indexGeneration;
+      setTimeout(() => {
+        if (state.phase !== 'ready' || generation !== indexGeneration) return;
+        scheduleTextSearchIndexWarmup();
+      }, 0);
+    }
   }
-  // Drop the previous page set before allocating/sorting a replacement so the
-  // worker never intentionally retains two full result lists at once.
-  searchPageCache = undefined;
-
-  const availableTables = [...Object.keys(state.componentPaths), ARTIFACT_PERKS_TABLE];
-  const parsed = parseSearchQuery(query, availableTables, precedence);
-  const d2ai = getD2aiMappings();
-  let dateData = decodedEntryDates;
-  if (sortUsesDates(sort) && !dateData && entryDatesStatus !== 'unavailable') {
-    dateData = (await loadEntryDates()) ?? undefined;
-  }
-  const entryDates = getEntryDateLookup(dateData);
-  // Retain the complete sorted match list for subsequent Load More / Load All
-  // requests. Those requests differ only in their limit and can then be served
-  // as an O(1) slice without rescoring the manifest.
-  let response = scoreAndFilterEntries(
-    entries,
-    parsed,
-    filters,
-    sort,
-    categoryNameMap,
-    undefined,
-    {
-      latestSeason: latestSeasonNumber,
-      seasonNameMap: seasonNameByNumber,
-      seasonAliases: SEASON_ALIASES,
-      sourceAliasToKey: d2ai.sourceAliasToKey,
-      fuzzy,
-      entryDates,
-    },
-  );
-  const shouldGroup =
-    groupBy === 'table' && filters.table === 'all' && parsed.tableFilter === undefined;
-  if (shouldGroup) {
-    const grouped = groupSearchResults(response.items);
-    response = {
-      ...response,
-      items: grouped.items,
-      groups: grouped.groups,
-    };
-  }
-  response = {
-    ...response,
+  const page = searchPageCache.ranked.page(maxResults);
+  return {
+    ...page,
     ...(dateData ? { versionDates: dateData.versionDates } : {}),
     entryDatesStatus,
-  };
-  if (state.phase === 'ready' && !fuzzy?.enabled && hasIndexableTextSearchTerms(parsed)) {
-    const generation = indexGeneration;
-    // Return the first cold result immediately, then prepare the compact index
-    // in yielding batches while the worker is otherwise idle.
-    setTimeout(() => {
-      if (state.phase !== 'ready' || generation !== indexGeneration) return;
-      scheduleTextSearchIndexWarmup();
-    }, 0);
-  }
-  searchPageCache = { key: cacheKey, response };
-  if (requestedLimit === undefined) return response;
-  if (response.groups !== undefined) {
-    const page = groupSearchResults(response.items, requestedLimit);
-    return {
-      ...response,
-      items: page.items,
-      groups: page.groups,
-    };
-  }
-  return {
-    ...response,
-    items: response.items.slice(0, requestedLimit),
+    durationMs: Date.now() - startedAt,
   };
 }
 
@@ -2278,6 +2435,7 @@ function parseDeepSearchTerms(query: string): string[] {
 }
 
 function matchesAllTerms(haystack: string, terms: string[]): boolean {
+  if (terms.every((term) => haystack.includes(term))) return true;
   const lower = haystack.toLowerCase();
   for (const term of terms) {
     if (!lower.includes(term)) return false;
@@ -2532,9 +2690,7 @@ function findDeepMatch(value: unknown, terms: string[], path: string): DeepMatch
 function getArtifactPerkHashes(): Set<number> {
   if (artifactPerkHashSetGeneration !== indexGeneration) {
     artifactPerkHashSet.clear();
-    for (const entry of entries) {
-      if (entry.isArtifactPerk === true) artifactPerkHashSet.add(entry.hash);
-    }
+    for (const entry of artifactPerkEntries) artifactPerkHashSet.add(entry.hash);
     artifactPerkHashSetGeneration = indexGeneration;
   }
   return artifactPerkHashSet;
@@ -2558,16 +2714,29 @@ function entryToResult(entry: SearchIndexEntry): SearchResultItem {
   return item;
 }
 
-interface DeepScanState {
+interface DeepMatchRef {
+  table: string;
+  hashKey: string;
+}
+
+interface DeepSearchScan {
+  matches: DeepMatchRef[];
   items: SearchResultItem[];
-  totalMatches: number;
-  cap: number;
+  coverage: NonNullable<SearchResponse['deepSearchCoverage']>;
+}
+
+const DEEP_SCAN_BATCH = 128;
+const DEEP_SCAN_TIME_SLICE_MS = 8;
+const DEFAULT_DEEP_SEARCH_LIMIT = 200;
+
+function yieldWorker(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
 /** Keep the interactive default while allowing explicitly requested full scans. */
 export function normalizeDeepSearchLimit(maxResults?: number): number {
   if (maxResults === undefined || Number.isNaN(maxResults) || maxResults <= 0) {
-    return 200;
+    return DEFAULT_DEEP_SEARCH_LIMIT;
   }
   return Math.max(
     0,
@@ -2575,78 +2744,111 @@ export function normalizeDeepSearchLimit(maxResults?: number): number {
   );
 }
 
-function scanTableForDeepSearch(
+async function scanTableForDeepSearch(
   table: string,
   data: Record<string, Record<string, unknown>>,
   terms: string[],
-  scan: DeepScanState,
+  onMatch: (hashKey: string, raw: Record<string, unknown>) => void,
   probe: string,
-  onlyArtifactPerks = false,
-): void {
+  signal: AbortSignal,
+  onlyArtifactPerks: boolean,
+  seenFullItems?: ReadonlySet<number>,
+): Promise<void> {
   const artifactHashes = onlyArtifactPerks ? getArtifactPerkHashes() : undefined;
+  let scanned = 0;
+  let yieldAt = performance.now() + DEEP_SCAN_TIME_SLICE_MS;
   for (const hashKey in data) {
+    if (++scanned % DEEP_SCAN_BATCH === 0 && performance.now() >= yieldAt) {
+      await yieldWorker();
+      signal.throwIfAborted();
+      yieldAt = performance.now() + DEEP_SCAN_TIME_SLICE_MS;
+    }
     if (!Object.prototype.hasOwnProperty.call(data, hashKey)) continue;
+    if (artifactHashes || seenFullItems) {
+      const hash = toUnsignedHash(Number(hashKey));
+      if (seenFullItems?.has(hash)) continue;
+      if (artifactHashes) {
+        if (!artifactHashes.has(hash)) continue;
+        const entry = getIndexedEntry(table, hash) ?? entryByHash.get(hash);
+        if (entry?.isArtifactPerk !== true) continue;
+      }
+    }
     const raw = data[hashKey]!;
-    const hash = toUnsignedHash(Number(hashKey));
-    let entry: SearchIndexEntry | undefined;
-    if (onlyArtifactPerks) {
-      if (!artifactHashes?.has(hash)) continue;
-    }
-    if (!matchesAllValues(raw, terms, probe)) continue;
-    if (onlyArtifactPerks) {
-      entry = getIndexedEntry(table, hash) ?? entryByHash.get(hash);
-      if (entry?.isArtifactPerk !== true) continue;
-    }
-    scan.totalMatches += 1;
-    if (scan.items.length >= scan.cap) continue;
-    entry ??= extractTableEntrySummary(table, hashKey, raw);
-    const item = entryToResult(entry);
-    const deepMatch = findDeepMatch(raw, terms, '');
-    if (deepMatch) item.deepMatch = deepMatch;
-    scan.items.push(item);
+    if (matchesAllValues(raw, terms, probe)) onMatch(hashKey, raw);
   }
 }
 
-async function scanFullItemsForDeepSearch(
+function parseFullItemJson(json: string): Record<string, unknown> | undefined {
+  try {
+    return asRecord(JSON.parse(json));
+  } catch {
+    return undefined;
+  }
+}
+
+function makeDeepSearchItem(
+  table: string,
+  hashKey: string,
+  raw: Record<string, unknown>,
   terms: string[],
-  scan: DeepScanState,
-  onlyArtifactPerks = false,
-): Promise<void> {
-  await iterateFullItems(state.locale, state.versionSignature, (hash, rawJson) => {
-    if (onlyArtifactPerks) {
-      if (!getArtifactPerkHashes().has(toUnsignedHash(hash))) return;
-      if (!matchesAllTerms(rawJson, terms)) return;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(rawJson) as Record<string, unknown>;
-      } catch {
-        return;
+  onlyArtifactPerks: boolean,
+): SearchResultItem {
+  const hash = toUnsignedHash(Number(hashKey));
+  const entry = onlyArtifactPerks && table !== INVENTORY_ITEM_TABLE
+    ? getIndexedEntry(table, hash) ?? entryByHash.get(hash)
+    : undefined;
+  const item = entryToResult(entry ?? extractTableEntrySummary(table, hashKey, raw));
+  const deepMatch = findDeepMatch(raw, terms, '');
+  if (deepMatch) item.deepMatch = deepMatch;
+  return item;
+}
+
+async function materializeDeepSearchPage(
+  scan: DeepSearchScan,
+  terms: string[],
+  cap: number,
+  onlyArtifactPerks: boolean,
+  signal: AbortSignal,
+): Promise<SearchResultItem[]> {
+  const limit = Math.min(cap, scan.matches.length);
+  let activeTable: string | undefined;
+  let data: Awaited<ReturnType<typeof getRawTableFromCache>>;
+  let yieldAt = performance.now() + DEEP_SCAN_TIME_SLICE_MS;
+  for (let i = scan.items.length; i < limit;) {
+    const ref = scan.matches[i]!;
+    if (ref.table === INVENTORY_ITEM_TABLE) {
+      const hashes: number[] = [];
+      while (i < limit && scan.matches[i]!.table === INVENTORY_ITEM_TABLE) {
+        hashes.push(Number(scan.matches[i++]!.hashKey));
       }
-      const entry = extractTableEntrySummary(INVENTORY_ITEM_TABLE, String(hash), parsed);
-      if (entry.isArtifactPerk !== true) return;
-      scan.totalMatches += 1;
-      if (scan.items.length >= scan.cap) return;
-      const item = entryToResult(entry);
-      const deepMatch = findDeepMatch(parsed, terms, '');
-      if (deepMatch) item.deepMatch = deepMatch;
-      scan.items.push(item);
-      return;
+      const complete = await iterateFullItemHashes(
+        state.locale, state.versionSignature, hashes,
+        (hash, json) => {
+          const raw = parseFullItemJson(json);
+          if (!raw) throw new Error('Invalid cached full inventory definition');
+          scan.items.push(makeDeepSearchItem(INVENTORY_ITEM_TABLE, String(hash), raw, terms, onlyArtifactPerks));
+        },
+        signal,
+      );
+      signal.throwIfAborted();
+      if (!complete) throw new Error('Could not read the cached Deep Search results');
+      continue;
     }
-    if (!matchesAllTerms(rawJson, terms)) return;
-    scan.totalMatches += 1;
-    if (scan.items.length >= scan.cap) return;
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(rawJson) as Record<string, unknown>;
-    } catch {
-      return;
+    if (ref.table !== activeTable) {
+      activeTable = ref.table;
+      data = await getRawTableFromCache(activeTable);
+      signal.throwIfAborted();
     }
-    const entry = extractTableEntrySummary(INVENTORY_ITEM_TABLE, String(hash), parsed);
-    const item = entryToResult(entry);
-    const deepMatch = findDeepMatch(parsed, terms, '');
-    if (deepMatch) item.deepMatch = deepMatch;
-    scan.items.push(item);
-  });
+    const raw = data?.[ref.hashKey];
+    if (!raw) throw new Error('Could not read the cached Deep Search results');
+    scan.items.push(makeDeepSearchItem(ref.table, ref.hashKey, raw, terms, onlyArtifactPerks));
+    if (++i % DEEP_SCAN_BATCH === 0 && performance.now() >= yieldAt) {
+      await yieldWorker();
+      signal.throwIfAborted();
+      yieldAt = performance.now() + DEEP_SCAN_TIME_SLICE_MS;
+    }
+  }
+  return scan.items.slice(0, limit);
 }
 
 async function deepSearch(
@@ -2654,62 +2856,143 @@ async function deepSearch(
   filters: SearchFilters,
   maxResults?: number,
 ): Promise<SearchResponse> {
-  const startedAt = Date.now();
-  const terms = parseDeepSearchTerms(query);
-  const probe = terms.length === 1 ? chooseDeepSearchProbeChar(terms[0]!) : '';
-  const cap = normalizeDeepSearchLimit(maxResults);
-  const scan: DeepScanState = { items: [], totalMatches: 0, cap };
+  activeDeepSearch?.abort();
+  const controller = new AbortController();
+  activeDeepSearch = controller;
+  try {
+    return await runDeepSearch(query, filters, maxResults, controller.signal);
+  } finally {
+    if (activeDeepSearch === controller) activeDeepSearch = undefined;
+  }
+}
 
+async function runDeepSearch(
+  query: string,
+  filters: SearchFilters,
+  maxResults: number | undefined,
+  signal: AbortSignal,
+): Promise<SearchResponse> {
+  const startedAt = performance.now();
+  const terms = parseDeepSearchTerms(query);
+  const requestedTable =
+    filters.table && filters.table !== 'all' ? filters.table : undefined;
+  const allTables = new Set(
+    [...Object.keys(state.componentPaths), ...indexedTables].map(canonicalTableName),
+  );
+  const coverage = {
+    scannedTables: 0,
+    totalTables: requestedTable ? 1 : allTables.size,
+    usedLiteFallback: false,
+  };
   if (terms.length === 0) {
-    return { items: [], totalMatches: 0, durationMs: Date.now() - startedAt };
+    return { items: [], totalMatches: 0, durationMs: performance.now() - startedAt, deepSearchCoverage: coverage };
   }
   ensureIndexEnriched();
 
-  const requestedTable =
-    filters.table && filters.table !== 'all' && filters.table !== '' ? filters.table : undefined;
+  const locale = state.locale;
+  const signature = state.versionSignature;
+  const onlyArtifactPerks = requestedTable === ARTIFACT_PERKS_TABLE;
+  const wantsInventory = requestedTable === INVENTORY_ITEM_TABLE || onlyArtifactPerks ||
+    (!requestedTable && allTables.has(INVENTORY_ITEM_TABLE));
+  const fullCount = wantsInventory ? await getFullItemCompletion(locale, signature) : undefined;
+  signal.throwIfAborted();
+  const bucketCount = fullCount ?? (wantsInventory ? await getCachedFullItemCount(locale, signature) : 0);
+  signal.throwIfAborted();
+  const key = JSON.stringify([
+    manifestGeneration, rawCoverageGeneration, fullCount, bucketCount, requestedTable, terms,
+  ]);
+  let scan = deepSearchCache?.key === key ? deepSearchCache.scan : undefined;
+  let reusable = true;
+  const cap = normalizeDeepSearchLimit(maxResults);
+  if (!scan) {
+    deepSearchCache = undefined;
+    const matches: DeepMatchRef[] = [];
+    const items: SearchResultItem[] = [];
+    const prefillLimit = Math.min(cap, DEFAULT_DEEP_SEARCH_LIMIT);
+    const addMatch = (table: string, hashKey: string, value: Record<string, unknown> | string): void => {
+      if (items.length < prefillLimit && items.length === matches.length) {
+        const raw = typeof value === 'string' ? parseFullItemJson(value) : value;
+        if (raw) items.push(makeDeepSearchItem(table, hashKey, raw, terms, onlyArtifactPerks));
+      }
+      matches.push({ table, hashKey });
+    };
+    const scanned = new Set<string>();
+    const probe = terms.length === 1 ? chooseDeepSearchProbeChar(terms[0]!) : '';
+    let yieldAt = performance.now() + DEEP_SCAN_TIME_SLICE_MS;
+    const scanTable = async (table: string, seenFullItems?: ReadonlySet<number>): Promise<void> => {
+      if (performance.now() >= yieldAt) {
+        await yieldWorker();
+        yieldAt = performance.now() + DEEP_SCAN_TIME_SLICE_MS;
+      }
+      signal.throwIfAborted();
+      const raw = await getRawTableFromCache(table);
+      signal.throwIfAborted();
+      if (!raw) return;
+      await scanTableForDeepSearch(
+        table, raw, terms, (hashKey, row) => addMatch(table, hashKey, row),
+        probe, signal, onlyArtifactPerks, seenFullItems,
+      );
+      scanned.add(canonicalTableName(table));
+      if (table === INVENTORY_ITEM_LITE_TABLE && requestedTable !== table) coverage.usedLiteFallback = true;
+    };
 
-  if (requestedTable) {
-    if (requestedTable === ARTIFACT_PERKS_TABLE) {
-      if (await hasFullItemsCached(state.locale, state.versionSignature)) {
-        await scanFullItemsForDeepSearch(terms, scan, true);
-      } else {
-        const lite = await getRawTableFromCache('DestinyInventoryItemLiteDefinition');
-        if (lite) {
-          scanTableForDeepSearch('DestinyInventoryItemLiteDefinition', lite, terms, scan, probe, true);
+    if (!requestedTable) {
+      for (const table of [...indexedTables]) {
+        if (table === INVENTORY_ITEM_TABLE || (table === INVENTORY_ITEM_LITE_TABLE && bucketCount > 0)) continue;
+        await scanTable(table);
+      }
+    } else if (!wantsInventory) {
+      await scanTable(requestedTable);
+    }
+    const seenFullItems = fullCount === undefined && bucketCount > 0 ? new Set<number>() : undefined;
+    if (bucketCount > 0) {
+      const artifactHashes = onlyArtifactPerks ? getArtifactPerkHashes() : undefined;
+      const beforeMatches = matches.length;
+      const beforeItems = items.length;
+      let scannedCount = 0;
+      const complete = await iterateFullItems(locale, signature, (hash, raw) => {
+        scannedCount += 1;
+        seenFullItems?.add(hash);
+        if (artifactHashes && !artifactHashes.has(hash)) return;
+        if (!matchesAllTerms(raw, terms)) return;
+        const hashKey = String(hash);
+        if (onlyArtifactPerks) {
+          const parsed = parseFullItemJson(raw);
+          if (!parsed || extractTableEntrySummary(INVENTORY_ITEM_TABLE, hashKey, parsed).isArtifactPerk !== true) return;
+          addMatch(INVENTORY_ITEM_TABLE, hashKey, parsed);
+        } else {
+          addMatch(INVENTORY_ITEM_TABLE, hashKey, raw);
         }
+      }, signal);
+      signal.throwIfAborted();
+      if (!complete || (fullCount !== undefined && scannedCount !== bucketCount)) {
+        matches.length = beforeMatches;
+        items.length = beforeItems;
+        seenFullItems?.clear();
       }
-    } else if (requestedTable === INVENTORY_ITEM_TABLE) {
-      if (await hasFullItemsCached(state.locale, state.versionSignature)) {
-        await scanFullItemsForDeepSearch(terms, scan);
-      } else {
-        const lite = await getRawTableFromCache('DestinyInventoryItemLiteDefinition');
-        if (lite) scanTableForDeepSearch('DestinyInventoryItemLiteDefinition', lite, terms, scan, probe);
-      }
-    } else {
-      const mem = await getRawTableFromCache(requestedTable);
-      if (mem) {
-        scanTableForDeepSearch(requestedTable, mem, terms, scan, probe);
-      } else {
-        // A missing table may have been evicted after its durable IDB write;
-        // getRawTableFromCache already attempts that reload.
+      if (!complete || scannedCount !== bucketCount) {
+        reusable = false;
+      } else if (fullCount !== undefined) {
+        scanned.add(INVENTORY_ITEM_TABLE);
       }
     }
-  } else {
-    const hasFull = await hasFullItemsCached(state.locale, state.versionSignature);
-    for (const table of indexedTables) {
-      // Prefer the full item buckets over the reduced Lite table when available.
-      if (table === 'DestinyInventoryItemLiteDefinition' && hasFull) continue;
-      const data = await getRawTableFromCache(table);
-      if (!data) continue;
-      scanTableForDeepSearch(table, data, terms, scan, probe);
+    if (wantsInventory && !scanned.has(INVENTORY_ITEM_TABLE)) {
+      await scanTable(INVENTORY_ITEM_LITE_TABLE, seenFullItems);
     }
-    if (hasFull) await scanFullItemsForDeepSearch(terms, scan);
+    coverage.scannedTables = scanned.size;
+    scan = { matches, items, coverage };
   }
 
+  const items = await materializeDeepSearchPage(
+    scan, terms, cap, onlyArtifactPerks, signal,
+  );
+  signal.throwIfAborted();
+  if (reusable) deepSearchCache = { key, scan };
   return {
-    items: scan.items,
-    totalMatches: scan.totalMatches,
-    durationMs: Date.now() - startedAt,
+    items,
+    totalMatches: scan.matches.length,
+    durationMs: performance.now() - startedAt,
+    deepSearchCoverage: scan.coverage,
   };
 }
 
@@ -3614,6 +3897,28 @@ function groupReference(
   group.paths.push(...paths);
 }
 
+function loadFullItemReferenceIndex(locale: string, version: string): Promise<FullItemReferenceIndex | undefined> {
+  const key = fullInventoryKey(locale, version);
+  if (fullItemReferenceIndex?.key === key) return fullItemReferenceIndex.promise;
+  const promise = getFullItemReferenceIndex(locale, version);
+  fullItemReferenceIndex = { key, promise };
+  return promise;
+}
+
+// Conventional JSON integers can be checked with their signed and unsigned
+// spellings. Unusual numeric encodings still go through the exact matcher.
+const NON_CANONICAL_REFERENCE_NUMBER = /-?(?:\d+(?:\.\d+)?[eE][+-]?\d+|\d+\.\d+|\d{10,})/g;
+const MIN_REVERSE_REFERENCE_POINT_READ_LIMIT = 4_096;
+
+function mayContainAlternateReferenceNumber(raw: string, target: number): boolean {
+  NON_CANONICAL_REFERENCE_NUMBER.lastIndex = 0;
+  for (let match = NON_CANONICAL_REFERENCE_NUMBER.exec(raw); match; match = NON_CANONICAL_REFERENCE_NUMBER.exec(raw)) {
+    const value = Number(match[0]);
+    if (Number.isInteger(value) && toUnsignedHash(value) === target) return true;
+  }
+  return false;
+}
+
 async function getReverseReferences(
   targetHashInput: number,
   targetTable?: string,
@@ -3621,14 +3926,23 @@ async function getReverseReferences(
 ): Promise<ReverseReferenceResponse> {
   const start = performance.now();
   const target = toUnsignedHash(targetHashInput);
+  const canonicalTarget = targetTable === undefined ? undefined : canonicalTableName(targetTable);
+  const locale = state.locale;
+  const signature = state.versionSignature;
+  const generation = manifestGeneration;
+  const wantsFullItems = !tablesToScan?.length || tablesToScan.includes(INVENTORY_ITEM_TABLE);
+  const fullCount = wantsFullItems ? await getFullItemCompletion(locale, signature) : undefined;
   const cacheKey = JSON.stringify([
     target,
-    targetTable ?? null,
+    canonicalTarget ?? null,
     tablesToScan ?? null,
+    !tablesToScan?.length ? [...tableDataMap.keys()].sort() : null,
     indexGeneration,
+    rawCoverageGeneration,
+    fullCount,
   ]);
   const cached = reverseReferenceCache.get(cacheKey);
-  if (cached) {
+  if (cached && (fullCount !== undefined || !loadingPromises.has(INVENTORY_ITEM_TABLE))) {
     reverseReferenceCache.delete(cacheKey);
     reverseReferenceCache.set(cacheKey, cached);
     return { ...cached, durationMs: performance.now() - start };
@@ -3645,11 +3959,12 @@ async function getReverseReferences(
   ): void => {
     scannedTables.push(table);
     if (!hashBloomFilterMayContain(getTableReferenceBloom(table, data), target)) return;
+    const isTargetTable = canonicalTableName(table) === canonicalTarget;
     for (const hashKey in data) {
       const raw = data[hashKey]!;
       const sourceHash = toUnsignedHash(Number(hashKey));
       // Skip the definition being inspected so it never lists itself.
-      if (table === targetTable && sourceHash === target) continue;
+      if (isTargetTable && sourceHash === target) continue;
       matchedPaths.length = 0;
       scanForHash(raw, target, sourceHash, pathStack, matchedPaths);
       if (matchedPaths.length > 0) groupReference(groups, table, sourceHash, matchedPaths);
@@ -3657,33 +3972,68 @@ async function getReverseReferences(
   };
 
   const scanFullItemBuckets = async (): Promise<void> => {
-    scannedTables.push(INVENTORY_ITEM_TABLE);
-    const targetNeedle = String(target);
-    await iterateFullItems(state.locale, state.versionSignature, (sourceHash, rawJson) => {
-      if (INVENTORY_ITEM_TABLE === targetTable && sourceHash === target) return;
-      if (!rawJson.includes(targetNeedle)) return;
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(rawJson) as Record<string, unknown>;
-      } catch {
-        return;
-      }
+    const index = fullCount === undefined ? undefined : await loadFullItemReferenceIndex(locale, signature);
+    const candidates = findFullItemReferenceCandidates(index, target) ?? [];
+    const useRangeScan = candidates.length > Math.max(
+      MIN_REVERSE_REFERENCE_POINT_READ_LIMIT,
+      (fullCount ?? 0) / 2,
+    );
+    const unsignedNeedle = String(target);
+    const signedNeedle = String(target | 0);
+    const scanCandidate = (sourceHash: number, rawJson: string): void => {
+      if (INVENTORY_ITEM_TABLE === canonicalTarget && sourceHash === target) return;
+      const parsed = parseFullItemJson(rawJson);
+      if (!parsed) return;
       matchedPaths.length = 0;
       scanForHash(parsed, target, sourceHash, pathStack, matchedPaths);
       if (matchedPaths.length > 0) {
         groupReference(groups, INVENTORY_ITEM_TABLE, sourceHash, matchedPaths);
       }
-    });
+    };
+
+    let complete = Boolean(index);
+    if (index && candidates.length > 0 && !useRangeScan) {
+      // Match the lexicographic scan order of the existing IndexedDB keys.
+      const ordered = Array.from(candidates, String).sort().map(Number);
+      complete = await iterateFullItemHashes(locale, signature, ordered, scanCandidate);
+    }
+    if (!complete || useRangeScan) {
+      // A missing candidate row invalidates any results from the point reads.
+      for (const [key, reference] of groups) {
+        if (reference.sourceTable === INVENTORY_ITEM_TABLE) groups.delete(key);
+      }
+      const candidateSet = index && complete ? new Set(candidates) : undefined;
+      const hydrateIndex: FullItemReferencePostings | undefined =
+        fullCount !== undefined && !index ? new Map() : undefined;
+      let scannedCount = 0;
+      complete = await iterateFullItems(locale, signature, (sourceHash, rawJson) => {
+        scannedCount += 1;
+        if (hydrateIndex) {
+          addFullItemReferenceCandidates(hydrateIndex, sourceHash, parseFullItemJson(rawJson));
+        }
+        if (candidateSet ? candidateSet.has(sourceHash) : (
+          rawJson.includes(unsignedNeedle) ||
+          (unsignedNeedle !== signedNeedle && rawJson.includes(signedNeedle)) ||
+          mayContainAlternateReferenceNumber(rawJson, target)
+        )) {
+          scanCandidate(sourceHash, rawJson);
+        }
+      });
+      complete &&= scannedCount === fullCount;
+      if (complete && hydrateIndex && generation === manifestGeneration) {
+        const index = packFullItemReferenceIndex(hydrateIndex);
+        fullItemReferenceIndex = { key: fullInventoryKey(locale, signature), promise: Promise.resolve(index) };
+        void putFullItemReferenceIndex(locale, signature, index);
+      }
+    }
+    if (complete) scannedTables.push(INVENTORY_ITEM_TABLE);
+    else unloadedPriorityTables.push(INVENTORY_ITEM_TABLE);
   };
 
   if (tablesToScan && tablesToScan.length > 0) {
     for (const table of tablesToScan) {
       if (table === INVENTORY_ITEM_TABLE) {
-        if (await hasFullItemsCached(state.locale, state.versionSignature)) {
-          await scanFullItemBuckets();
-        } else {
-          unloadedPriorityTables.push(table);
-        }
+        await scanFullItemBuckets();
         continue;
       }
       const data = await getRawTableFromCache(table);
@@ -3709,11 +4059,7 @@ async function getReverseReferences(
         unloadedPriorityTables.push(table);
       }
     }
-    if (await hasFullItemsCached(state.locale, state.versionSignature)) {
-      await scanFullItemBuckets();
-    } else {
-      unloadedPriorityTables.push(INVENTORY_ITEM_TABLE);
-    }
+    await scanFullItemBuckets();
   }
 
   const response: ReverseReferenceResponse = {
@@ -3722,7 +4068,9 @@ async function getReverseReferences(
     unloadedPriorityTables,
     durationMs: performance.now() - start,
   };
-  reverseReferenceCache.set(cacheKey, response);
+  if (generation === manifestGeneration && !loadingPromises.has(INVENTORY_ITEM_TABLE)) {
+    reverseReferenceCache.set(cacheKey, response);
+  }
   while (reverseReferenceCache.size > REVERSE_REFERENCE_CACHE_LIMIT) {
     const oldest = reverseReferenceCache.keys().next().value;
     if (oldest === undefined) break;
@@ -3814,7 +4162,6 @@ async function checkForUpdates(): Promise<UpdateCheckResult> {
 }
 
 async function clearCache(): Promise<void> {
-  await clearAllCache();
   resetEngineState();
   state.version = '';
   state.versionSignature = '';
@@ -3822,6 +4169,7 @@ async function clearCache(): Promise<void> {
   state.fromCache = false;
   state.phase = 'idle';
   state.initialized = false;
+  await clearAllCache();
   emitStatus(true);
   emitTables(true);
 }
@@ -3914,6 +4262,9 @@ async function dispatch(message: WorkerRequest): Promise<unknown> {
       );
     case 'deepSearch':
       return deepSearch(message.query, message.filters, message.maxResults);
+    case 'cancelDeepSearch':
+      activeDeepSearch?.abort();
+      return;
     case 'getDefinition':
       return getDefinition(message.table, message.hash, message.preferFull);
     case 'loadTable':
@@ -3948,7 +4299,13 @@ async function handleRequest(message: WorkerRequest): Promise<void> {
     const result = await dispatch(message);
     respond({ id: message.id, ok: true, result });
   } catch (error) {
-    respond({ id: message.id, ok: false, error: toError(error).message });
+    const failure = toError(error);
+    respond({
+      id: message.id,
+      ok: false,
+      error: failure.message,
+      ...(failure.name === 'AbortError' ? { aborted: true } : {}),
+    });
   }
 }
 

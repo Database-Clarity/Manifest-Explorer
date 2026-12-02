@@ -75,16 +75,6 @@ function writeBits(bytes: Uint8Array, bitOffset: number, value: number, bitCount
   }
 }
 
-function readBits(bytes: Uint8Array, bitOffset: number, bitCount: number): number {
-  let value = 0;
-  for (let bit = 0; bit < bitCount; bit += 1) {
-    const position = bitOffset + bit;
-    const set = ((bytes[position >>> 3] ?? 0) & (1 << (position & 7))) !== 0;
-    if (set) value += 2 ** bit;
-  }
-  return value;
-}
-
 /**
  * Encode EDAT schema v1. Dates are supplied as epoch milliseconds and stored
  * as unsigned epoch seconds; entry hashes are sorted and delta-varint encoded.
@@ -157,6 +147,7 @@ export function encodeEntryDates(input: EntryDatesInput): Uint8Array {
 export function decodeEntryDates(buffer: ArrayBuffer | Uint8Array): DecodedEntryDates {
   const bytes =
     buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const state = { offset: 0 };
   const readByte = (): number => {
     if (state.offset >= bytes.length) throw new Error('Truncated EDAT payload');
@@ -207,19 +198,20 @@ export function decodeEntryDates(buffer: ArrayBuffer | Uint8Array): DecodedEntry
     }
 
     if (state.offset + packedLength > bytes.length) throw new Error('Truncated EDAT date records');
-    const packed = bytes.subarray(state.offset, state.offset + packedLength);
+    const packedStart = state.offset;
     state.offset += packedLength;
     const records = new Map<number, EntryDateRecord>();
     for (let index = 0; index < entryCount; index += 1) {
       const bitOffset = index * 25;
-      const firstPlusOne = readBits(packed, bitOffset, 12);
-      const lastPlusOne = readBits(packed, bitOffset + 12, 12);
+      const offset = packedStart + Math.floor(bitOffset / 8);
+      // A 25-bit record fits in four bytes even at a seven-bit offset.
+      const packed = view.getUint32(offset, true) >>> (bitOffset & 7);
       const hash = hashes[index];
       if (hash === undefined) throw new Error('Unexpected missing hash while decoding EDAT');
       records.set(hash, {
-        firstVersionIndex: firstPlusOne - 1,
-        lastVersionIndex: lastPlusOne - 1,
-        firstInferred: readBits(packed, bitOffset + 24, 1) === 1,
+        firstVersionIndex: (packed & 0xfff) - 1,
+        lastVersionIndex: ((packed >>> 12) & 0xfff) - 1,
+        firstInferred: (packed & 0x1000000) !== 0,
       });
     }
     tables.set(tableName, records);

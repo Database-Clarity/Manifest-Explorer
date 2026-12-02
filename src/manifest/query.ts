@@ -46,6 +46,7 @@ export interface SearchFlags {
 }
 
 export interface ParsedQuery {
+  hasInput?: boolean;
   /** Lowercased free-text tokens. Quoted phrases stay together. */
   textTokens: string[];
   /** Lowercased tokens prefixed with "-" in the query. */
@@ -221,6 +222,19 @@ export interface SearchContext {
   fuzzy?: FuzzySearchOptions;
   /** Loaded history dates keyed by the in-memory search-index entry. */
   entryDates?: Map<SearchIndexEntry, EntryDateRecord>;
+  entryLookup?: SearchEntryLookup;
+}
+
+interface SearchTableLookup {
+  entries: Iterable<SearchIndexEntry>;
+  count: number;
+  unnamedCount: number;
+}
+
+export interface SearchEntryLookup {
+  unnamedCount: number;
+  byHash(hash: number): readonly SearchIndexEntry[];
+  byTable(key: string): SearchTableLookup | undefined;
 }
 
 type FlagKey = keyof SearchFlags;
@@ -1237,6 +1251,7 @@ export function parseSearchQuery(
   if (ast !== null) walkSummary(ast, false, acc);
 
   const parsed: ParsedQuery = {
+    hasInput: raw.trim().length > 0,
     textTokens: acc.textTokens,
     negatedTokens: acc.negatedTokens,
     hashMatches: acc.hashMatches,
@@ -1404,71 +1419,47 @@ function scoredComparator(sort: SortMode, entryDates?: Map<SearchIndexEntry, Ent
   return (a, b) => base(a, b) || a.order - b.order;
 }
 
-/**
- * Bounded top-K accumulator with the current worst retained candidate at
- * index 0 (a max-heap under `compare`, where negative means "better").
- *
- * The scan reuses a single candidate object, so candidates that cannot beat
- * the root are rejected without any allocation, and retained slots are
- * overwritten in place once the heap is full. Total allocation is O(limit)
- * instead of O(matches).
- */
-class ScoredEntryTopK {
-  private readonly heap: ScoredEntry[] = [];
+interface RankedList {
+  refs: ScoredEntry[];
+  sortedCount: number;
+  items: SearchResultItem[];
+}
 
-  constructor(
-    private readonly limit: number,
-    private readonly compare: ScoredComparator,
-  ) {}
-
-  /** Offer a candidate; `candidate` may be reused by the caller afterwards. */
-  consider(candidate: ScoredEntry): void {
-    if (this.limit <= 0) return;
-    if (this.heap.length < this.limit) {
-      this.heap.push({
-        entry: candidate.entry,
-        score: candidate.score,
-        order: candidate.order,
-      });
-      if (this.heap.length === this.limit) this.heapify();
-      return;
+/** Separate the next page from the unsorted tail without sorting the tail. */
+function extendRankedPrefix(list: RankedList, count: number, compare: ScoredComparator): void {
+  const { refs, sortedCount } = list;
+  if (count <= sortedCount) return;
+  if (sortedCount === 0 && count === refs.length) {
+    refs.sort(compare);
+  } else {
+    let left = sortedCount;
+    let right = refs.length - 1;
+    let partitions = 2 * Math.ceil(Math.log2(right - left + 1));
+    while (left < count && count <= right && partitions-- > 0) {
+      const pivot = refs[left + ((right - left) >>> 1)]!;
+      let i = left;
+      let j = right;
+      while (i <= j) {
+        while (compare(refs[i]!, pivot) < 0) i += 1;
+        while (compare(refs[j]!, pivot) > 0) j -= 1;
+        if (i <= j) {
+          const entry = refs[i]!;
+          refs[i] = refs[j]!;
+          refs[j] = entry;
+          i += 1;
+          j -= 1;
+        }
+      }
+      if (count <= j) right = j;
+      else if (count > i) left = i;
+      else break;
     }
-    const worst = this.heap[0]!;
-    if (this.compare(candidate, worst) >= 0) return;
-    worst.entry = candidate.entry;
-    worst.score = candidate.score;
-    worst.order = candidate.order;
-    this.siftDown(0);
+    // Bound worst-case selection time for adversarial input.
+    const end = partitions < 0 ? right + 1 : count;
+    const sorted = refs.slice(sortedCount, end).sort(compare);
+    for (let i = 0; i < sorted.length; i += 1) refs[sortedCount + i] = sorted[i]!;
   }
-
-  /** The retained candidates sorted best-first. Consumes the heap. */
-  toSortedArray(): ScoredEntry[] {
-    return this.heap.sort(this.compare);
-  }
-
-  private heapify(): void {
-    for (let index = (this.heap.length >> 1) - 1; index >= 0; index -= 1) {
-      this.siftDown(index);
-    }
-  }
-
-  private siftDown(start: number): void {
-    const heap = this.heap;
-    const size = heap.length;
-    let index = start;
-    for (;;) {
-      const left = index * 2 + 1;
-      if (left >= size) return;
-      const right = left + 1;
-      let worse = left;
-      if (right < size && this.compare(heap[right]!, heap[left]!) > 0) worse = right;
-      if (this.compare(heap[worse]!, heap[index]!) <= 0) return;
-      const swap = heap[index]!;
-      heap[index] = heap[worse]!;
-      heap[worse] = swap;
-      index = worse;
-    }
-  }
+  list.sortedCount = count;
 }
 
 function isWordCharCode(code: number): boolean {
@@ -2424,76 +2415,91 @@ function toResult(
  * the first page with a fair per-table quota. The page may exceed a very small
  * requested limit when that is necessary to represent every non-empty table.
  */
-export function groupSearchResults(
-  items: SearchResultItem[],
-  limit?: number,
-): { items: SearchResultItem[]; groups: SearchResultGroup[] } {
-  const rankByTable = new Map<string, number>();
-  Object.keys(TABLE_METADATA).forEach((table, index) => {
-    const canonical = canonicalTableName(table);
-    if (!rankByTable.has(canonical)) rankByTable.set(canonical, index);
-  });
+const tableRanks = new Map<string, number>();
+Object.keys(TABLE_METADATA).forEach((table, index) => {
+  const canonical = canonicalTableName(table);
+  if (!tableRanks.has(canonical)) tableRanks.set(canonical, index);
+});
 
-  const grouped = new Map<string, SearchResultItem[]>();
+function partitionByTable<T>(items: T[], tableOf: (item: T) => string): Map<string, T[]> {
+  const grouped = new Map<string, T[]>();
   for (const item of items) {
-    const key = canonicalTableName(item.table);
+    const key = canonicalTableName(tableOf(item));
     const group = grouped.get(key);
     if (group) group.push(item);
     else grouped.set(key, [item]);
   }
 
   const keys = [...grouped.keys()].sort((a, b) => {
-    const aRank = rankByTable.get(a);
-    const bRank = rankByTable.get(b);
+    const aRank = tableRanks.get(a);
+    const bRank = tableRanks.get(b);
     if (aRank !== undefined && bRank !== undefined) return aRank - bRank;
     if (aRank !== undefined) return -1;
     if (bRank !== undefined) return 1;
     return a.localeCompare(b);
   });
+  return new Map(keys.map((key) => [key, grouped.get(key)!]));
+}
 
-  const total = items.length;
-  const pageLimit =
-    limit === undefined || !Number.isFinite(limit)
-      ? total
-      : Math.max(0, Math.trunc(limit));
-  const quotas = keys.map((key) => Math.min(grouped.get(key)!.length, pageLimit));
-  const allocated = (): number => quotas.reduce((sum, quota) => sum + quota, 0);
+function pageSearchGroups<T extends { length: number }>(
+  grouped: Map<string, T>,
+  total: number,
+  limit: number | undefined,
+  materialize: (group: T, count: number, rankThrough: number) => SearchResultItem[],
+  reserve = 0,
+): { items: SearchResultItem[]; groups: SearchResultGroup[] } {
+  const pageLimit = searchLimit(total, limit);
+  const groups = allocateGroupPage(grouped, total, pageLimit);
+  const rankLimit = pageLimit === 0 ? 0 : Math.min(total, pageLimit + reserve);
+  const reserved = rankLimit === pageLimit ? groups : allocateGroupPage(grouped, total, rankLimit);
+  const items = groups.flatMap((group, i) =>
+    materialize(grouped.get(group.key)!, group.loaded, reserved[i]!.loaded),
+  );
+  return { items, groups };
+}
 
-  if (pageLimit < total && pageLimit > 0 && keys.length > 0) {
-    const baseQuota = Math.max(1, Math.floor(pageLimit / keys.length));
-    for (let index = 0; index < keys.length; index += 1) {
-      quotas[index] = Math.min(grouped.get(keys[index]!)!.length, baseQuota);
-    }
-
-    let loaded = allocated();
-    while (loaded < pageLimit) {
-      let added = false;
-      for (let index = 0; index < keys.length && loaded < pageLimit; index += 1) {
-        const key = keys[index]!;
-        const count = grouped.get(key)!.length;
-        if (quotas[index]! >= count) continue;
-        quotas[index] = quotas[index]! + 1;
-        loaded += 1;
-        added = true;
-      }
-      if (!added) break;
+function allocateGroupPage(
+  grouped: ReadonlyMap<string, { length: number }>,
+  total: number,
+  pageLimit: number,
+): SearchResultGroup[] {
+  const groups: SearchResultGroup[] = [];
+  const baseQuota = pageLimit === 0 ? 0 : Math.max(1, Math.floor(pageLimit / grouped.size));
+  let loaded = 0;
+  for (const [key, group] of grouped) {
+    const quota = Math.min(group.length, pageLimit === total ? group.length : baseQuota);
+    groups.push({ key, label: getFriendlyTableName(key), count: group.length, loaded: quota });
+    loaded += quota;
+  }
+  // Redistribute the unfilled quota to larger groups in the same round-robin order.
+  while (loaded < pageLimit) {
+    for (const group of groups) {
+      if (group.loaded === group.count) continue;
+      group.loaded += 1;
+      loaded += 1;
+      if (loaded === pageLimit) break;
     }
   }
 
-  const groups: SearchResultGroup[] = [];
-  const pageItems: SearchResultItem[] = [];
-  keys.forEach((key, index) => {
-    const entries = grouped.get(key)!;
-    const loaded = Math.min(entries.length, quotas[index] ?? 0);
-    groups.push({
-      key,
-      label: getFriendlyTableName(key),
-      count: entries.length,
-      loaded,
-    });
-    pageItems.push(...entries.slice(0, loaded));
-  });
-  return { items: pageItems, groups };
+  return groups;
+}
+
+function searchLimit(total: number, limit?: number): number {
+  return limit === undefined || !Number.isFinite(limit)
+    ? total
+    : Math.min(total, Math.max(0, Math.trunc(limit)));
+}
+
+export function groupSearchResults(
+  items: SearchResultItem[],
+  limit?: number,
+): { items: SearchResultItem[]; groups: SearchResultGroup[] } {
+  return pageSearchGroups(
+    partitionByTable(items, (item) => item.table),
+    items.length,
+    limit,
+    (group, count) => group.slice(0, count),
+  );
 }
 
 /* -------------------------------------------------------------------------- */
@@ -2755,23 +2761,45 @@ function collectSeasonComparisonNumbers(
   return result;
 }
 
-/**
- * Apply structured text filters plus the UI filter popover, rank the survivors
- * and return up to `maxResults`. An omitted or sufficiently large limit keeps
- * all matches, which also avoids allocating the bounded top-K heap.
- */
-export function scoreAndFilterEntries(
+function structuredRequirements(
+  node: QueryNode | null,
+): { table?: string; hash?: number } | undefined {
+  const required: { table?: string; hash?: number } = {};
+  const visit = (part: QueryNode): boolean => {
+    if (part.type === 'and') return part.children.every(visit);
+    if (part.type !== 'atom') return false;
+    if (part.kind === 'table') {
+      const key = cachedTableKey(part.table);
+      if (required.table !== undefined && required.table !== key) return false;
+      required.table = key;
+    } else if (part.kind === 'hash') {
+      required.hash = part.value;
+    }
+    return true;
+  };
+  return node === null || visit(node) ? required : undefined;
+}
+
+export interface RankedSearchResults {
+  page(maxResults?: number): Omit<SearchResponse, 'durationMs'>;
+}
+
+function* entriesAtIndices(entries: SearchIndexEntry[], indices: Uint32Array) {
+  for (const index of indices) yield entries[index]!;
+}
+
+/** Match once and retain entry references. Pages progressively rank only the requested prefix. */
+export function rankSearchEntries(
   entries: SearchIndexEntry[],
   parsed: ParsedQuery,
   uiFilters: SearchFilters,
   sort: SortMode,
   categoryNameMap: Map<number, string>,
-  maxResults?: number,
   context?: SearchContext,
+  groupByTable = false,
   useTextIndex = true,
-): SearchResponse {
-  const startedAt = Date.now();
-
+  cacheNextPage = true,
+): RankedSearchResults {
   const ast = parsed.ast ?? null;
   const scoring = collectScoring(ast);
   const textOnlyConjunction = isTextOnlyConjunction(ast);
@@ -2795,75 +2823,78 @@ export function scoreAndFilterEntries(
     unnamedMode === 'always' ||
     (unnamedMode !== 'never' && (uiFilters.includeUnnamed || tableScoped));
   const queryHasTableAtom = hasTableAtom(ast);
-  const candidateSet = findTextSearchCandidates(
-    entries,
-    ast,
-    context,
-    useTextIndex,
-    uiTableKey,
-  );
-  const candidateIndices = candidateSet?.indices;
+  const lookup = context?.entryLookup;
+  const required = lookup && structuredRequirements(ast);
+  const queryTable = required && required.table;
+  const narrowingTable = uiTableKey ?? queryTable;
+  const tableCandidates = required && narrowingTable
+    ? lookup?.byTable(narrowingTable)
+    : undefined;
+  const knownScope =
+    tableCandidates && (!uiTableKey || !queryTable || uiTableKey === queryTable)
+      ? tableCandidates
+      : undefined;
+  const hashCandidates = required && required.hash !== undefined
+    ? lookup?.byHash(required.hash)
+    : undefined;
+  const textCandidates = hashCandidates === undefined
+    ? findTextSearchCandidates(entries, ast, context, useTextIndex, uiTableKey)
+    : undefined;
+  const structuredCandidates =
+    hashCandidates ??
+    (tableCandidates && (!textCandidates || tableCandidates.count <= textCandidates.indices.length)
+      ? tableCandidates.entries
+      : undefined);
+  const candidates = structuredCandidates ?? (textCandidates
+    ? entriesAtIndices(entries, textCandidates.indices)
+    : entries);
 
   const selectedCategories = uiFilters.itemCategoryHashes.filter((hash) => hash !== 0);
 
   const compare = scoredComparator(sort, context?.entryDates);
-  // `slice(0, maxResults)` truncates toward zero and clamps negatives to an
-  // empty result, so mirror that exactly for the bounded selection.
-  const limit =
-    maxResults === undefined || !Number.isFinite(maxResults)
-      ? undefined
-      : Math.max(0, Math.trunc(maxResults));
-  // `entries.length` is a cheap safe upper bound for the number of survivors:
-  // if the requested limit covers it, no candidate can be discarded.
-  const keepAll = limit === undefined || limit >= entries.length;
-  // Native sort is faster than maintaining a JS heap for a small indexed
-  // candidate set. Bound it so broad queries retain the O(limit) heap path.
-  const sortCandidateSet =
-    !keepAll &&
-    (limit ?? 0) > 0 &&
-    candidateIndices !== undefined &&
-    candidateIndices.length <= 30_000;
   const scored: ScoredEntry[] = [];
-  const topK = keepAll || sortCandidateSet ? null : new ScoredEntryTopK(limit ?? 0, compare);
-  // One reusable candidate so rejected entries never allocate.
-  const candidate: ScoredEntry = { entry: entries[0]!, score: 0, order: 0 };
-  let totalMatches = 0;
+  const countHiddenMatches = !effectiveIncludeUnnamed && (parsed.hasInput ?? ast !== null);
+  let hiddenUnnamedMatchCount = 0;
   let scopeEntryCount = 0;
   let hiddenUnnamedCount = 0;
 
-  // Scope/unnamed diagnostics are query-independent. Count them in a compact
-  // pass, then score only indexed text candidates when a safe superset exists.
-  if (candidateSet !== undefined) {
-    if (queryHasTableAtom && ast !== null) {
+  // Scope diagnostics describe the sidebar and the query's table predicates,
+  // independently of the narrowed set used to check actual matches.
+  const narrowed = candidates !== entries;
+  if (knownScope) {
+    scopeEntryCount = knownScope.count;
+    if (!effectiveIncludeUnnamed) hiddenUnnamedCount = knownScope.unnamedCount;
+  } else if (narrowed) {
+    if (queryHasTableAtom || (uiTableKey !== undefined && !textCandidates)) {
       for (const entry of entries) {
         if (uiTableKey && !matchesTableKey(entry, uiTableKey)) continue;
-        if (!couldMatchQueryTableScope(ast, entry)) continue;
+        if (queryHasTableAtom && ast !== null && !couldMatchQueryTableScope(ast, entry)) continue;
         scopeEntryCount += 1;
         if (!effectiveIncludeUnnamed && !entry.name) hiddenUnnamedCount += 1;
       }
-    } else if (uiTableKey !== undefined) {
-      scopeEntryCount = candidateSet.tableCount ?? 0;
+    } else if (uiTableKey !== undefined && textCandidates) {
+      scopeEntryCount = textCandidates.tableCount ?? 0;
       if (!effectiveIncludeUnnamed) {
-        hiddenUnnamedCount = candidateSet.tableUnnamedCount ?? 0;
+        hiddenUnnamedCount = textCandidates.tableUnnamedCount ?? 0;
       }
     } else {
       scopeEntryCount = entries.length;
-      if (!effectiveIncludeUnnamed) hiddenUnnamedCount = candidateSet.unnamedCount;
+      if (!effectiveIncludeUnnamed) {
+        hiddenUnnamedCount = lookup?.unnamedCount ?? textCandidates?.unnamedCount ?? 0;
+      }
     }
   }
 
-  const iterationCount = candidateIndices?.length ?? entries.length;
-  for (let candidateOrder = 0; candidateOrder < iterationCount; candidateOrder += 1) {
-    const order = candidateIndices?.[candidateOrder] ?? candidateOrder;
-    const entry = entries[order]!;
+  let order = -1;
+  for (const entry of candidates) {
+    order += 1;
     if (uiTableKey && !matchesTableKey(entry, uiTableKey)) continue;
     if (queryHasTableAtom && ast !== null && !couldMatchQueryTableScope(ast, entry)) continue;
 
-    if (candidateIndices === undefined) scopeEntryCount += 1;
-    if (!effectiveIncludeUnnamed && !entry.name) {
-      if (candidateIndices === undefined) hiddenUnnamedCount += 1;
-      continue;
-    }
+    if (!narrowed && !knownScope) scopeEntryCount += 1;
+    const hidden = !effectiveIncludeUnnamed && !entry.name;
+    if (hidden && !narrowed && !knownScope) hiddenUnnamedCount += 1;
+    if (hidden && !countHiddenMatches) continue;
 
     if (uiFilters.tierTypes.length > 0) {
       if (entry.tierType === undefined || !uiFilters.tierTypes.includes(entry.tierType)) continue;
@@ -2907,39 +2938,73 @@ export function scoreAndFilterEntries(
       // below instead of checking the same fields twice.
       evalCtx.textScores.clear();
       if (ast !== null && !evaluateNode(ast, entry, evalCtx)) continue;
-      for (const token of scoring.textTokens) {
-        score += evalCtx.textScores.get(token) ?? scoreToken(entry, token, context);
+      if (!hidden) {
+        for (const token of scoring.textTokens) {
+          score += evalCtx.textScores.get(token) ?? scoreToken(entry, token, context);
+        }
       }
+    }
+    if (hidden) {
+      hiddenUnnamedMatchCount += 1;
+      continue;
     }
     if (scoring.hashCount > 0) score += 1000;
     if (entry.name) score += 10;
     if (entry.isDummy) score -= 10;
     else score += 15;
 
-    totalMatches += 1;
-    if (topK !== null) {
-      candidate.entry = entry;
-      candidate.score = score;
-      candidate.order = order;
-      topK.consider(candidate);
-    } else {
-      scored.push({ entry, score, order });
-    }
+    scored.push({ entry, score, order });
   }
 
-  // Only the retained <= limit winners are sorted; a full sort is kept when
-  // the caller asked for everything (or the limit cannot exclude anything).
-  const ordered = topK !== null ? topK.toSortedArray() : scored.sort(compare);
-  const selected =
-    sortCandidateSet && limit !== undefined && ordered.length > limit
-      ? ordered.slice(0, limit)
-      : ordered;
+  const totalMatches = scored.length;
+  // Keep a ranked prefix for the next expansion on substantial result sets.
+  // Only requested entries acquire DTOs, even when a larger prefix is ranked.
+  const reserve = cacheNextPage ? Math.min(16_384, Math.floor(totalMatches / 10)) : 0;
+  const ranked: RankedList = { refs: groupByTable ? [] : scored, sortedCount: 0, items: [] };
+  const groups = groupByTable
+    ? new Map(
+        [...partitionByTable(scored, ({ entry }) => entry.table)].map(([key, refs]) => [
+          key, { refs, sortedCount: 0, length: refs.length, items: [] },
+        ]),
+      )
+    : undefined;
+  const materialize = (list: RankedList, count: number, rankThrough: number): SearchResultItem[] => {
+    if (count > list.sortedCount) extendRankedPrefix(list, rankThrough, compare);
+    for (let i = list.items.length; i < count; i += 1) {
+      list.items.push(toResult(list.refs[i]!.entry, context?.entryDates));
+    }
+    return list.items.slice(0, count);
+  };
 
   return {
-    items: selected.map(({ entry }) => toResult(entry, context?.entryDates)),
-    totalMatches,
-    durationMs: Date.now() - startedAt,
-    scopeEntryCount,
-    hiddenUnnamedCount,
+    page(maxResults) {
+      const count = searchLimit(totalMatches, maxResults);
+      return {
+        ...(groups
+          ? pageSearchGroups(groups, totalMatches, count, materialize, reserve)
+          : { items: materialize(ranked, count, Math.min(totalMatches, count + reserve)) }),
+        totalMatches,
+        scopeEntryCount,
+        hiddenUnnamedCount,
+        ...(countHiddenMatches ? { hiddenUnnamedMatchCount } : {}),
+      };
+    },
   };
+}
+
+export function scoreAndFilterEntries(
+  entries: SearchIndexEntry[],
+  parsed: ParsedQuery,
+  uiFilters: SearchFilters,
+  sort: SortMode,
+  categoryNameMap: Map<number, string>,
+  maxResults?: number,
+  context?: SearchContext,
+  useTextIndex = true,
+): SearchResponse {
+  const start = Date.now();
+  const page = rankSearchEntries(
+    entries, parsed, uiFilters, sort, categoryNameMap, context, false, useTextIndex, false,
+  ).page(maxResults);
+  return { ...page, durationMs: Date.now() - start };
 }

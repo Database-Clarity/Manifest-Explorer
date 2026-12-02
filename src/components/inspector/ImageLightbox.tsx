@@ -12,7 +12,8 @@ import {
 import { createPortal } from 'react-dom';
 import type { ImageScalingMode } from '../../types/manifest';
 import { supportsBungieAssetCors } from '../../manifest/hash';
-import type { RgbaImage } from '../../utils/upscale';
+import type { CpuUpscaleMode, RgbaImage } from '../../utils/upscale';
+import type { UpscaleWorkerRequest, UpscaleWorkerResponse } from '../../utils/upscaleWorker';
 import {
   CheckIcon,
   CloseIcon,
@@ -37,6 +38,7 @@ type ZoomSelection = 'fit' | 1 | 2 | 3 | 4 | 6;
 type ScalingMode = 'anime4k' | 'perk-sdf' | 'mitchell' | 'nearest' | 'original';
 
 interface LoadedAsset {
+  url: string;
   image: HTMLImageElement;
   width: number;
   height: number;
@@ -56,9 +58,13 @@ interface UpscaledAsset {
   blob: Blob;
   width: number;
   height: number;
-  mode: ScalingMode;
-  /** Source image URL so a cached result never leaks across assets. */
-  sourceUrl: string;
+}
+
+interface UpscaleJob {
+  asset: LoadedAsset;
+  width: number;
+  height: number;
+  mode: Exclude<ScalingMode, 'original'>;
 }
 
 interface PanOffset {
@@ -80,7 +86,6 @@ interface DragState {
 }
 
 type FeedbackKind = 'copied' | 'copy-unavailable' | 'export-unavailable';
-type ExportAction = 'copy' | 'download' | 'open';
 type UpscaleResult =
   | 'idle'
   | 'loading'
@@ -116,6 +121,7 @@ const FEEDBACK_MS = 1_800;
 const DOWNLOAD_URL_REVOKE_MS = 1_000;
 const MAX_RETAINED_BLOB_URLS = 8;
 const AUTO_UPSCALE_ICON_MAX_DIMENSION = 256;
+const RESAMPLE_SETTLE_MS = 40;
 const FOCUSABLE_SELECTOR = [
   'a[href]',
   'button:not([disabled])',
@@ -127,11 +133,9 @@ const FOCUSABLE_SELECTOR = [
 
 type UpscaleModule = typeof import('../../utils/upscale');
 type Anime4kModule = typeof import('../../utils/anime4k');
-type PerkVectorModule = typeof import('../../utils/perkVector');
 
 let upscaleModulePromise: Promise<UpscaleModule> | undefined;
 let anime4kModulePromise: Promise<Anime4kModule> | undefined;
-let perkVectorModulePromise: Promise<PerkVectorModule> | undefined;
 
 function loadUpscaleModule(): Promise<UpscaleModule> {
   if (upscaleModulePromise) return upscaleModulePromise;
@@ -150,16 +154,6 @@ function loadAnime4kModule(): Promise<Anime4kModule> {
     throw error;
   });
   anime4kModulePromise = promise;
-  return promise;
-}
-
-function loadPerkVectorModule(): Promise<PerkVectorModule> {
-  if (perkVectorModulePromise) return perkVectorModulePromise;
-  const promise = import('../../utils/perkVector').catch((error: unknown) => {
-    if (perkVectorModulePromise === promise) perkVectorModulePromise = undefined;
-    throw error;
-  });
-  perkVectorModulePromise = promise;
   return promise;
 }
 
@@ -305,12 +299,7 @@ function toScalingMode(defaultScaling: ImageScalingMode): ScalingMode {
   }
 }
 
-/** Canvas-resampled modes (the rest render the raw <img>). */
-function isCanvasMode(mode: ScalingMode): mode is 'anime4k' | 'perk-sdf' | 'mitchell' {
-  return mode === 'anime4k' || mode === 'perk-sdf' || mode === 'mitchell';
-}
-
-/** Auto-run the heavier engines for compact, icon-shaped assets only. */
+/** Keep automatic resampling focused on compact icons. */
 function isEligibleAutoUpscaleIcon(asset: LoadedAsset): boolean {
   const { width, height } = asset;
   return (
@@ -385,6 +374,108 @@ function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   });
 }
 
+function sourcePixels(asset: LoadedAsset): RgbaImage {
+  const canvas = document.createElement('canvas');
+  canvas.width = asset.width;
+  canvas.height = asset.height;
+  const context = canvas.getContext('2d', { willReadFrequently: true });
+  if (!context) throw new Error('Could not read the image pixels.');
+  context.drawImage(asset.image, 0, 0);
+  return { data: context.getImageData(0, 0, asset.width, asset.height).data,
+    width: asset.width, height: asset.height };
+}
+
+function pixelsToPng(image: RgbaImage): Promise<Blob> {
+  const canvas = document.createElement('canvas');
+  canvas.width = image.width;
+  canvas.height = image.height;
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('Could not create an export canvas.');
+  context.putImageData(
+    new ImageData(image.data as Uint8ClampedArray<ArrayBuffer>, image.width, image.height), 0, 0,
+  );
+  return canvasToPngBlob(canvas);
+}
+
+function drawPng(asset: LoadedAsset, width: number, height: number, nearest: boolean): Promise<Blob> {
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('Could not create an export canvas.');
+  context.imageSmoothingEnabled = !nearest;
+  context.drawImage(asset.image, 0, 0, width, height);
+  return canvasToPngBlob(canvas);
+}
+
+function runUpscaleWorker(
+  request: UpscaleWorkerRequest,
+  signal: AbortSignal,
+): Promise<Exclude<UpscaleWorkerResponse, { error: string }>> {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    const worker = new Worker(new URL('../../utils/upscaleWorker.ts', import.meta.url), {
+      type: 'module',
+      name: 'image-upscale',
+    });
+    const abort = () => {
+      dispose();
+      reject(signal.reason);
+    };
+    const dispose = () => {
+      worker.terminate();
+      signal.removeEventListener('abort', abort);
+    };
+    signal.addEventListener('abort', abort, { once: true });
+    worker.onmessage = (event: MessageEvent<UpscaleWorkerResponse>) => {
+      dispose();
+      if ('error' in event.data) reject(new Error(event.data.error));
+      else resolve(event.data);
+    };
+    worker.onerror = (event) => {
+      dispose();
+      event.preventDefault();
+      reject(new Error(event.message || 'Image worker could not start.'));
+    };
+    worker.onmessageerror = () => {
+      dispose();
+      reject(new Error('Could not read the image worker result.'));
+    };
+    try {
+      worker.postMessage(request, [request.source.data.buffer as ArrayBuffer]);
+    } catch (error) {
+      dispose();
+      reject(error);
+    }
+  });
+}
+
+async function encodeCpuUpscale(
+  source: RgbaImage,
+  asset: LoadedAsset,
+  width: number,
+  height: number,
+  mode: CpuUpscaleMode,
+  signal: AbortSignal,
+) {
+  if (typeof Worker !== 'undefined') {
+    try {
+      const completed = await runUpscaleWorker({ source, width, height, mode }, signal);
+      signal.throwIfAborted();
+      return { blob: 'blob' in completed ? completed.blob : await pixelsToPng(completed.image),
+        method: completed.method };
+    } catch {
+      signal.throwIfAborted();
+      if (source.data.byteLength === 0) source = sourcePixels(asset);
+    }
+  }
+  const upscaler = await loadUpscaleModule();
+  signal.throwIfAborted();
+  const { image, method } = await upscaler.resampleCpu(source, width, height, mode);
+  signal.throwIfAborted();
+  return { blob: await pixelsToPng(image), method };
+}
+
 async function writePngToClipboard(blob: Blob): Promise<boolean> {
   if (typeof ClipboardItem === 'undefined') return false;
   const clipboard = navigator.clipboard;
@@ -441,10 +532,18 @@ export function ImageLightbox({
   const [zoom, setZoom] = useState<ZoomSelection>('fit');
   const [exactDevicePixels, setExactDevicePixels] = useState(false);
   const [backdrop, setBackdrop] = useState<BackdropMode>('dark');
-  const [asset, setAsset] = useState<LoadedAsset | null>(null);
+  const [loadedAsset, setAsset] = useState<LoadedAsset | null>(null);
+  const asset = loadedAsset?.url === url ? loadedAsset : null;
   const [loadError, setLoadError] = useState(false);
-  const [upscaleResult, setUpscaleResult] = useState<UpscaleResult>('idle');
-  const [upscaledAsset, setUpscaledAsset] = useState<UpscaledAsset | null>(null);
+  const [completedJob, setCompletedJob] = useState<{
+    job: UpscaleJob;
+    result: UpscaleResult;
+    output?: UpscaledAsset;
+  } | null>(null);
+  const [nativeExport, setNativeExport] = useState<{
+    request: { asset: LoadedAsset; width: number; height: number; mode: ScalingMode };
+    png: PngExport;
+  } | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const [staleChunk, setStaleChunk] = useState(false);
   const [view, setView] = useState<{ width: number; height: number }>({
@@ -452,7 +551,7 @@ export function ImageLightbox({
     height: 0,
   });
   const [feedback, setFeedback] = useState<FeedbackKind | null>(null);
-  const [busyAction, setBusyAction] = useState<ExportAction | null>(null);
+  const [copying, setCopying] = useState(false);
   const [pan, setPan] = useState<PanOffset>({ x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const [spaceHeld, setSpaceHeld] = useState(false);
@@ -537,7 +636,8 @@ export function ImageLightbox({
   useEffect(() => {
     setZoom('fit');
     setPan({ x: 0, y: 0 });
-    setUpscaledAsset(null);
+    setCompletedJob(null);
+    setNativeExport(null);
     setFeedback(null);
     if (feedbackTimerRef.current !== null) {
       window.clearTimeout(feedbackTimerRef.current);
@@ -577,12 +677,12 @@ export function ImageLightbox({
     let cancelled = false;
     setAsset(null);
     setLoadError(false);
-    setUpscaleResult('idle');
     setStaleChunk(false);
 
     const settle = (image: HTMLImageElement, corsSafe: boolean): void => {
       if (cancelled) return;
       setAsset({
+        url,
         image,
         width: image.naturalWidth,
         height: image.naturalHeight,
@@ -637,18 +737,10 @@ export function ImageLightbox({
     if (!asset || asset.width <= 0 || asset.height <= 0) {
       return { width: 0, height: 0, scale: 1 };
     }
-
-    const fitScale =
-      view.width > 0 && view.height > 0
-        ? Math.min(view.width / asset.width, view.height / asset.height)
-        : 1;
-    const baseScale =
-      zoom === 'fit'
-        ? mode === 'nearest'
-          ? Math.max(1, Math.floor(fitScale))
-          : fitScale
-        : zoom;
-
+    const fitScale = view.width > 0 && view.height > 0
+      ? Math.min(view.width / asset.width, view.height / asset.height) : 1;
+    const baseScale = zoom === 'fit'
+      ? mode === 'nearest' ? Math.max(1, Math.floor(fitScale)) : fitScale : zoom;
     const scale = mode === 'nearest' && exactDevicePixels ? baseScale / dpr : baseScale;
     return {
       width: Math.max(1, asset.width * scale),
@@ -720,24 +812,35 @@ export function ImageLightbox({
     };
   }, []);
 
-  // Quick reset shortcuts, never hijacking text fields or browser chords.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
-      if (event.key !== '0' && event.key !== 'r' && event.key !== 'R') return;
-      if (event.target instanceof HTMLElement) {
-        if (event.target.isContentEditable) return;
-        const tag = event.target.tagName;
-        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (!(event.target instanceof HTMLElement) || !dialogRef.current?.contains(event.target)) return;
+      if (event.target.isContentEditable || event.target.matches('input, select, textarea')) return;
+      if (event.key === '0' || event.key.toLowerCase() === 'r') {
+        event.preventDefault();
+        setZoom('fit');
+        setPan({ x: 0, y: 0 });
+        return;
       }
+      const direction = event.key === '+' || event.key === '=' ? 1 : event.key === '-' ? -1 : 0;
+      if (!direction || !asset) return;
       event.preventDefault();
-      setZoom('fit');
-      setPan({ x: 0, y: 0 });
+      const availableFit = Math.min(view.width / asset.width, view.height / asset.height);
+      const fit = mode === 'nearest' ? Math.max(1, Math.floor(availableFit)) : availableFit;
+      const preset = direction > 0
+        ? ZOOM_LEVELS.find((level) => level > display.scale + 0.0001)
+        : ZOOM_LEVELS.filter((level) => level < display.scale - 0.0001).at(-1);
+      const next = preset ?? (direction < 0 && fit < display.scale ? 'fit' : null);
+      if (next === null) return;
+      const ratio = (next === 'fit' ? fit : next) / display.scale;
+      // Preserve the image point at the viewport center before clamping to the new bounds.
+      setPan({ x: clampedPan.x * ratio, y: clampedPan.y * ratio });
+      setZoom(next);
     };
-
     document.addEventListener('keydown', handleKeyDown);
     return () => document.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [asset, clampedPan, display.scale, mode, view]);
 
   // Non-passive wheel listener so preventDefault() reliably claims trackpad
   // and mouse-wheel deltas for panning instead of scrolling the page.
@@ -764,217 +867,111 @@ export function ImageLightbox({
     return () => stage.removeEventListener('wheel', handleWheel);
   }, [canPan, display, view]);
 
+  const target = asset
+    ? computeUpscaleTarget(asset.width, asset.height, display.width, display.height, dpr, mobileOutputBudget())
+    : { width: 0, height: 0 };
+  const expectedResult: UpscaleResult =
+    !asset ? 'idle'
+      : !asset.corsSafe ? 'cors'
+      : mode === 'original' ? 'idle'
+      : target.width <= asset.width && target.height <= asset.height ? 'native'
+      : mode !== 'nearest' && (asset.width > MAX_CANVAS_SOURCE_DIMENSION || asset.height > MAX_CANVAS_SOURCE_DIMENSION)
+        ? 'source-limit'
+      : mode !== 'nearest' && !userSelectedMode && !isEligibleAutoUpscaleIcon(asset) ? 'auto-skipped'
+      : 'loading';
+  const job = useMemo<UpscaleJob | null>(
+    () => expectedResult === 'loading' && asset && mode !== 'original'
+      ? { asset, width: target.width, height: target.height, mode } : null,
+    [asset, expectedResult, mode, target.width, target.height, retryCount],
+  );
+
   useEffect(() => {
-    if (!asset) return;
-    if (mode === 'original') {
-      setUpscaleResult('idle');
-      return;
-    }
+    if (!job) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const { asset, width, height, mode } = job;
 
-    const { width: targetWidth, height: targetHeight } = computeUpscaleTarget(
-      asset.width,
-      asset.height,
-      display.width,
-      display.height,
-      dpr,
-      mobileOutputBudget(),
-    );
-
-    // Avoid spending CPU or GPU resources when the browser can display all
-    // requested device pixels from the source without reconstruction.
-    if (targetWidth <= asset.width && targetHeight <= asset.height) {
-      setUpscaleResult('native');
-      return;
-    }
-
-    if (!asset.corsSafe) {
-      setUpscaleResult('cors');
-      return;
-    }
-
-    let cancelled = false;
-
-    if (mode === 'nearest') {
-      // Pixelated mode also becomes a genuine PNG <img> whenever it actually
-      // scales up, so the native image context menu saves the pixelated output.
-      setUpscaleResult('loading');
-      void (async () => {
-        try {
-          const offscreen = document.createElement('canvas');
-          offscreen.width = targetWidth;
-          offscreen.height = targetHeight;
-          const context = offscreen.getContext('2d');
-          if (!context) {
-            if (!cancelled) setUpscaleResult('render-fallback');
-            return;
-          }
-
-          context.imageSmoothingEnabled = false;
-          context.clearRect(0, 0, targetWidth, targetHeight);
-          context.drawImage(asset.image, 0, 0, targetWidth, targetHeight);
-          const blob = await canvasToPngBlob(offscreen);
-          if (cancelled) return;
-          const objectUrl = URL.createObjectURL(blob);
-          if (cancelled) {
-            URL.revokeObjectURL(objectUrl);
-            return;
-          }
-          retainBlobUrl(objectUrl);
-          setUpscaledAsset({
-            url: objectUrl,
-            blob,
-            width: targetWidth,
-            height: targetHeight,
-            mode,
-            sourceUrl: url,
-          });
-          setUpscaleResult('ready-nearest');
-        } catch {
-          if (!cancelled) setUpscaleResult('render-fallback');
-        }
-      })();
-
-      return () => {
-        cancelled = true;
-      };
-    }
-
-    if (
-      asset.width > MAX_CANVAS_SOURCE_DIMENSION ||
-      asset.height > MAX_CANVAS_SOURCE_DIMENSION
-    ) {
-      setUpscaleResult('source-limit');
-      return;
-    }
-
-    // Keep the lightbox shell and plain-image path small. The preference can
-    // still auto-upscale compact icons; other assets load an engine only after
-    // the user explicitly selects a canvas-based scaling mode.
-    if (!userSelectedMode && !isEligibleAutoUpscaleIcon(asset)) {
-      setUpscaleResult('auto-skipped');
-      return;
-    }
-
-    setUpscaleResult('loading');
-    const loadModules: Promise<
-      readonly [UpscaleModule, Anime4kModule | null, PerkVectorModule | null]
-    > =
-      mode === 'anime4k'
-        ? Promise.all([loadUpscaleModule(), loadAnime4kModule()]).then(
-            ([upscaleModule, anime4kModule]) => [upscaleModule, anime4kModule, null] as const,
-          )
-        : mode === 'perk-sdf'
-          ? Promise.all([loadUpscaleModule(), loadPerkVectorModule()]).then(
-              ([upscaleModule, perkVectorModule]) => [upscaleModule, null, perkVectorModule] as const,
-            )
-          : loadUpscaleModule().then((upscaleModule) => [upscaleModule, null, null] as const);
-
-    void loadModules
-      .then(async ([upscaleModule, anime4kModule, perkVectorModule]) => {
-        if (cancelled) return;
-        // Canvas modes render into an offscreen canvas and publish a PNG blob
-        // URL; the visible element is always a real <img>.
-        const offscreen = document.createElement('canvas');
-        offscreen.width = targetWidth;
-        offscreen.height = targetHeight;
-        const outContext = offscreen.getContext('2d');
-        if (!outContext) {
-          setUpscaleResult('render-fallback');
-          return;
-        }
-
-        try {
-          const sourceCanvas = document.createElement('canvas');
-          sourceCanvas.width = asset.width;
-          sourceCanvas.height = asset.height;
-          const sourceContext = sourceCanvas.getContext('2d', { willReadFrequently: true });
-          if (!sourceContext) {
-            setUpscaleResult('render-fallback');
-            return;
-          }
-
-          sourceContext.clearRect(0, 0, asset.width, asset.height);
-          sourceContext.drawImage(asset.image, 0, 0);
-          const sourceData = sourceContext.getImageData(0, 0, asset.width, asset.height);
-          const source: RgbaImage = {
-            data: sourceData.data,
-            width: asset.width,
-            height: asset.height,
-          };
-
-          let resampled: RgbaImage;
-          let result: UpscaleResult = 'render-fallback';
-          if (mode === 'anime4k') {
-            // WebGL2 CNN, falling back to the CPU EASU 2x cascade without WebGL2.
-            const gpuResult = anime4kModule?.upscaleAnime4k(source, targetWidth, targetHeight);
-            resampled = gpuResult ?? upscaleModule.upscaleEasu(source, targetWidth, targetHeight);
-            result = gpuResult ? 'ready-anime4k' : 'anime4k-cpu';
-          } else if (mode === 'perk-sdf') {
-            const method: { value: 'vector' | 'smooth' } = { value: 'smooth' };
-            resampled = perkVectorModule
-              ? perkVectorModule.upscalePerkSdf(
-                  source,
-                  targetWidth,
-                  targetHeight,
-                  (actualMethod) => {
-                    method.value = actualMethod;
-                  },
-                )
-              : upscaleModule.upscaleMitchell(source, targetWidth, targetHeight);
-            result = method.value === 'vector' ? 'ready-perk-vector' : 'perk-fallback';
+    const run = async (): Promise<void> => {
+      try {
+        let blob: Blob;
+        let result: UpscaleResult;
+        if (mode === 'nearest') {
+          blob = await drawPng(asset, width, height, true);
+          result = 'ready-nearest';
+        } else {
+          const anime4k = mode === 'anime4k' ? await loadAnime4kModule() : null;
+          signal.throwIfAborted();
+          const source = sourcePixels(asset);
+          // Keep the WebGL2 CNN path and its existing PNG encoding intact.
+          const gpu = anime4k?.upscaleAnime4k(source, width, height);
+          if (gpu) {
+            blob = await pixelsToPng(gpu);
+            result = 'ready-anime4k';
           } else {
-            resampled = upscaleModule.upscale(source, targetWidth, targetHeight, mode);
-            result = 'ready-smooth';
+            const cpuMode = mode === 'anime4k' ? 'easu' : mode;
+            const cpu = await encodeCpuUpscale(source, asset, width, height, cpuMode, signal);
+            blob = cpu.blob;
+            result = mode === 'anime4k' ? 'anime4k-cpu'
+              : mode === 'mitchell' ? 'ready-smooth'
+              : cpu.method === 'vector' ? 'ready-perk-vector' : 'perk-fallback';
           }
-
-          outContext.putImageData(
-            new ImageData(
-              resampled.data as Uint8ClampedArray<ArrayBuffer>,
-              targetWidth,
-              targetHeight,
-            ),
-            0,
-            0,
-          );
-
-          const blob = await canvasToPngBlob(offscreen);
-          if (cancelled) return;
-          const objectUrl = URL.createObjectURL(blob);
-          if (cancelled) {
-            URL.revokeObjectURL(objectUrl);
-            return;
-          }
-          retainBlobUrl(objectUrl);
-          setUpscaledAsset({
-            url: objectUrl,
-            blob,
-            width: targetWidth,
-            height: targetHeight,
-            mode,
-            sourceUrl: url,
-          });
-          setUpscaleResult(result);
-        } catch (error) {
-          if (cancelled) return;
-          // A late CORS failure can happen even after the image element loaded.
-          setUpscaleResult(
-            error instanceof DOMException && error.name === 'SecurityError'
-              ? 'cors'
-              : 'render-fallback',
-          );
         }
-      })
-      .catch((error: unknown) => {
-        if (!cancelled) {
-          setStaleChunk(isStaleChunkError(error));
-          setUpscaleResult('engine-load');
-        }
-      });
-
-    return () => {
-      cancelled = true;
+        signal.throwIfAborted();
+        const objectUrl = URL.createObjectURL(blob);
+        retainBlobUrl(objectUrl);
+        setCompletedJob({ job, result, output: { url: objectUrl, blob, width, height } });
+      } catch (error) {
+        if (signal.aborted) return;
+        const stale = isStaleChunkError(error);
+        const cors = error instanceof DOMException && error.name === 'SecurityError';
+        setStaleChunk(stale);
+        setCompletedJob({ job, result: cors ? 'cors' : stale || error instanceof TypeError
+          ? 'engine-load' : 'render-fallback' });
+      }
     };
-  }, [mode, asset, display.width, display.height, dpr, userSelectedMode, retryCount]);
+    if (mode === 'nearest') {
+      void run();
+      return () => controller.abort();
+    }
+    // A zoom burst only starts its last expensive job. Terminating the
+    // previous worker also releases its large intermediate buffers.
+    const timer = window.setTimeout(() => { void run(); }, RESAMPLE_SETTLE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [job]);
+
+  const currentJob = completedJob?.job === job ? completedJob : null;
+  const upscaleResult = currentJob?.result ?? expectedResult;
+  const upscaledAsset = currentJob?.output;
+  const showingUpscaled = upscaledAsset !== undefined;
+  const isCorsTainted = upscaleResult === 'cors';
+  const nativeSize = asset && mode === 'original'
+    ? { width: asset.width, height: asset.height }
+    : clampExportSize(display.width * dpr, display.height * dpr);
+  const nativeRequest = useMemo(
+    () => asset && !isCorsTainted && !showingUpscaled && upscaleResult !== 'loading'
+      ? { asset, width: nativeSize.width, height: nativeSize.height, mode } : null,
+    [asset, isCorsTainted, mode, nativeSize.width, nativeSize.height, showingUpscaled, upscaleResult],
+  );
+  const [failedExport, setFailedExport] = useState<typeof nativeRequest>(null);
+  useEffect(() => {
+    if (!nativeRequest) return;
+    let cancelled = false;
+    const { asset, width, height, mode } = nativeRequest;
+    void (async () => {
+      try {
+        const blob = await drawPng(asset, width, height, mode === 'nearest');
+        if (!cancelled) setNativeExport({ request: nativeRequest, png: {
+          blob, filename: buildExportFilename(path, mode, width, height),
+        } });
+      } catch {
+        if (!cancelled) setFailedExport(nativeRequest);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [nativeRequest, path]);
 
   const stageClass =
     backdrop === 'dark'
@@ -983,16 +980,7 @@ export function ImageLightbox({
         ? styles.stageLight
         : styles.stageChecker;
 
-  const showingUpscaled =
-    upscaledAsset !== null &&
-    upscaledAsset.sourceUrl === url &&
-    upscaledAsset.mode === mode &&
-    (upscaleResult === 'loading' ||
-      (mode === 'nearest'
-        ? upscaleResult === 'ready-nearest'
-        : isCanvasMode(mode) && isReadyResult(upscaleResult)));
-
-  const imageSrc = showingUpscaled ? upscaledAsset.url : url;
+  const imageSrc = upscaledAsset?.url ?? url;
 
   const imageStyle: CSSProperties = {
     width: display.width,
@@ -1032,7 +1020,7 @@ export function ImageLightbox({
                 : upscaleResult === 'native'
                   ? 'Shown at native resolution'
                   : upscaleResult === 'cors'
-                    ? 'Upscaling blocked by CORS'
+                    ? 'PNG export blocked by CORS'
                     : upscaleResult === 'engine-load'
                       ? 'Failed to load upscaler'
                       : upscaleResult === 'source-limit'
@@ -1056,67 +1044,16 @@ export function ImageLightbox({
     }, FEEDBACK_MS);
   };
 
-  const matchingUpscaledAsset = (): UpscaledAsset | null => {
-    if (
-      !upscaledAsset ||
-      upscaledAsset.sourceUrl !== url ||
-      upscaledAsset.mode !== mode
-    ) {
-      return null;
-    }
-    if (mode === 'nearest') {
-      return upscaleResult === 'ready-nearest' || upscaleResult === 'loading'
-        ? upscaledAsset
-        : null;
-    }
-    return isCanvasMode(mode) && isReadyResult(upscaleResult) ? upscaledAsset : null;
-  };
-
-  const createPngExport = async (): Promise<PngExport> => {
-    if (!asset) {
-      throw new Error('The image has not loaded yet.');
-    }
-
-    // Reuse the already-encoded PNG that backs the visible <img> so copies,
-    // downloads and new tabs are instant and pixel-identical.
-    const cached = matchingUpscaledAsset();
-    if (cached) {
-      return {
-        blob: cached.blob,
-        filename: buildExportFilename(path, mode, cached.width, cached.height),
-      };
-    }
-
-    // Original mode exports native pixels; pixelated and fallback modes export
-    // the current on-screen size so the PNG matches what the lightbox shows.
-    const size =
-      mode === 'original'
-        ? { width: asset.width, height: asset.height }
-        : clampExportSize(display.width * dpr, display.height * dpr);
-
-    const offscreen = document.createElement('canvas');
-    offscreen.width = size.width;
-    offscreen.height = size.height;
-    const context = offscreen.getContext('2d');
-    if (!context) {
-      throw new Error('Could not create an export canvas.');
-    }
-
-    if (mode === 'nearest') {
-      context.imageSmoothingEnabled = false;
-    }
-    context.clearRect(0, 0, size.width, size.height);
-    context.drawImage(asset.image, 0, 0, size.width, size.height);
-
-    const blob = await canvasToPngBlob(offscreen);
-    return {
-      blob,
-      filename: buildExportFilename(path, mode, size.width, size.height),
-    };
-  };
-
-  const canExport = asset !== null && !loadError && asset.width > 0 && asset.height > 0;
-  const actionsDisabled = !canExport || busyAction !== null;
+  const readyPng = upscaledAsset
+    ? { blob: upscaledAsset.blob, filename: buildExportFilename(path, mode, upscaledAsset.width, upscaledAsset.height) }
+    : nativeExport?.request === nativeRequest ? nativeExport.png : null;
+  const canExport = !isCorsTainted && !loadError && readyPng !== null;
+  const actionsDisabled = !canExport || copying;
+  const exportHint = isCorsTainted ? 'PNG export blocked by the image host’s CORS policy'
+    : !asset ? 'Image has not loaded'
+    : failedExport !== null && failedExport === nativeRequest ? 'PNG export unavailable'
+    : !readyPng ? 'Preparing the current image for PNG export'
+    : undefined;
   const copyLabel =
     feedback === 'copied'
       ? 'Copied image'
@@ -1133,56 +1070,35 @@ export function ImageLightbox({
           : '';
 
   const handleCopyImage = async (): Promise<void> => {
-    if (!canExport || busyAction !== null) return;
-
-    setBusyAction('copy');
+    if (!readyPng || actionsDisabled) return;
+    setCopying(true);
     try {
-      const exported = await createPngExport();
-      const copied = await writePngToClipboard(exported.blob);
+      const copied = await writePngToClipboard(readyPng.blob);
       showFeedback(copied ? 'copied' : 'copy-unavailable');
     } catch {
       showFeedback('copy-unavailable');
     } finally {
-      setBusyAction(null);
+      setCopying(false);
     }
   };
 
-  const handleDownloadPng = async (): Promise<void> => {
-    if (!canExport || busyAction !== null) return;
-
-    setBusyAction('download');
+  const handleDownloadPng = (): void => {
+    if (!readyPng || actionsDisabled) return;
     try {
-      const exported = await createPngExport();
-      downloadBlob(exported.blob, exported.filename);
+      downloadBlob(readyPng.blob, readyPng.filename);
     } catch {
       showFeedback('export-unavailable');
-    } finally {
-      setBusyAction(null);
     }
   };
 
-  const handleOpenUpscaled = async (): Promise<void> => {
-    if (!canExport || busyAction !== null || mode === 'original') return;
-
-    setBusyAction('open');
+  const handleOpenUpscaled = (): void => {
+    if (!readyPng || actionsDisabled || mode === 'original') return;
     try {
-      const cached = matchingUpscaledAsset();
-      if (cached) {
-        // Reuse the live session URL so the new tab keeps working after this
-        // lightbox closes or switches modes.
-        retainBlobUrl(cached.url);
-        openUrlInNewTab(cached.url);
-        return;
-      }
-
-      const exported = await createPngExport();
-      const objectUrl = URL.createObjectURL(exported.blob);
+      const objectUrl = upscaledAsset?.url ?? URL.createObjectURL(readyPng.blob);
       retainBlobUrl(objectUrl);
       openUrlInNewTab(objectUrl);
     } catch {
       showFeedback('export-unavailable');
-    } finally {
-      setBusyAction(null);
     }
   };
 
@@ -1345,7 +1261,7 @@ export function ImageLightbox({
                     }`}
                     onClick={() => setZoom(level)}
                     aria-pressed={zoom === level}
-                    title={`${level}× zoom`}
+                    title={`${level}× zoom (+ / −)`}
                   >
                     {level}×
                   </button>
@@ -1512,7 +1428,7 @@ export function ImageLightbox({
                 void handleCopyImage();
               }}
               disabled={actionsDisabled}
-              title="Copy image to clipboard"
+              title={exportHint ?? "Copy image to clipboard"}
             >
               {feedback === 'copied' ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
               {copyLabel}
@@ -1524,7 +1440,7 @@ export function ImageLightbox({
                 void handleDownloadPng();
               }}
               disabled={actionsDisabled}
-              title="Download the current image as a PNG"
+              title={exportHint ?? "Download the current image as a PNG"}
             >
               <DownloadIcon size={12} />
               Download PNG
@@ -1537,7 +1453,7 @@ export function ImageLightbox({
                   void handleOpenUpscaled();
                 }}
                 disabled={actionsDisabled}
-                title="Open the exported PNG in a new tab"
+                title={exportHint ?? "Open the exported PNG in a new tab"}
               >
                 <ExternalLinkIcon size={12} />
                 Open upscaled

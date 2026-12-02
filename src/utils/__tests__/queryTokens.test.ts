@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   clearQueryFilterTokens,
+  clearQueryTableTerms,
   countQueryFilterTokens,
   filterGroupIdForToken,
   hasQueryToken,
+  readQueryTokens,
   toggleQueryToken,
   toggleQueryTokenInGroup,
 } from '../queryTokens';
@@ -14,6 +16,24 @@ const tier = (query: string, token: string): string =>
   toggleQueryTokenInGroup(query, token, 'tier');
 const category = (query: string, token: string): string =>
   toggleQueryTokenInGroup(query, token, 'category');
+
+describe('readQueryTokens', () => {
+  it('reuses normalized positive membership and reports typed table terms', () => {
+    const tokens = readQueryTokens('(t:perk or table:stat) not (table:lore or dmg:arc) Damage:Solar');
+    expect(tokens.count).toBe(5);
+    expect(tokens.has('table:PERK')).toBe(true);
+    expect(tokens.has('element:solar')).toBe(true);
+    expect(tokens.has('element:arc')).toBe(false);
+    expect(tokens.tableTerms).toEqual(['t:perk', 'table:stat', 'not table:lore']);
+  });
+
+  it('clears only typed table terms and keeps the remaining Boolean filters', () => {
+    expect(clearQueryTableTerms('weapon (table:stat or t:perk) and (tier:exotic or -is:enhanced)'))
+      .toBe('weapon and (tier:exotic or -is:enhanced)');
+    expect(clearQueryTableTerms('weapon -(table:stat or tier:exotic)'))
+      .toBe('weapon -(tier:exotic)');
+  });
+});
 
 describe('toggleQueryTokenInGroup — adding chips', () => {
   it('writes a bare token for the first chip in a category', () => {

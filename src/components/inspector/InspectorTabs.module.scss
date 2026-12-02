@@ -12,6 +12,15 @@
   container-type: inline-size;
 }
 
+.overviewQuickLinks {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.sectionTitle[tabindex='-1'] {
+  scroll-margin-block-start: 0.75rem;
+}
+
 .noticeBanner {
   display: flex;
   flex-wrap: wrap;
@@ -631,6 +640,52 @@
   &:hover .openInNewTabBtn,
   &:focus-within .openInNewTabBtn {
     opacity: 1;
+  }
+}
+
+.referenceWindow {
+  overflow-anchor: none;
+
+  .refActionRow {
+    border-bottom: 1px solid var(--hair);
+  }
+}
+
+.referencePathToggle {
+  @include ctl.button;
+  align-self: center;
+  min-height: 1.75rem;
+  margin-inline-start: 0.125rem;
+  padding: 0 0.375rem;
+  flex: 0 0 auto;
+  font-size: 0.75rem;
+  white-space: nowrap;
+
+  @include theme.mobile-or-coarse {
+    min-height: var(--tap);
+  }
+}
+
+.referencePathList {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  overflow: auto;
+}
+
+.referencePath {
+  @include ctl.button;
+  display: block;
+  flex: 0 0 auto;
+  min-height: 2rem;
+  padding: 0.375rem 0.5rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+  font-family: var(--code-font-family);
+  font-size: 0.75rem;
+
+  @include theme.mobile-or-coarse {
+    min-height: var(--tap);
   }
 }
 

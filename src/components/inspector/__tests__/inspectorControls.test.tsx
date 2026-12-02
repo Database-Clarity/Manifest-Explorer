@@ -73,7 +73,7 @@ function nestedData(): Record<string, unknown> {
         },
       },
     },
-    values: Array.from({ length: 130 }, (_, index) => ({ index })),
+    values: Array.from({ length: 130 }, (_, index) => index),
   };
   return { payload };
 }
@@ -97,6 +97,44 @@ afterEach(() => {
 });
 
 describe('Inspector JSON controls', () => {
+  it('reveals exact Find matches past a chunk without changing saved collapse overrides', () => {
+    const saveExpansion = vi.fn();
+    const host = mount(treeProps({
+      entries: Array.from({ length: 350 }, (_, index) => ({
+        value: index === 1 || index === 349 ? 'Banshee-44' : String(index),
+      })),
+    }, undefined, {
+      initialFilter: 'Banshee-44',
+      initialExpanded: { entries: false },
+      initialExpandMode: 'collapse',
+      onExpandedChange: saveExpansion,
+    }));
+    clickButton(host, 'Find');
+    const active = () => host.querySelector<HTMLElement>('[data-json-path]')?.dataset.jsonPath;
+    expect(active()).toBe('entries[1].value');
+    const input = host.querySelector<HTMLInputElement>('[aria-label="Find in JSON"]')!;
+    const press = (key: string, shiftKey = false) => {
+      const event = new KeyboardEvent('keydown', { key, shiftKey, bubbles: true, cancelable: true });
+      act(() => { input.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(press('Tab')).toBe(false);
+    expect(press('Tab', true)).toBe(false);
+    expect(active()).toBe('entries[1].value');
+    expect(press('Enter')).toBe(true);
+    expect(active()).toBe('entries[349].value');
+    expect(press('Enter', true)).toBe(true);
+    expect(active()).toBe('entries[1].value');
+    expect(saveExpansion).not.toHaveBeenCalled();
+  });
+
+  it('bounds the number of mounted expanded rows on large snapshots', () => {
+    const host = mount(treeProps({ entries: Array.from({ length: 1_000 }, (_, value) => ({ value })) }));
+    clickButton(host, 'Expand');
+    expect(rowCount(host)).toBeLessThan(100);
+    expect(rowCount(host)).toBeGreaterThan(10);
+  });
+
   it('expands and collapses every nested snapshot node, including deep and chunked children', () => {
     const host = mount(treeProps(nestedData()));
     const initial = rowCount(host);

@@ -11,6 +11,8 @@ import {
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EntryDiffPanel } from '../../history/ManifestHistoryPage';
+import { HistoryTab } from '../HistoryTab';
+import { reconstructRevisionPair, reconstructRevisionSnapshot } from '../../../manifest/history';
 import { useSettingsStore } from '../../../stores/settings';
 import type { JsonExpandMode } from '../../../stores/explorer';
 
@@ -53,6 +55,8 @@ vi.mock('../../../manifest/history', async (importOriginal) => {
   return {
     ...actual,
     fetchItemHistory: mockFetchItemHistory,
+    reconstructRevisionPair: vi.fn(actual.reconstructRevisionPair),
+    reconstructRevisionSnapshot: vi.fn(actual.reconstructRevisionSnapshot),
   };
 });
 
@@ -85,6 +89,14 @@ async function settle(): Promise<void> {
     await Promise.resolve();
     await Promise.resolve();
   });
+}
+
+async function showDiff(host: HTMLElement): Promise<void> {
+  await act(async () => {
+    useSettingsStore.setState({ historyEntryViewMode: 'diff' });
+    await import('../JsonDiffView');
+  });
+  expect(host.querySelector('[aria-label="JSON diff"]')).not.toBeNull();
 }
 
 function clickButton(host: HTMLElement, label: string): HTMLButtonElement {
@@ -134,6 +146,7 @@ function historyState(expanded: Record<string, boolean>, expandMode: JsonExpandM
 }
 
 beforeEach(() => {
+  const version = { i: 5, id: 'manifest-5', date: '2026-01-01', source: 'test' };
   mockGetDefinition.mockImplementation(async (table: string, hash: number) => ({
     table,
     hash,
@@ -146,11 +159,12 @@ beforeEach(() => {
   }));
   mockFetchItemHistory.mockResolvedValue({
     available: true,
-    versions: [],
+    versions: [version, { i: 3, id: 'manifest-3', date: '2025-12-01', source: 'test' }],
     revisions: [
       {
         v: 5,
         k: 'm',
+        version,
         d: [[0, '/payload/nested/value', 'before', 'after']],
       },
     ],
@@ -183,11 +197,13 @@ describe('/history Formatted JSON expansion persistence', () => {
     await settle();
 
     expect(row(host, 'payload.nested.value')).not.toBeNull();
+    expect(reconstructRevisionPair).toHaveBeenCalledOnce();
+    expect(reconstructRevisionSnapshot).not.toHaveBeenCalled();
 
     toggleRow(host, 'payload');
     expect(row(host, 'payload.nested.value')).toBeNull();
 
-    act(() => useSettingsStore.setState({ historyEntryViewMode: 'diff' }));
+    await showDiff(host);
     expect(host.querySelector('[data-json-row-path]')).toBeNull();
 
     act(() => useSettingsStore.setState({ historyEntryViewMode: 'formatted' }));
@@ -198,7 +214,7 @@ describe('/history Formatted JSON expansion persistence', () => {
     expect(row(host, 'other.leaf')).not.toBeNull();
     expect(host.textContent).toContain('Collapse unchanged');
 
-    act(() => useSettingsStore.setState({ historyEntryViewMode: 'diff' }));
+    await showDiff(host);
     act(() => useSettingsStore.setState({ historyEntryViewMode: 'formatted' }));
 
     expect(row(host, 'other.leaf')).not.toBeNull();
@@ -208,12 +224,13 @@ describe('/history Formatted JSON expansion persistence', () => {
     toggleRow(host, 'payload');
     expect(row(host, 'payload.nested.value')).toBeNull();
 
-    act(() => useSettingsStore.setState({ historyEntryViewMode: 'diff' }));
+    await showDiff(host);
     act(() => useSettingsStore.setState({ historyEntryViewMode: 'formatted' }));
 
     expect(row(host, 'payload.nested.value')).toBeNull();
     expect(row(host, 'other.leaf')).not.toBeNull();
     expect(onJsonStateChange).toHaveBeenCalled();
+    expect(reconstructRevisionPair).toHaveBeenCalledOnce();
   });
 
   it('restores per-tab state when a history entry panel remounts', async () => {
@@ -280,4 +297,22 @@ describe('/history Formatted JSON expansion persistence', () => {
     expect(row(host, 'other.leaf')).not.toBeNull();
     expect(host.textContent).toContain('Collapse unchanged');
   });
+});
+
+it('reconstructs the Compare snapshots only when the inspector enters Compare mode', async () => {
+  const host = mount(createElement(HistoryTab, {
+    table: entryA.table,
+    hash: entryA.hash,
+    currentData: { payload: { nested: { value: 'after' } } },
+    resolvedRefs: {},
+    imageScaling: 'sharp',
+    onNavigateRef: vi.fn(),
+    onCopy: vi.fn(),
+  }));
+  await settle();
+  expect(reconstructRevisionSnapshot).not.toHaveBeenCalled();
+
+  clickButton(host, 'Compare');
+  expect(reconstructRevisionSnapshot).toHaveBeenCalledOnce();
+  expect(host.querySelector('[aria-label="JSON diff"]')).not.toBeNull();
 });

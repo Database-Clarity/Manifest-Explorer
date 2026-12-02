@@ -456,14 +456,14 @@ export const HistoryTab = memo(function HistoryTab({
   );
 
   const compareSnapshots = useMemo(() => {
-    if (!result?.available || !fromVersion) {
+    if (view !== 'compare' || !result?.available || !fromVersion) {
       return { from: null, to: null };
     }
     return {
       from: fromVersion === CURRENT_VERSION ? currentData : getSnapshot(Number(fromVersion)),
       to: toVersion === CURRENT_VERSION ? currentData : getSnapshot(Number(toVersion)),
     };
-  }, [currentData, fromVersion, getSnapshot, result, toVersion]);
+  }, [currentData, fromVersion, getSnapshot, result, toVersion, view]);
   const compareModeToggle = (
     <ModeButtons
       value={compareMode}

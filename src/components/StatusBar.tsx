@@ -14,7 +14,7 @@ export interface StatusBarProps {
   hasUnseenChangelog?: boolean;
 }
 
-type StatusTone = 'ok' | 'busy' | 'error';
+type StatusTone = 'ok' | 'busy' | 'error' | 'standby';
 
 interface StatusView {
   label: string;
@@ -27,7 +27,10 @@ function cx(...parts: Array<string | false | null | undefined>): string {
   return parts.filter((part): part is string => typeof part === 'string' && part.length > 0).join(' ');
 }
 
-function resolveStatus(phase: ManifestStatus['phase']): StatusView {
+function resolveStatus({ phase, totalTableCount }: ManifestStatus): StatusView {
+  if (phase === 'idle' && totalTableCount === 0) {
+    return { label: 'Manifest standby', tone: 'standby' };
+  }
   if (phase === 'error') {
     return { label: 'Error', tone: 'error' };
   }
@@ -95,13 +98,13 @@ export const StatusBar = memo(function StatusBar({
     };
   }, []);
 
-  const status = resolveStatus(manifestStatus.phase);
-  const dotClass =
-    status.tone === 'error'
-      ? styles.dotError
-      : status.tone === 'busy'
-        ? styles.dotBusy
-        : styles.dotOk;
+  const status = resolveStatus(manifestStatus);
+  const dotClass = {
+    error: styles.dotError,
+    busy: styles.dotBusy,
+    ok: styles.dotOk,
+    standby: styles.dotStandby,
+  }[status.tone];
 
   const entryLabel = manifestStatus.indexedEntryCount === 1 ? 'entry' : 'entries';
   const versionLabel =
@@ -119,23 +122,27 @@ export const StatusBar = memo(function StatusBar({
         <span className={styles.statusText}>{status.label}</span>
       </div>
 
-      <span className={styles.divider} aria-hidden="true" />
+      {status.tone !== 'standby' && (
+        <>
+          <span className={styles.divider} aria-hidden="true" />
 
-      <div className={cx(styles.versionGroup, styles.secondary)} title={versionLabel}>
-        <span className={styles.version}>{versionLabel}</span>
-        <span className={styles.locale}>{manifestStatus.locale}</span>
-        {manifestStatus.fromCache && <span className={styles.cacheBadge}>cached</span>}
-      </div>
+          <div className={cx(styles.versionGroup, styles.secondary)} title={versionLabel}>
+            <span className={styles.version}>{versionLabel}</span>
+            <span className={styles.locale}>{manifestStatus.locale}</span>
+            {manifestStatus.fromCache && <span className={styles.cacheBadge}>cached</span>}
+          </div>
 
-      <span className={cx(styles.divider, styles.secondary)} aria-hidden="true" />
+          <span className={cx(styles.divider, styles.secondary)} aria-hidden="true" />
 
-      <span
-        className={styles.indexed}
-        title={`${NUMBER_FORMAT.format(manifestStatus.indexedEntryCount)} indexed ${entryLabel}`}
-      >
-        {NUMBER_FORMAT.format(manifestStatus.indexedEntryCount)} {entryLabel} ·{' '}
-        {manifestStatus.loadedTableCount}/{manifestStatus.totalTableCount} tables
-      </span>
+          <span
+            className={styles.indexed}
+            title={`${NUMBER_FORMAT.format(manifestStatus.indexedEntryCount)} indexed ${entryLabel}`}
+          >
+            {NUMBER_FORMAT.format(manifestStatus.indexedEntryCount)} {entryLabel} ·{' '}
+            {manifestStatus.loadedTableCount}/{manifestStatus.totalTableCount} tables
+          </span>
+        </>
+      )}
 
       {appUpdateAvailable && (
         <button

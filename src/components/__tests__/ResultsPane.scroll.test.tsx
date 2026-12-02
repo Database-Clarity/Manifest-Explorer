@@ -58,6 +58,7 @@ beforeEach(() => {
   resetSavedResultsScroll();
   useExplorerStore.setState({
     query: 'weapon',
+    appliedSearch: { query: 'weapon', table: 'all', deepSearch: false },
     deepSearch: false,
     filters: createDefaultFilters(),
     results: items,
@@ -127,7 +128,7 @@ describe('ResultsPane scroll restoration', () => {
     host.remove();
   });
 
-  it('resets the scroll offset when the query or filters change', () => {
+  it('preserves scroll through draft edits and resets it when results apply or filters change', () => {
     const host = document.createElement('div');
     document.body.append(host);
     const root = createPaneRoot(host);
@@ -135,7 +136,14 @@ describe('ResultsPane scroll restoration', () => {
 
     dispatchScroll(getScroller(host), 840);
     act(() => {
-      useExplorerStore.setState({ query: 'armor' });
+      useExplorerStore.getState().setQuery('armor');
+    });
+    expect(getScroller(host).scrollTop).toBe(840);
+    act(() => {
+      useExplorerStore.getState().setSearchResults(
+        items, items.length, 0, false, 0, 0, [], [], 'idle',
+        { appliedSearch: { query: 'armor', table: 'all', deepSearch: false } },
+      );
     });
     expect(getScroller(host).scrollTop).toBe(0);
 

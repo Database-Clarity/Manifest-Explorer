@@ -199,8 +199,8 @@ describe('ResultsPane table grouping', () => {
     host.remove();
   });
 
-  it('disables date fields during deep search and keeps direction when the field is reselected', () => {
-    useExplorerStore.setState({ deepSearch: true });
+  it('disables regular sorting for a deep prefix and keeps the selected order when leaving Deep Search', () => {
+    useExplorerStore.setState({ query: 'deep:weapon' });
     useSettingsStore.setState({ sortMode: 'name-desc' });
     const host = document.createElement('div');
     document.body.append(host);
@@ -209,15 +209,12 @@ describe('ResultsPane table grouping', () => {
 
     let sortSelect = host.querySelector<HTMLButtonElement>('[role="combobox"]');
     if (!sortSelect) throw new Error('Sort select was not rendered');
-    act(() => sortSelect?.click());
-    expect(
-      document.querySelector('[role="listbox"] [data-value="release"]')?.getAttribute('aria-disabled'),
-    ).toBe('true');
-    expect(
-      document.querySelector('[role="listbox"] [data-value="update"]')?.getAttribute('aria-disabled'),
-    ).toBe('true');
-
-    act(() => sortSelect?.click());
+    expect(sortSelect.disabled).toBe(true);
+    expect(sortSelect.title).toContain('Deep Search');
+    expect(host.querySelector<HTMLButtonElement>('[aria-label^="Sort order:"]')?.disabled).toBe(true);
+    act(() => useExplorerStore.getState().disableDeepSearch());
+    expect(useExplorerStore.getState().query).toBe('weapon');
+    expect(sortSelect.disabled).toBe(false);
     act(() => host.querySelector<HTMLButtonElement>('[aria-label^="Sort order:"]')?.click());
     expect(useSettingsStore.getState().sortMode).toBe('name-asc');
 
@@ -460,9 +457,9 @@ describe('ResultsPane table grouping', () => {
     expect(useExplorerStore.getState().collapsedResultGroups[groups[0]!.key]).toBe(true);
 
     useExplorerStore.getState().setSearching(true);
-    expect(useExplorerStore.getState().collapsedResultGroups).toEqual({});
-    useExplorerStore.getState().toggleResultGroup(groups[0]!.key);
     useExplorerStore.getState().setQuery('armor');
+    expect(useExplorerStore.getState().collapsedResultGroups[groups[0]!.key]).toBe(true);
+    useExplorerStore.getState().setSearchResults(items, items.length, 0);
     expect(useExplorerStore.getState().collapsedResultGroups).toEqual({});
   });
 

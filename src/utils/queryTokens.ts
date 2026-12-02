@@ -106,6 +106,16 @@ const UNGROUPED_KEY_ALIASES: Readonly<Record<string, string>> = {
   h: 'hash',
 };
 
+const DEEP_SEARCH_PREFIX = /^\s*deep:\s*/i;
+
+export function isDeepSearchActive(query: string, enabled: boolean): boolean {
+  return enabled || DEEP_SEARCH_PREFIX.test(query);
+}
+
+export function stripDeepSearchPrefix(query: string): string {
+  return query.replace(DEEP_SEARCH_PREFIX, '');
+}
+
 function normalizeTableValue(value: string): string {
   return value
     .toLowerCase()
@@ -402,6 +412,38 @@ export function hasQueryToken(query: string, token: string): boolean {
   return parseQueryParts(query).some(
     (part) => part.kind === 'filter' && !part.negated && normalizeQueryToken(part.raw) === needle,
   );
+}
+
+/** Reuse one parsed query when comparing it with many filter options. */
+export function readQueryTokens(query: string): {
+  has: (token: string) => boolean;
+  count: number;
+  tableTerms: string[];
+} {
+  const active = new Set<string>();
+  const tableTerms: string[] = [];
+  let count = 0;
+  for (const part of parseQueryParts(query)) {
+    if (part.kind !== 'filter') continue;
+    count++;
+    const key = tokenKey(part.raw);
+    if (key === 'table' || key === 't') {
+      tableTerms.push(part.negated && !part.raw.startsWith('-') ? `not ${part.raw}` : part.raw);
+    }
+    if (!part.negated) active.add(normalizeQueryToken(part.raw));
+  }
+  return { has: (token) => active.has(normalizeQueryToken(token)), count, tableTerms };
+}
+
+export function clearQueryTableTerms(query: string): string {
+  const parts = parseQueryParts(query);
+  const indices = new Set<number>();
+  parts.forEach((part, index) => {
+    if (part.kind !== 'filter') return;
+    const key = tokenKey(part.raw);
+    if (key === 'table' || key === 't') indices.add(index);
+  });
+  return indices.size > 0 ? renderParts(removeFilterParts(parts, indices)) : query;
 }
 
 /** Number of structured filter tokens (like `tier:exotic` or `-is:redacted`), parens included. */
@@ -748,7 +790,7 @@ function sweepParts(
         else liveContent++;
       }
       if (liveContent > 1) continue;
-      if (liveContent === 0 || (unwrapSingles && liveOps === 0)) {
+      if (liveContent === 0 || (unwrapSingles && liveOps === 0 && !open.negated)) {
         const close = parts[closeIdx];
         if (close !== undefined) close.dead = true;
         open.dead = true;

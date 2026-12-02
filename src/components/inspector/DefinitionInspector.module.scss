@@ -1143,8 +1143,6 @@
 }
 
 .tabBarActions {
-  position: sticky;
-  right: 0;
   display: flex;
   align-items: center;
   gap: 0.25rem;
@@ -1166,7 +1164,7 @@
 }
 
 @container inspector-pane (max-width: 44rem) {
-  .tabBarActions .actionBtn {
+  .tabBarActions .actionBtn:not(.wrapToggle) {
     box-sizing: border-box;
     flex: 0 0 1.75rem;
     width: 1.75rem;
@@ -1181,7 +1179,7 @@
   }
 }
 
-@container inspector-pane (max-width: 34rem) {
+@container inspector-pane (max-width: 40rem) {
   .tabLabelFull {
     display: none;
   }
@@ -1191,6 +1189,14 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
+  }
+}
+
+@container inspector-pane (max-width: 33rem) {
+  @media (min-width: 701px) {
+    .tabBtn {
+      padding-inline: 0.5rem;
+    }
   }
 }
 
@@ -1248,6 +1254,16 @@
   }
 }
 
+@container inspector-pane (max-width: 29rem) {
+  .tabBarActions {
+    display: none;
+  }
+
+  .rawToolbar {
+    display: flex;
+  }
+}
+
 .rawPre {
   flex: 1;
   min-height: 0;
@@ -1262,6 +1278,16 @@
   font-feature-settings: 'liga' 0, 'calt' 0;
   line-height: 1.5;
   tab-size: 2;
+  white-space: pre;
+}
+
+.rawPreWrapped {
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.wrapToggle[aria-pressed='true'] {
+  border-color: var(--ctl-hover-edge);
+  color: var(--text);
+  background: var(--hover);
 }

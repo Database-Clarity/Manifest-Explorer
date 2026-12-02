@@ -152,6 +152,21 @@
   white-space: nowrap;
 }
 
+.tableScope {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.125rem;
+  min-width: 0;
+  max-width: 50%;
+}
+
+.clearTableScope {
+  @include ctl.quiet-button;
+  flex: 0 0 auto;
+  min-width: 1.25rem;
+  padding: 0;
+}
+
 .searchableSummary .summaryChevron {
   margin-left: auto;
 }
@@ -188,6 +203,15 @@
   flex-wrap: wrap;
   gap: 0.25rem;
   min-width: 0;
+}
+
+.elementChips {
+  flex-wrap: nowrap;
+  gap: 0.1875rem;
+
+  .chip {
+    padding-inline: 0.3125rem;
+  }
 }
 
 .chip {
@@ -358,6 +382,12 @@
 
   &:focus-visible {
     @include ctl.focus-ring;
+  }
+
+  &:disabled {
+    color: var(--text3);
+    cursor: default;
+    opacity: 0.6;
   }
 }
 
@@ -553,6 +583,12 @@
 }
 
 @media (max-width: 30.99rem) {
+  .elementChips {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.25rem;
+  }
+
   .checkRow {
     gap: 0.1875rem;
     font-size: 0.6875rem;
@@ -572,3 +608,7 @@
     min-width: 3rem;
   }
 }
+  &:has(:disabled) {
+    color: var(--text3);
+    opacity: 0.65;
+  }

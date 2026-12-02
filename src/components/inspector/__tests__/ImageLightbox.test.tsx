@@ -289,6 +289,39 @@ describe('ImageLightbox output sizing', () => {
 });
 
 describe('ImageLightbox upscaled image output', () => {
+  it('disables PNG exports for non-CORS images while keeping the original and URL actions', async () => {
+    const onCopy = vi.fn();
+    await renderLightbox({ url: 'https://www.bungie.net/img/test.jpg', onCopy });
+    expect(buttonByText('Copy image').disabled).toBe(true);
+    expect(buttonByText('Download PNG').disabled).toBe(true);
+    expect(buttonByText('Open upscaled').disabled).toBe(true);
+    expect(buttonByText('Download PNG').title).toContain('CORS');
+    expect(document.querySelector('a[href="https://www.bungie.net/img/test.jpg"]')).not.toBeNull();
+    click(buttonByText('Copy URL'));
+    expect(onCopy).toHaveBeenCalledWith('https://www.bungie.net/img/test.jpg', 'Copied image URL');
+    expect(displayedImage().crossOrigin).toBeNull();
+  });
+
+  it('only enables PNG actions for the latest size when renders finish out of order', async () => {
+    await renderLightbox();
+    const callbacks: BlobCallback[] = [];
+    HTMLCanvasElement.prototype.toBlob = (callback) => { callbacks.push(callback); };
+    click(buttonByText('2×'));
+    click(buttonByText('3×'));
+    expect(buttonByText('Download PNG').disabled).toBe(true);
+    expect(buttonByText('Open upscaled').disabled).toBe(true);
+    act(() => callbacks[0]!(new Blob(['older'], { type: 'image/png' })));
+    await flush();
+    expect(buttonByText('Download PNG').disabled).toBe(true);
+    expect(createObjectUrlMock).not.toHaveBeenCalled();
+    act(() => callbacks[1]!(new Blob(['latest'], { type: 'image/png' })));
+    await flush();
+    expect(buttonByText('Download PNG').disabled).toBe(false);
+    expect(buttonByText('Open upscaled').disabled).toBe(false);
+    expect(createObjectUrlMock).toHaveBeenCalledTimes(1);
+    expect(displayedImage().dataset.upscaledImage).toBe('true');
+  });
+
   it('renders a real blob-backed <img> and never a visible <canvas>', async () => {
     nextImageSize = { width: 96, height: 96 };
     await renderLightbox();

@@ -171,6 +171,17 @@ export interface SearchResponse {
   scopeEntryCount?: number;
   /** Unnamed entries hidden by the current unnamed mode. */
   hiddenUnnamedCount?: number;
+  /**
+   * When a non-empty query is active, how many hidden unnamed entries in the
+   * current scope actually matched the query (0 when none matched).
+   */
+  hiddenUnnamedMatchCount?: number;
+  /** Coverage metadata reported for Deep Search scans. */
+  deepSearchCoverage?: {
+    scannedTables: number;
+    totalTables: number;
+    usedLiteFallback?: boolean;
+  };
   groups?: SearchResultGroup[];
   /** Epoch milliseconds indexed by version index. */
   versionDates?: number[];

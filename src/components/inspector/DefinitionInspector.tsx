@@ -54,7 +54,7 @@ import { Skeleton } from '../../ui/Skeleton';
 import { BungieIcon } from '../BungieIcon';
 import { activateOnMiddleClick, preventMiddleClickAutoScroll } from '../middleClick';
 import { scrollTabIntoView } from '../../utils/scrollTabIntoView';
-import { JsonTree } from './JsonTree';
+import { createJsonTreeSession, findJsonPath, JsonTree, type JsonTreeSession } from './JsonTree';
 import { DIFF_BUCKET_NOTICE_ID, useDiffBucketStore } from '../../stores/diffBucket';
 import styles from './DefinitionInspector.module.scss';
 
@@ -141,6 +141,9 @@ export interface DefinitionInspectorProps {
   targetDetail: DefinitionDetailPayload | null;
   baseLoading: boolean;
   targetLoading: boolean;
+  baseError?: string | null;
+  targetError?: string | null;
+  onRetrySide?: (side: 'base' | 'target') => void;
   clarityEntry: ClarityDescriptionEntry | null;
   clarityLoading: boolean;
   showClarity: boolean;
@@ -185,6 +188,9 @@ function DefinitionInspectorImpl({
   targetDetail,
   baseLoading,
   targetLoading,
+  baseError,
+  targetError,
+  onRetrySide,
   clarityEntry,
   clarityLoading,
   showClarity,
@@ -241,6 +247,37 @@ function DefinitionInspectorImpl({
     currentRef !== null &&
     detail.table === currentRef.table &&
     (detail.hash >>> 0) === (currentRef.hash >>> 0);
+
+  const treeSessions = useRef(new Map<string, JsonTreeSession>());
+  const [referenceJump, setReferenceJump] = useState<{ entryKey: string; path: string } | null>(null);
+  const requestedFullForJump = useRef<typeof referenceJump>(null);
+  const entryKey = currentRef
+    ? `${activeSession?.id ?? ''}:${historyIndex}:${currentRef.table}:${currentRef.hash >>> 0}`
+    : '';
+  const activeJump = referenceJump?.entryKey === entryKey ? referenceJump : null;
+  const jumpPathAvailable = useMemo(
+    () => !!activeJump && !!detail && detailMatchesCurrentRef && findJsonPath(detail.data, activeJump.path) !== null,
+    [activeJump, detail, detailMatchesCurrentRef],
+  );
+  const [rawWrapped, setRawWrapped] = useState(true);
+  const rawCache = useRef(new WeakMap<Record<string, unknown>, string>());
+
+  // Session history can be pruned or closed while the inspector stays mounted.
+  useEffect(() => {
+    const liveKeys = new Set(sessions.flatMap((session) => session.history.map(
+      (entry, index) => `${session.id}:${index}:${entry.table}:${entry.hash >>> 0}`,
+    )));
+    for (const key of treeSessions.current.keys()) {
+      if (!liveKeys.has(key)) treeSessions.current.delete(key);
+    }
+  }, [sessions]);
+
+  useEffect(() => {
+    if (!activeJump || !detailMatchesCurrentRef || !detail?.isLite || jumpPathAvailable) return;
+    if (requestedFullForJump.current === activeJump) return;
+    requestedFullForJump.current = activeJump;
+    onLoadFullItem();
+  }, [activeJump, detail?.isLite, detailMatchesCurrentRef, jumpPathAvailable, onLoadFullItem]);
 
   const dragStartRef = useRef<{
     x: number;
@@ -388,7 +425,7 @@ function DefinitionInspectorImpl({
   // layout shifts such as lazy-loaded images.
   const targetScrollTop = getEntryScroll(activeTab);
   useLayoutEffect(() => {
-    if (diffTabActive) {
+    if (diffTabActive || (activeTab === 'pretty' && jumpPathAvailable)) {
       return;
     }
     let raf1 = 0;
@@ -418,6 +455,7 @@ function DefinitionInspectorImpl({
     activeSession?.id,
     historyIndex,
     activeTab,
+    jumpPathAvailable,
     diffTabActive,
     detail?.table,
     detail?.hash,
@@ -440,6 +478,28 @@ function DefinitionInspectorImpl({
     },
     [flushScroll, onNavigateRef],
   );
+
+  const jumpToReferencePath = useCallback(
+    (ref: DefinitionRef, path: string, inNewTab = false) => {
+      navigateWithFlush(ref, inNewTab);
+      const state = useExplorerStore.getState();
+      const session = state.sessions[state.activeSessionIndex];
+      const entry = session?.history[session.historyIndex];
+      if (!entry || entry.table !== ref.table || (entry.hash >>> 0) !== (ref.hash >>> 0)) return;
+      setReferenceJump({
+        entryKey: `${session.id}:${session.historyIndex}:${ref.table}:${ref.hash >>> 0}`,
+        path,
+      });
+      if (state.activeTab !== 'pretty') setActiveTab('pretty');
+    },
+    [navigateWithFlush, setActiveTab],
+  );
+
+  const completeReferenceJump = useCallback((path: string) => {
+    if (activeJump?.path !== path) return;
+    flushScroll();
+    setReferenceJump(null);
+  }, [activeJump, flushScroll]);
 
   const handleSubTabChange = useCallback(
     (tab: InspectorViewTab) => {
@@ -632,9 +692,21 @@ function DefinitionInspectorImpl({
   const unsignedHash = currentRef ? toUnsignedHash(currentRef.hash) : 0;
   const signedHash = currentRef ? toSignedHash(currentRef.hash) : 0;
 
-  const rawJsonText = useMemo(() => {
-    return detail ? JSON.stringify(detail.data, null, 2) : '';
-  }, [detail]);
+  const rawData = detail?.data;
+  const getRawJsonText = useCallback(() => {
+    if (!rawData) return '';
+    let text = rawCache.current.get(rawData);
+    if (text === undefined) {
+      text = JSON.stringify(rawData, null, 2);
+      rawCache.current.set(rawData, text);
+    }
+    return text;
+  }, [rawData]);
+  const rawJsonText = activeTab === 'raw' && !diffTabActive && detailMatchesCurrentRef
+    ? getRawJsonText() : '';
+  const copyRawJson = useCallback(() => {
+    void copyText(getRawJsonText(), 'Copied raw JSON');
+  }, [copyText, getRawJsonText]);
 
   // Stable handlers for memoized child tabs: inline arrows here would defeat
   // `memo()` every time the inspector chrome (tabs, history banner, width)
@@ -707,7 +779,7 @@ function DefinitionInspectorImpl({
     if (!detail) {
       return;
     }
-    const blob = new Blob([JSON.stringify(detail.data, null, 2)], {
+    const blob = new Blob([getRawJsonText()], {
       type: 'application/json',
     });
     const url = URL.createObjectURL(blob);
@@ -717,7 +789,21 @@ function DefinitionInspectorImpl({
     link.click();
     URL.revokeObjectURL(url);
     pushNotice({ tone: 'info', message: `Downloaded ${link.download}` });
-  }, [detail, pushNotice]);
+  }, [detail, getRawJsonText, pushNotice]);
+
+  let treeSession = treeSessions.current.get(entryKey);
+  if (!treeSession && entryKey && activeTab === 'pretty' && !diffTabActive && detailMatchesCurrentRef) {
+    treeSession = createJsonTreeSession();
+    treeSessions.current.set(entryKey, treeSession);
+  }
+
+  const wrapToggle = (
+    <button type="button" className={`${styles.actionBtn} ${styles.wrapToggle}`}
+      aria-pressed={rawWrapped} onClick={() => setRawWrapped((wrapped) => !wrapped)}
+      title="Wrap long JSON lines">
+      Wrap
+    </button>
+  );
 
   if (!currentRef && !diffTabOpen) {
     return null;
@@ -1430,12 +1516,13 @@ function DefinitionInspectorImpl({
             </button>
           );
         })}
-        {detail && activeViewTab === 'raw' ? (
+        {detailMatchesCurrentRef && activeViewTab === 'raw' ? (
           <div className={styles.tabBarActions}>
+            {wrapToggle}
             <button
               type="button"
               className={styles.actionBtn}
-              onClick={() => copyText(rawJsonText, 'Copied raw JSON')}
+              onClick={copyRawJson}
               aria-label="Copy JSON"
               title="Copy JSON"
             >
@@ -1466,6 +1553,9 @@ function DefinitionInspectorImpl({
               targetDetail={targetDetail}
               baseLoading={baseLoading}
               targetLoading={targetLoading}
+              baseError={baseError}
+              targetError={targetError}
+              onRetrySide={onRetrySide}
               bucketOpen={diffBucketPopoverOpen}
               setBucketOpen={setDiffBucketPopoverOpen}
               bucketTriggerRef={diffBucketTriggerRef}
@@ -1510,14 +1600,14 @@ function DefinitionInspectorImpl({
           </div>
         ) : detail && detailMatchesCurrentRef ? (
           <>
-            {visitedTabs.has('pretty') && (
-              <div
-                hidden={activeTab !== 'pretty'}
-                className={styles.tabPanelSlot}
-                data-inspector-panel-active={activeTab === 'pretty' ? 'true' : 'false'}
-              >
+            {activeTab === 'pretty' && (
+              <div className={styles.tabPanelSlot} data-inspector-panel-active="true">
                 <JsonTree
-                  key={`${activeSession?.id ?? ''}:${historyIndex}:${currentRef.table}:${currentRef.hash}`}
+                  key={entryKey}
+                  session={treeSession}
+                  jumpToPath={activeJump?.path}
+                  onJumpComplete={completeReferenceJump}
+                  initialScrollTop={targetScrollTop}
                   data={detail.data}
                   resolvedRefs={detail.resolvedRefs}
                   initialFilter={activeEntry?.jsonFilter}
@@ -1582,23 +1672,24 @@ function DefinitionInspectorImpl({
                     response={references}
                     loading={referencesLoading}
                     onNavigateRef={navigateWithFlush}
+                    onJumpToPath={jumpToReferencePath}
                     onLoadPriorityTable={onLoadPriorityTable}
                   />
                 </Suspense>
               </div>
             )}
-            {visitedTabs.has('raw') && (
+            {activeTab === 'raw' && (
               <div
-                hidden={activeTab !== 'raw'}
                 className={styles.tabPanelSlot}
-                data-inspector-panel-active={activeTab === 'raw' ? 'true' : 'false'}
+                data-inspector-panel-active="true"
               >
                 <div className={styles.rawWrap}>
                   <div className={styles.rawToolbar}>
+                    {wrapToggle}
                     <button
                       type="button"
                       className={styles.actionBtn}
-                      onClick={() => copyText(rawJsonText, 'Copied raw JSON')}
+                      onClick={copyRawJson}
                     >
                       <CopyIcon size={13} />
                       Copy JSON
@@ -1612,7 +1703,10 @@ function DefinitionInspectorImpl({
                       Download .json
                     </button>
                   </div>
-                  <pre className={styles.rawPre} data-inspector-scroll="true">
+                  <pre
+                    className={`${styles.rawPre} ${rawWrapped ? styles.rawPreWrapped : ''}`}
+                    data-inspector-scroll="true"
+                  >
                     {rawJsonText}
                   </pre>
                 </div>

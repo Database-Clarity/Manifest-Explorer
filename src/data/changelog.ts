@@ -28,6 +28,31 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.02-5',
+    date: 'Dec 2, 2026',
+    title: 'Site-wide performance & QoL pass',
+    summary: 'A major performance and usability overhaul across Search, Inspector, Lightbox, Diff, and Manifest History.',
+    sections: [
+      {
+        heading: 'Faster everywhere',
+        items: [
+          'Windowed large Formatted JSON trees, Diff views, References groups, and Manifest History releases so expanding thousands of rows or cards stays instant and keeps DOM usage tiny.',
+          'Accelerated manifest search, exact hash lookups, reverse-reference scans, release-date decoding, and Deep Search pagination—plus cancellable Deep Search so superseded scans stop immediately.',
+          'Moved CPU image upscaling (Perk Vector & Smooth) off the main thread into a worker and deferred Explorer boot on /history until an entry or Explorer needs it.',
+        ],
+      },
+      {
+        heading: 'Inspector, Diff & History QoL',
+        items: [
+          'Added Previous/Next Change hunk jumping and Find-in-Diff (expanding collapsed gaps on demand), per-side Diff error retry, and a Raw JSON Wrap toggle.',
+          'Fixed Formatted Find after Collapse all so every counted match reveals and scrolls into view (with Enter/Shift+Enter stepping and normal Tab focus), plus clickable reverse-reference path jumps, an Overview Sockets shortcut, and disambiguated same-name variants.',
+          'Fixed /history tabs for the same hash across different releases so each release opens its own date-labeled tab, added release search match counts and a mobile Back to search button, and fixed Home/End text editing in searchable pickers.',
+          'Fixed Enter on focused toolbar buttons, unified deep: prefix and Deep Search toggle state with clearer empty states, balanced mobile Element filter chips into a 3×2 grid, and added Lightbox keyboard zoom (+/−) and CORS-aware PNG export gating.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.02-4',
     date: 'Dec 2, 2026',
     title: 'Inline previews for /img/ assets',

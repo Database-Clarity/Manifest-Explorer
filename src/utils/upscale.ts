@@ -518,3 +518,22 @@ export function upscale(
       return upscaleMitchell(source, targetWidth, targetHeight);
   }
 }
+
+export type CpuUpscaleMode = 'easu' | 'perk-sdf' | 'mitchell';
+export type CpuUpscaleMethod = 'easu' | 'vector' | 'smooth';
+
+export async function resampleCpu(
+  source: RgbaImage,
+  width: number,
+  height: number,
+  mode: CpuUpscaleMode,
+): Promise<{ image: RgbaImage; method: CpuUpscaleMethod }> {
+  if (mode === 'easu') {
+    return { image: upscaleEasu(source, width, height), method: 'easu' };
+  }
+  if (mode === 'perk-sdf') {
+    const { upscalePerkSdfWithStatus } = await import('./perkVector');
+    return upscalePerkSdfWithStatus(source, width, height);
+  }
+  return { image: upscale(source, width, height, mode), method: 'smooth' };
+}

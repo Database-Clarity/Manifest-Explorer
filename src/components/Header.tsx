@@ -34,8 +34,7 @@ import {
   type SearchRecordSource,
   type SearchScope,
 } from '../stores/searchHistory';
-import { hasPositiveTableScopeInQuery } from '../manifest/query';
-import { countQueryFilterTokens } from '../utils/queryTokens';
+import { countQueryFilterTokens, isDeepSearchActive } from '../utils/queryTokens';
 import {
   ArrowLeftIcon,
   BookmarkIcon,
@@ -93,6 +92,8 @@ export interface HeaderProps {
   onOpenChangelog?: () => void;
   onLocaleChange: (locale: BungieLocale) => void;
   onSelectTable: (table: string) => void;
+  onSearchCommit?: () => void;
+  onResultKey?: (key: 'ArrowDown' | 'ArrowUp' | 'Enter') => boolean;
   diffCount: number;
   diffTabOpen: boolean;
   onOpenDiff: () => void;
@@ -171,6 +172,8 @@ export const Header = memo(function Header({
   onOpenChangelog,
   onLocaleChange,
   onSelectTable,
+  onSearchCommit,
+  onResultKey,
   diffCount,
   diffTabOpen,
   onOpenDiff,
@@ -181,6 +184,8 @@ export const Header = memo(function Header({
   );
   const [searchFocused, setSearchFocused] = useState(false);
   const [searchComposing, setSearchComposing] = useState(false);
+  const navigatingResultsRef = useRef(false);
+  const enteredQueryRef = useRef<string | null>(null);
   const [historyPopoverOpen, setHistoryPopoverOpen] = useState(false);
   const [isMobileViewport, setIsMobileViewport] = useState(
     () =>
@@ -208,7 +213,8 @@ export const Header = memo(function Header({
 
   const query = useExplorerStore((state) => state.query);
   const setQuery = useExplorerStore((state) => state.setQuery);
-  const deepSearch = useExplorerStore((state) => state.deepSearch);
+  const deepSearchToggle = useExplorerStore((state) => state.deepSearch);
+  const deepSearch = isDeepSearchActive(query, deepSearchToggle);
   const setDeepSearch = useExplorerStore((state) => state.setDeepSearch);
   const filters = useExplorerStore((state) => state.filters);
   const tableFilter = useExplorerStore((state) => state.filters.table);
@@ -256,8 +262,8 @@ export const Header = memo(function Header({
     (filters.unnamedMode !== undefined && filters.unnamedMode !== 'auto');
 
   const currentScope: SearchScope = {
-    table: hasPositiveTableScopeInQuery(query) ? 'all' : tableFilter,
-    deepSearch,
+    table: tableFilter,
+    deepSearch: deepSearchToggle,
   };
 
   const savedEntries = useMemo(
@@ -512,6 +518,8 @@ export const Header = memo(function Header({
 
   function handleSearchChange(event: ChangeEvent<HTMLTextAreaElement>): void {
     const value = event.target.value;
+    navigatingResultsRef.current = false;
+    enteredQueryRef.current = null;
     idlePendingRef.current = true;
     setQuery(value);
     setSearchCaret(Math.min(event.target.selectionStart ?? value.length, value.length));
@@ -531,9 +539,12 @@ export const Header = memo(function Header({
   }
 
   function handleSearchBlur(): void {
+    navigatingResultsRef.current = false;
+    enteredQueryRef.current = null;
+    const { searching: pending, appliedSearch } = useExplorerStore.getState();
     if (suppressBlurRecordRef.current || historyPopoverOpen) {
       suppressBlurRecordRef.current = false;
-    } else {
+    } else if (!pending || appliedSearch?.query === query) {
       recordSearch(query, currentScope, 'blur');
     }
     setSearchFocused(false);
@@ -567,6 +578,7 @@ export const Header = memo(function Header({
     const caret = input?.selectionStart ?? searchCaret;
     const result = applySearchSuggestion(query, caret, suggestion);
 
+    navigatingResultsRef.current = false;
     setQuery(result.query);
     setSearchCaret(result.caret);
     setSuggestionIndex(-1);
@@ -581,10 +593,12 @@ export const Header = memo(function Header({
   }, [query, searchCaret]);
 
   const runHistoryEntry = useCallback((entry: SearchHistoryEntry): void => {
+    navigatingResultsRef.current = false;
     setHistoryPopoverOpen(false);
     setQuery(entry.query);
     setDeepSearch(entry.scope.deepSearch);
     setTableFilter(entry.scope.table);
+    onSearchCommit?.();
     setUndoQuery(null);
     setSearchCaret(entry.query.length);
     setSuggestionIndex(-1);
@@ -605,7 +619,7 @@ export const Header = memo(function Header({
       });
     }
     setSuggestionsDismissed(true);
-  }, [isMobileViewport, recordSearch, setDeepSearch, setQuery, setTableFilter]);
+  }, [isMobileViewport, onSearchCommit, recordSearch, setDeepSearch, setQuery, setTableFilter]);
 
   function openSearchHistory(): void {
     setSuggestionsDismissed(true);
@@ -636,7 +650,11 @@ export const Header = memo(function Header({
   }
 
   function handleSearchKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): void {
+    if (event.nativeEvent.isComposing || searchComposing) return;
     const input = event.currentTarget;
+    if (event.key !== 'Enter' && event.key !== 'ArrowDown' && event.key !== 'ArrowUp') {
+      navigatingResultsRef.current = false;
+    }
 
     if (
       (event.ctrlKey || event.metaKey) &&
@@ -674,6 +692,8 @@ export const Header = memo(function Header({
         event.stopPropagation();
         setSuggestionsDismissed(true);
         setSuggestionIndex(-1);
+      } else {
+        input.blur();
       }
       return;
     }
@@ -705,16 +725,48 @@ export const Header = memo(function Header({
         }
       }
       event.preventDefault();
+      const { searching: pending, appliedSearch } = useExplorerStore.getState();
+      if (
+        activePage === 'explorer' &&
+        navigatingResultsRef.current &&
+        !pending &&
+        appliedSearch?.query === query &&
+        onResultKey?.('Enter')
+      ) {
+        navigatingResultsRef.current = false;
+        return;
+      }
+      onSearchCommit?.();
       recordSearch(query, currentScope, 'enter');
       if (isMobileViewport) {
         suppressBlurRecordRef.current = true;
         input.blur();
+      } else if (onResultKey) {
+        enteredQueryRef.current = query;
+        setSuggestionsDismissed(true);
+        setSuggestionIndex(-1);
       }
       return;
     }
 
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-      if (suggestionsDismissed && event.key === 'ArrowDown' && searchFocused && current.length > 0) {
+      const reopenSuggestions =
+        suggestionsDismissed && event.key === 'ArrowDown' && searchFocused && current.length > 0;
+      const { searching: pending, appliedSearch } = useExplorerStore.getState();
+      const enteredResultsReady =
+        enteredQueryRef.current === query && !pending && appliedSearch?.query === query;
+      if (
+        activePage === 'explorer' &&
+        (enteredResultsReady || (!open && !reopenSuggestions)) &&
+        !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+        !input.value.includes('\n') &&
+        onResultKey?.(event.key)
+      ) {
+        event.preventDefault();
+        navigatingResultsRef.current = true;
+        return;
+      }
+      if (reopenSuggestions) {
         event.preventDefault();
         event.stopPropagation();
         setSuggestionsDismissed(false);

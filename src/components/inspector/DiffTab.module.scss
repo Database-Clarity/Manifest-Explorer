@@ -408,3 +408,34 @@
     padding-inline: 0.375rem;
   }
 }
+.compareErrors {
+  display: grid;
+  align-content: start;
+  gap: 0.5rem;
+  padding: 0.75rem;
+}
+
+.compareError {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.625rem;
+  border: 1px solid var(--warn-edge);
+  border-radius: 0.25rem;
+  background: var(--warn-bg);
+  color: var(--warn);
+  font-size: 0.75rem;
+
+  > div {
+    display: grid;
+    gap: 0.25rem;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  button {
+    @include ctl.button;
+    flex: 0 0 auto;
+  }
+}

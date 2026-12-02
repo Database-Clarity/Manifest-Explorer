@@ -140,7 +140,7 @@ async function handleFetch(
 const HISTORY_PAGE_TITLE = 'Destiny 2 Manifest History';
 const HISTORY_PAGE_DESCRIPTION =
   'Browse Destiny 2 manifest updates from 2017 to today with categorized changes and full JSON diffs.';
-const HISTORY_PAGE_IMAGE = 'https://manifest.d2clarity.com/og-history.png?v=20261127-3';
+const HISTORY_PAGE_IMAGE = 'https://manifest.d2clarity.com/og-history.png?v=20261202-5';
 const HISTORY_PAGE_IMAGE_ALT = 'Destiny 2 Manifest History diffs by Clarity';
 
 async function serveHistoryPage(
@@ -538,6 +538,7 @@ async function serveEntryDates(
   env: Env,
   ctx: ExecutionContext,
 ): Promise<Response> {
+  const gzip = url.searchParams.get('fmt') === 'gz';
   const requestedVersion = url.searchParams.get('v');
   const version =
     requestedVersion && CACHE_BUSTER_RE.test(requestedVersion) ? requestedVersion : null;
@@ -546,7 +547,7 @@ async function serveEntryDates(
     requestedRevision && REVISION_RE.test(requestedRevision) ? requestedRevision : null;
   const cacheControl =
     version && revision ? IMMUTABLE_CACHE_CONTROL : HISTORY_CACHE_CONTROL;
-  const cacheSearch = `?${version ? `v=${version}&` : ''}format=bin-v1${
+  const cacheSearch = `?${version ? `v=${version}&` : ''}format=${gzip ? 'gz-v1' : 'bin-v1'}${
     revision ? `&rev=${revision}` : ''
   }`;
   const isHead = request.method === 'HEAD';
@@ -568,19 +569,21 @@ async function serveEntryDates(
   try {
     const object = await env.MANIFEST_HISTORY.get(ENTRY_DATES_KEY);
     if (!object) return jsonError(404, 'Entry dates not found');
-    const etag = object.httpEtag || deterministicEtag;
-    const compressedBody = object.body ?? new Response(await object.arrayBuffer()).body;
-    const decompressor = new DecompressionStream('gzip') as unknown as ReadableWritablePair<
-      Uint8Array,
-      Uint8Array
-    >;
-    const body = compressedBody?.pipeThrough(decompressor);
+    const rawEtag = object.httpEtag || deterministicEtag;
+    const etag = gzip ? rawEtag.replace(/"$/, ':gzip"') : rawEtag;
+    const compressedBody = (object.body as ReadableStream<Uint8Array<ArrayBuffer>> | null) ??
+      new Response(await object.arrayBuffer()).body;
+    // R2 already holds a gzip file. Serve it as an application payload so
+    // fetch delivers the compressed bytes to the browser worker.
+    const body = gzip
+      ? compressedBody
+      : compressedBody?.pipeThrough(new DecompressionStream('gzip'));
     if (!body) return jsonError(503, 'Entry dates body unavailable');
     const response = new Response(body, {
       status: 200,
       headers: {
         ...CORS_HEADERS,
-        'Content-Type': 'application/octet-stream',
+        'Content-Type': gzip ? 'application/gzip' : 'application/octet-stream',
         'Cache-Control': cacheControl,
         ETag: etag,
       },

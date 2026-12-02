@@ -6,9 +6,11 @@ import {
   useDeferredValue,
   useEffect,
   useMemo,
+  useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
+  type CSSProperties,
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
@@ -49,6 +51,8 @@ import {
 import { BungieIcon } from '../BungieIcon';
 import {
   selectFilteredChildren,
+  useWindowedRows,
+  type RowMeasurements,
   type FilterChildCandidate,
 } from './jsonTreeFilter';
 import styles from './JsonTree.module.scss';
@@ -85,6 +89,10 @@ export interface JsonTreeProps {
   hideSearch?: boolean;
   /** Optional controls rendered at the leading edge of the tree toolbar. */
   toolbarLeading?: ReactNode;
+  session?: JsonTreeSession;
+  jumpToPath?: string;
+  initialScrollTop?: number;
+  onJumpComplete?: (path: string) => void;
 }
 
 interface ColorSwatch {
@@ -512,56 +520,73 @@ function treeChildPath(parentPath: string, key: string, isArray: boolean): strin
   return parentPath ? `${parentPath}.${key}` : key;
 }
 
-/**
- * Arrays and large objects render in chunks of {@link CHILDREN_CHUNK_SIZE}.
- * A path restored from history may sit beyond that first chunk (for example a
- * socket entry the user revealed with "Show all" before expanding it), so seed
- * the initial limit past the deepest restored index. Otherwise the expansion
- * map still says "open" but the node is never rendered after a tab switch.
- */
-function restoredChildLimit(
-  value: unknown,
-  path: string,
-  isArray: boolean,
-  seedExpandedPaths: readonly string[],
-): number {
-  if (seedExpandedPaths.length === 0) {
-    return CHILDREN_CHUNK_SIZE;
-  }
-
-  let maxIndex = -1;
-  if (isArray) {
-    const prefix = `${path}[`;
-    for (const expandedPath of seedExpandedPaths) {
-      if (!expandedPath.startsWith(prefix)) continue;
-      const end = expandedPath.indexOf(']', prefix.length);
-      if (end < 0) continue;
-      const rawIndex = expandedPath.slice(prefix.length, end);
-      if (!/^\d+$/.test(rawIndex)) continue;
-      maxIndex = Math.max(maxIndex, Number(rawIndex));
-    }
-  } else {
-    const keys = Object.keys((value ?? {}) as Record<string, unknown>);
-    if (keys.length > CHILDREN_CHUNK_SIZE) {
-      for (let index = 0; index < keys.length; index += 1) {
-        const childPath = treeChildPath(path, keys[index]!, false);
-        const childObjectPrefix = `${childPath}.`;
-        const childArrayPrefix = `${childPath}[`;
-        if (
-          seedExpandedPaths.some(
-            (expandedPath) =>
-              expandedPath === childPath ||
-              expandedPath.startsWith(childObjectPrefix) ||
-              expandedPath.startsWith(childArrayPrefix),
-          )
-        ) {
-          maxIndex = index;
+/** Index the immediate child segments of restored paths under each parent. */
+function indexExpandedPaths(paths: Record<string, boolean> | undefined): Map<string, Set<string>> {
+  const index = new Map<string, Set<string>>();
+  for (const path of Object.keys(paths ?? {})) {
+    const boundaries = [0];
+    for (const match of path.matchAll(/\[\d+\]|\./g)) boundaries.push(match.index!);
+    boundaries.push(path.length);
+    for (let i = 1; i < boundaries.length - 1; i += 1) {
+      const start = boundaries[i]!;
+      const parent = path.slice(0, start);
+      let children = index.get(parent);
+      if (!children) index.set(parent, children = new Set());
+      if (path[start] === '.') {
+        // A literal object key may itself contain a dot or brackets.
+        for (let end = i + 1; end < boundaries.length; end += 1) {
+          children.add(path.slice(start + 1, boundaries[end]));
         }
+      } else {
+        children.add(path.slice(start, boundaries[i + 1]));
       }
     }
   }
+  return index;
+}
 
-  return Math.max(CHILDREN_CHUNK_SIZE, maxIndex + 1);
+function restoredChildLimit(
+  path: string,
+  count: number,
+  objectKeys: string[] | null,
+  index: ReadonlyMap<string, Set<string>>,
+): number {
+  const restored = index.get(path);
+  if (!restored || count <= CHILDREN_CHUNK_SIZE) return CHILDREN_CHUNK_SIZE;
+  if (objectKeys) {
+    for (let childIndex = count - 1; childIndex >= CHILDREN_CHUNK_SIZE; childIndex -= 1) {
+      if (restored.has(objectKeys[childIndex]!)) return childIndex + 1;
+    }
+    return CHILDREN_CHUNK_SIZE;
+  }
+  let limit = CHILDREN_CHUNK_SIZE;
+  for (const segment of restored) {
+    const childIndex = /^\[\d+\]$/.test(segment) ? Number(segment.slice(1, -1)) : -1;
+    if (childIndex < count) limit = Math.max(limit, childIndex + 1);
+  }
+  return limit;
+}
+
+/** Resolve a reverse-reference path using the same address rules as the tree. */
+export function findJsonPath(data: Record<string, unknown>, target: string): string[] | null {
+  const parents: string[] = [];
+  const visit = (value: Record<string, unknown> | unknown[], parentPath: string): boolean => {
+    const isArray = Array.isArray(value);
+    for (const [key, child] of Object.entries(value)) {
+      const path = treeChildPath(parentPath, key, isArray);
+      if (path === target) return true;
+      if (
+        isTreeContainer(child) &&
+        (target.startsWith(path + '.') || target.startsWith(path + '['))
+      ) {
+        parents.push(path);
+        if (visit(child, path)) return true;
+        parents.pop();
+      }
+    }
+    return false;
+  };
+  return visit(data, '') ? parents : null;
 }
 
 type ArrayAlignment = Array<{
@@ -984,80 +1009,153 @@ function InlineImagePreview({
   );
 }
 
-/**
- * Manual expand/collapse overrides live in a tiny external store so that
- * toggling one node only re-renders that node (its descendants mount/unmount)
- * instead of the whole tree. JsonTree still persists the full map through
- * `onExpandedChange` and seeds it from `initialExpanded`.
- */
-interface ExpansionStore {
-  readonly subscribe: (listener: () => void) => () => void;
-  readonly getSnapshot: (path: string) => boolean | undefined;
-  readonly set: (path: string, open: boolean) => Record<string, boolean>;
-  readonly reset: () => Record<string, boolean>;
+export interface JsonTreeSession {
+  childLimits: Map<string, number>;
+  measurements: RowMeasurements;
+  searchMode: 'filter' | 'find';
+  activeMatchIndex: number;
+  jumpedPath: string | null;
 }
 
-function createExpansionStore(initial: Record<string, boolean>): ExpansionStore {
-  let expandedMap: Record<string, boolean> = { ...initial };
-  const listeners = new Set<() => void>();
-
-  const emit = (): void => {
-    listeners.forEach((listener) => listener());
-  };
-
+export function createJsonTreeSession(): JsonTreeSession {
   return {
-    subscribe: (listener) => {
-      listeners.add(listener);
+    childLimits: new Map(),
+    measurements: { width: 0, heights: new Map() },
+    searchMode: 'filter',
+    activeMatchIndex: 0,
+    jumpedPath: null,
+  };
+}
+
+function createPathSignal<T>(read: (path: string) => T) {
+  const listeners = new Map<string, Set<() => void>>();
+  return {
+    read,
+    subscribe(path: string, listener: () => void) {
+      let bucket = listeners.get(path);
+      if (!bucket) listeners.set(path, bucket = new Set());
+      bucket.add(listener);
       return () => {
-        listeners.delete(listener);
+        bucket.delete(listener);
+        if (bucket.size === 0) listeners.delete(path);
       };
     },
-    getSnapshot: (path) => expandedMap[path],
-    set: (path, open) => {
-      expandedMap = { ...expandedMap, [path]: open };
-      emit();
-      return expandedMap;
-    },
-    reset: () => {
-      expandedMap = {};
-      emit();
-      return expandedMap;
+    emit(path: string) {
+      listeners.get(path)?.forEach((listener) => listener());
     },
   };
 }
 
-interface NodeProps {
+function usePathValue<T>(signal: ReturnType<typeof createPathSignal<T>>, path: string | null): T | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => path === null ? () => {} : signal.subscribe(path, listener),
+    [path, signal],
+  );
+  const read = () => path === null ? undefined : signal.read(path);
+  return useSyncExternalStore(subscribe, read, read);
+}
+
+function createTreeStore(initial: Record<string, boolean>, limits: Map<string, number>) {
+  let expanded = initial;
+  let revision = 0;
+  let reveal: ReadonlyMap<string, string> = new Map();
+  let active: string | null = null;
+  const changed = new Set<() => void>();
+  const expansion = createPathSignal((path) => expanded[path]);
+  const chunks = createPathSignal((path) => limits.get(path));
+  const revealedChild = createPathSignal((path) => reveal.get(path));
+  const activeRow = createPathSignal((path) => path === active);
+  const emitChange = () => {
+    revision += 1;
+    changed.forEach((listener) => listener());
+  };
+  return {
+    expansion, chunks, revealedChild, activeRow,
+    subscribe(listener: () => void) {
+      changed.add(listener);
+      return () => { changed.delete(listener); };
+    },
+    revision: () => revision,
+    set(path: string, open: boolean) {
+      expanded = { ...expanded, [path]: open };
+      expansion.emit(path);
+      emitChange();
+      return expanded;
+    },
+    reset() {
+      const paths = Object.keys(expanded);
+      expanded = {};
+      paths.forEach(expansion.emit);
+      emitChange();
+      return expanded;
+    },
+    setChunk(path: string, limit: number) {
+      limits.set(path, limit);
+      chunks.emit(path);
+      emitChange();
+    },
+    setReveal(next: ReadonlyMap<string, string>) {
+      const previous = reveal;
+      reveal = next;
+      for (const [path, child] of previous) {
+        if (child !== next.get(path)) revealedChild.emit(path);
+      }
+      for (const path of next.keys()) {
+        if (!previous.has(path)) revealedChild.emit(path);
+      }
+    },
+    setActive(path: string | null) {
+      if (path === active) return;
+      const previous = active;
+      active = path;
+      if (previous !== null) activeRow.emit(previous);
+      if (active !== null) activeRow.emit(active);
+    },
+  };
+}
+
+interface NodeAddress {
   nodeKey: string;
   parentKey?: string;
   path: string;
   value: unknown;
   depth: number;
+  ancestorMatched?: boolean;
+  isArrayItem?: boolean;
+  isContextSibling?: boolean;
+}
+
+interface TreeLayoutConfig {
   filterLower: string;
   searchMode: 'filter' | 'find';
-  ancestorMatched?: boolean;
-  activeMatchPath: string | null;
-  expandedByFind: ReadonlySet<string>;
-  expandGeneration: { mode: JsonExpandMode; seq: number };
+  expandMode: JsonExpandMode;
   filterCache: FilterCache;
   diffMode: boolean;
   fullMode: boolean;
   diffNodes: ReadonlyMap<string, JsonNodeDiff> | null;
   revealedContextPaths: ReadonlySet<string>;
-  seedExpandedPaths: readonly string[];
-  expansionStore: ExpansionStore;
+  restoredPaths: ReadonlyMap<string, Set<string>>;
+  resolvedRefs: Record<string, ResolvedHashSummary>;
+}
+
+interface TreeRowActions {
+  store: ReturnType<typeof createTreeStore>;
   onTogglePath: (path: string, nextOpen: boolean) => void;
   onToggleContextPath: (path: string) => void;
   selectedActionPath: string | null;
   onRowClick: (path: string, event: MouseEvent<HTMLDivElement>) => void;
   onDismissRowActions: () => void;
-  resolvedRefs: Record<string, ResolvedHashSummary>;
   onNavigateRef: (ref: DefinitionRef, inNewTab?: boolean) => void;
   onCopy: (text: string, label: string) => void;
   onOpenLightbox: (url: string, path: string) => void;
   imageScaling: ImageScalingMode;
-  isArrayItem?: boolean;
-  isContextSibling?: boolean;
   onViewInFind: (path: string) => void;
+}
+
+interface NodeProps extends NodeAddress {
+  config: TreeLayoutConfig;
+  actions: TreeRowActions;
+  flat?: boolean;
 }
 
 type JsonTreeRenderSegment =
@@ -1232,71 +1330,32 @@ function PreviousScalarValue({
   );
 }
 
-const JsonNode = memo(function JsonNode({
-  nodeKey,
-  parentKey,
-  path,
-  value,
-  depth,
-  filterLower,
-  searchMode,
-  ancestorMatched = false,
-  activeMatchPath,
-  expandedByFind,
-  expandGeneration,
-  filterCache,
-  diffMode,
-  fullMode,
-  diffNodes,
-  revealedContextPaths,
-  seedExpandedPaths,
-  expansionStore,
-  onTogglePath,
-  onToggleContextPath,
-  selectedActionPath,
-  onRowClick,
-  onDismissRowActions,
-  resolvedRefs,
-  onNavigateRef,
-  onCopy,
-  onOpenLightbox,
-  imageScaling,
-  isArrayItem = false,
-  isContextSibling = false,
-  onViewInFind,
-}: NodeProps): ReactNode {
-  const manualOpen = useSyncExternalStore(
-    expansionStore.subscribe,
-    () => expansionStore.getSnapshot(path),
-    () => expansionStore.getSnapshot(path),
-  );
-  const selfKeyMatches = filterLower.length > 0 && nodeKey.toLowerCase().includes(filterLower);
-  const selfMatches =
-    searchMode === 'filter' &&
-    filterLower.length > 0 &&
+function readContainerLayout(
+  { nodeKey, parentKey, path, value, depth, ancestorMatched, isContextSibling }: NodeAddress,
+  { filterLower, searchMode, expandMode, filterCache, diffMode, fullMode, diffNodes,
+    revealedContextPaths, restoredPaths, resolvedRefs }: TreeLayoutConfig,
+  manualOpen: boolean | undefined,
+  savedChildLimit: number | undefined,
+  revealChild: string | undefined,
+  collectChildren: boolean,
+) {
+  if (!isTreeContainer(value)) return null;
+  const filterActive = searchMode === 'filter' && filterLower.length > 0;
+  const selfMatches = filterActive &&
     matchesNodeSelf(nodeKey, parentKey, value, filterLower, resolvedRefs);
-  const preserveSubtree =
-    searchMode === 'filter' && filterLower.length > 0 && (ancestorMatched || selfMatches);
-  const isActiveMatch = searchMode === 'find' && path === activeMatchPath;
+  const preserveSubtree = filterActive && (ancestorMatched || selfMatches);
   const diffNode = diffMode ? diffNodes?.get(path) : undefined;
-  const diffKind = diffNode?.kind;
   const diffHasChanges = diffNode?.hasChanges ?? false;
   const defaultExpanded =
     !isContextSibling &&
     depth === 0 &&
     (nodeKey === 'displayProperties' || nodeKey === 'inventory' || nodeKey === 'equippingBlock');
 
-  const isObject = typeof value === 'object' && value !== null;
   const isArray = Array.isArray(value);
-  const [childLimit, setChildLimit] = useState(() =>
-    restoredChildLimit(value, path, isArray, seedExpandedPaths),
-  );
   const hasDescendantMatch =
-    searchMode === 'filter' &&
-    filterLower.length > 0 &&
+    filterActive &&
     !selfMatches &&
     !ancestorMatched &&
-    isObject &&
     matchesFilter(
       nodeKey,
       value,
@@ -1306,181 +1365,178 @@ const JsonNode = memo(function JsonNode({
       parentKey,
       resolvedRefs,
     );
-  const isAutoExpandedForSearch =
-    searchMode === 'filter'
-      ? filterLower.length > 0 &&
-        !isContextSibling &&
-        (selfMatches || hasDescendantMatch)
-      : searchMode === 'find' && expandedByFind.has(path);
-  const isExpanded =
-    manualOpen !== undefined
-      ? manualOpen
-      : expandGeneration.mode === 'expand'
-        ? true
-        : expandGeneration.mode === 'collapse'
-          ? false
-          : isAutoExpandedForSearch
-            ? true
-            : diffMode && diffHasChanges && !isContextSibling
-              ? true
-              : defaultExpanded;
+  const isAutoExpandedForSearch = filterActive && !isContextSibling &&
+    (selfMatches || hasDescendantMatch);
+  const isExpanded = revealChild !== undefined || (manualOpen ?? (
+    expandMode === 'expand' || (expandMode === 'default' && (
+      isAutoExpandedForSearch || (diffMode && diffHasChanges && !isContextSibling) || defaultExpanded
+    ))
+  ));
 
-  if (isObject) {
-    const arrayValue = isArray ? (value as unknown[]) : null;
-    const objectValue = isArray ? null : (value as Record<string, unknown>);
-    const objectKeys = isExpanded && objectValue ? Object.keys(objectValue) : null;
-    const count = arrayValue
-      ? arrayValue.length
-      : objectKeys?.length ?? Object.keys(objectValue ?? {}).length;
-    const readChild = (index: number): readonly [string, unknown] => {
-      const childKey = arrayValue ? String(index) : objectKeys?.[index] ?? '';
-      return [
-        childKey,
-        arrayValue ? arrayValue[index] : objectValue?.[childKey],
-      ];
-    };
-    const filterActive = searchMode === 'filter' && filterLower.length > 0;
-    const chunkChildren =
-      isExpanded &&
-      count > CHILDREN_CHUNK_SIZE &&
-      !filterActive &&
-      expandGeneration.mode !== 'expand';
-    let renderSegments: JsonTreeRenderSegment[] | null = null;
-    let remainingChildren = 0;
-    let unchangedChildCount = 0;
-    const showContextSiblings = fullMode || revealedContextPaths.has(path);
-    if (isExpanded) {
-      renderSegments = [];
-      if (filterActive && !preserveSubtree) {
-        const candidates: FilterChildCandidate<readonly [string, unknown]>[] = [];
-        for (let index = 0; index < count; index += 1) {
-          const entry = readChild(index);
-          const childPath = treeChildPath(path, entry[0], isArray);
-          if (diffMode && !diffNodes?.get(childPath)?.hasChanges) continue;
-          const isDirectMatch = matchesNodeSelf(
+  const arrayValue = isArray ? value : null;
+  const objectValue = isArray ? null : value;
+  const objectKeys = objectValue ? Object.keys(objectValue) : null;
+  const count = arrayValue
+    ? arrayValue.length
+    : objectKeys?.length ?? 0;
+  const childLimit = savedChildLimit ?? restoredChildLimit(path, count, objectKeys, restoredPaths);
+  const readChild = (index: number): readonly [string, unknown] => {
+    const childKey = arrayValue ? String(index) : objectKeys?.[index] ?? '';
+    return [
+      childKey,
+      arrayValue ? arrayValue[index] : objectValue?.[childKey],
+    ];
+  };
+  const chunkChildren =
+    isExpanded &&
+    count > CHILDREN_CHUNK_SIZE &&
+    !filterActive &&
+    expandMode !== 'expand';
+  let renderSegments: JsonTreeRenderSegment[] | null = null;
+  let remainingChildren = 0;
+  let unchangedChildCount = 0;
+  const showContextSiblings = fullMode || revealedContextPaths.has(path);
+  if (isExpanded && collectChildren) {
+    renderSegments = [];
+    if (filterActive && !preserveSubtree) {
+      const candidates: FilterChildCandidate<readonly [string, unknown]>[] = [];
+      for (let index = 0; index < count; index += 1) {
+        const entry = readChild(index);
+        const childPath = treeChildPath(path, entry[0], isArray);
+        if (diffMode && !diffNodes?.get(childPath)?.hasChanges) continue;
+        const isDirectMatch = matchesNodeSelf(
+          entry[0],
+          nodeKey,
+          entry[1],
+          filterLower,
+          resolvedRefs,
+        );
+        const isAncestorPath =
+          !isDirectMatch &&
+          matchesFilter(
             entry[0],
-            nodeKey,
             entry[1],
             filterLower,
+            0,
+            filterCache,
+            nodeKey,
             resolvedRefs,
           );
-          const isAncestorPath =
-            !isDirectMatch &&
-            matchesFilter(
-              entry[0],
-              entry[1],
-              filterLower,
-              0,
-              filterCache,
-              nodeKey,
-              resolvedRefs,
-            );
-          candidates.push({
-            key: entry[0],
-            path: childPath,
-            value: entry,
-            isDirectMatch,
-            isAncestorPath,
-          });
-        }
-        renderSegments = selectFilteredChildren(
-          candidates,
-          candidates.length,
-          false,
-        ).map((segment) =>
-          segment.type === 'omitted'
-            ? segment
-            : {
-                type: 'child' as const,
-                entry: segment.entry.value,
-                isContextSibling: segment.isContextSibling,
-              },
-        );
-      } else if (diffMode) {
-        let changedCount = 0;
-        let renderedChangedCount = 0;
-        for (let index = 0; index < count; index += 1) {
-          const entry = readChild(index);
-          const childPath = treeChildPath(path, entry[0], isArray);
-          if (diffNodes?.get(childPath)?.hasChanges) {
-            if (
-              changedCount < childLimit ||
-              expandGeneration.mode === 'expand'
-            ) {
-              renderSegments.push({
-                type: 'child',
-                entry,
-                isContextSibling: false,
-              });
-              renderedChangedCount += 1;
-            }
-            changedCount += 1;
-          } else {
-            unchangedChildCount += 1;
-            if (showContextSiblings) {
-              renderSegments.push({
-                type: 'child',
-                entry,
-                isContextSibling: true,
-              });
-            }
-          }
-        }
-        remainingChildren = Math.max(0, changedCount - renderedChangedCount);
-        if (
-          !fullMode &&
-          !filterActive &&
-          diffHasChanges &&
-          unchangedChildCount > 0
-        ) {
-          renderSegments.push({
-            type: 'context',
-            hiddenCount: unchangedChildCount,
-            path,
-            isArray,
-            expanded: revealedContextPaths.has(path),
-          });
-        }
-      } else if (chunkChildren) {
-        const revealFindMatches = searchMode === 'find' && filterLower.length > 0;
-        if (!revealFindMatches) {
-          for (let index = 0; index < Math.min(childLimit, count); index += 1) {
+        candidates.push({
+          key: entry[0],
+          path: childPath,
+          value: entry,
+          isDirectMatch,
+          isAncestorPath,
+        });
+      }
+      renderSegments = selectFilteredChildren(
+        candidates,
+        candidates.length,
+        false,
+      ).map((segment) =>
+        segment.type === 'omitted'
+          ? segment
+          : {
+              type: 'child' as const,
+              entry: segment.entry.value,
+              isContextSibling: segment.isContextSibling,
+            },
+      );
+    } else if (diffMode) {
+      let changedCount = 0;
+      let renderedChangedCount = 0;
+      for (let index = 0; index < count; index += 1) {
+        const entry = readChild(index);
+        const childPath = treeChildPath(path, entry[0], isArray);
+        if (diffNodes?.get(childPath)?.hasChanges) {
+          if (
+            changedCount < childLimit ||
+            expandMode === 'expand' || childPath === revealChild
+          ) {
             renderSegments.push({
               type: 'child',
-              entry: readChild(index),
+              entry,
               isContextSibling: false,
             });
+            renderedChangedCount += 1;
           }
+          changedCount += 1;
         } else {
-          for (let index = 0; index < count; index += 1) {
-            const childKey = arrayValue ? String(index) : objectKeys?.[index] ?? '';
-            const childPath = arrayValue
-              ? `${path}[${childKey}]`
-              : `${path}.${childKey}`;
-            if (
-              index < childLimit ||
-              expandedByFind.has(childPath)
-            ) {
-              renderSegments.push({
-                type: 'child',
-                entry: readChild(index),
-                isContextSibling: false,
-              });
-            }
+          unchangedChildCount += 1;
+          if (showContextSiblings || childPath === revealChild) {
+            renderSegments.push({
+              type: 'child',
+              entry,
+              isContextSibling: true,
+            });
           }
-        }
-        remainingChildren = count - renderSegments.length;
-      } else {
-        for (let index = 0; index < count; index += 1) {
-          renderSegments.push({
-            type: 'child',
-            entry: readChild(index),
-            isContextSibling: false,
-          });
         }
       }
+      remainingChildren = Math.max(0, changedCount - renderedChangedCount);
+      if (
+        !fullMode &&
+        !filterActive &&
+        diffHasChanges &&
+        unchangedChildCount > 0
+      ) {
+        renderSegments.push({
+          type: 'context',
+          hiddenCount: unchangedChildCount,
+          path,
+          isArray,
+          expanded: revealedContextPaths.has(path),
+        });
+      }
+    } else if (chunkChildren) {
+      for (let index = 0; index < Math.min(childLimit, count); index += 1) {
+        renderSegments.push({ type: 'child', entry: readChild(index), isContextSibling: false });
+      }
+      if (revealChild !== undefined) {
+        const suffix = revealChild.slice(path.length + 1);
+        const index = isArray ? Number(suffix.slice(0, -1)) : objectKeys?.indexOf(suffix) ?? -1;
+        if (index >= childLimit && index < count) {
+          renderSegments.push({ type: 'child', entry: readChild(index), isContextSibling: false });
+        }
+      }
+      remainingChildren = count - renderSegments.length;
+    } else {
+      for (let index = 0; index < count; index += 1) {
+        renderSegments.push({
+          type: 'child',
+          entry: readChild(index),
+          isContextSibling: false,
+        });
+      }
     }
+  }
 
+  return { count, childLimit, isExpanded, isArray, preserveSubtree, chunkChildren, renderSegments, remainingChildren };
+}
+
+const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
+  const {
+    nodeKey, parentKey, path, value, depth, isArrayItem = false,
+    isContextSibling = false, config, actions, flat = false,
+  } = props;
+  const { filterLower, diffMode, diffNodes, resolvedRefs } = config;
+  const {
+    store, onTogglePath, onToggleContextPath, selectedActionPath, onRowClick,
+    onDismissRowActions, onNavigateRef, onCopy, onOpenLightbox, imageScaling, onViewInFind,
+  } = actions;
+  const containerPath = isTreeContainer(value) ? path : null;
+  const manualOpen = usePathValue(store.expansion, containerPath);
+  const savedChildLimit = usePathValue(store.chunks, containerPath);
+  const revealChild = usePathValue(store.revealedChild, containerPath);
+  const isActiveMatch = usePathValue(store.activeRow, path);
+  const selfKeyMatches = filterLower.length > 0 && nodeKey.toLowerCase().includes(filterLower);
+  const diffNode = diffMode ? diffNodes?.get(path) : undefined;
+  const diffKind = diffNode?.kind;
+  const container = containerPath === null ? null :
+    readContainerLayout(props, config, manualOpen, savedChildLimit, revealChild, !flat);
+
+  if (container) {
+    const { count, childLimit, isExpanded, isArray, preserveSubtree, chunkChildren, renderSegments, remainingChildren } = container;
     const swatch = !isArray ? asColorSwatch(value) : null;
     const objectKeyRef = isArray
       ? null
@@ -1794,66 +1850,21 @@ const JsonNode = memo(function JsonNode({
                   path={childPath}
                   value={childValue}
                   depth={depth + 1}
-                  filterLower={filterLower}
-                  searchMode={searchMode}
                   ancestorMatched={preserveSubtree || segment.isContextSibling}
-                  activeMatchPath={activeMatchPath}
-                  expandedByFind={expandedByFind}
-                  expandGeneration={expandGeneration}
-                  filterCache={filterCache}
-                  diffMode={diffMode}
-                  fullMode={fullMode}
-                  diffNodes={diffNodes}
-                  revealedContextPaths={revealedContextPaths}
-                  seedExpandedPaths={seedExpandedPaths}
-                  expansionStore={expansionStore}
-                  onTogglePath={onTogglePath}
-                  onToggleContextPath={onToggleContextPath}
-                  selectedActionPath={selectedActionPath}
-                  onRowClick={onRowClick}
-                  onDismissRowActions={onDismissRowActions}
-                  resolvedRefs={resolvedRefs}
-                  onNavigateRef={onNavigateRef}
-                  onCopy={onCopy}
-                  onOpenLightbox={onOpenLightbox}
-                  imageScaling={imageScaling}
+                  config={config}
+                  actions={actions}
                   isArrayItem={isArray}
                   isContextSibling={segment.isContextSibling}
-                  onViewInFind={onViewInFind}
                 />
               );
             })}
             {chunkChildren && remainingChildren > 0 && (
-              <div
-                role="group"
-                aria-label={`More ${nodeKey} entries`}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '0.375rem',
-                  padding: '0.375rem 0.25rem',
-                }}
-              >
-                <button
-                  type="button"
-                  className={styles.toolBtn}
-                  onClick={() =>
-                    setChildLimit((limit) =>
-                      Math.min(count, limit + CHILDREN_CHUNK_SIZE),
-                    )
-                  }
-                >
-                  Show {Math.min(CHILDREN_CHUNK_SIZE, remainingChildren)} more (
-                  {remainingChildren.toLocaleString()} remaining)
-                </button>
-                <button
-                  type="button"
-                  className={styles.toolBtn}
-                  onClick={() => setChildLimit(count)}
-                >
-                  Show all
-                </button>
-              </div>
+              <MoreChildren
+                nodeKey={nodeKey}
+                remaining={remainingChildren}
+                onMore={() => store.setChunk(path, Math.min(count, childLimit + CHILDREN_CHUNK_SIZE))}
+                onAll={() => store.setChunk(path, count)}
+              />
             )}
           </div>
         )}
@@ -2211,6 +2222,148 @@ const JsonNode = memo(function JsonNode({
   );
 });
 
+function MoreChildren({
+  nodeKey, remaining, onMore, onAll,
+}: {
+  nodeKey: string;
+  remaining: number;
+  onMore: () => void;
+  onAll: () => void;
+}): ReactNode {
+  return (
+    <div role="group" aria-label={`More ${nodeKey} entries`} className={styles.moreChildren}>
+      <button type="button" className={styles.toolBtn} onClick={onMore}>
+        Show {Math.min(CHILDREN_CHUNK_SIZE, remaining)} more ({remaining.toLocaleString()} remaining)
+      </button>
+      <button type="button" className={styles.toolBtn} onClick={onAll}>Show all</button>
+    </div>
+  );
+}
+
+type FlatRow =
+  | { kind: 'node'; key: string; node: NodeAddress }
+  | { kind: 'omitted'; key: string; depth: number; isArray: boolean; count: number; path: string }
+  | { kind: 'context'; key: string; depth: number; segment: Extract<JsonTreeRenderSegment, { type: 'context' }> }
+  | { kind: 'more'; key: string; depth: number; node: NodeAddress; remaining: number; count: number; limit: number };
+
+const WINDOW_THRESHOLD = 250;
+
+function flattenVisibleRows(
+  root: readonly JsonTreeRenderSegment[],
+  config: TreeLayoutConfig,
+  store: TreeRowActions['store'],
+  reveal: ReadonlyMap<string, string>,
+): FlatRow[] {
+  const rows: FlatRow[] = [];
+  const visit = (
+    segments: readonly JsonTreeRenderSegment[],
+    parent?: NodeAddress,
+    isArray = false,
+    preserveSubtree = false,
+  ): void => {
+    const parentPath = parent?.path ?? '';
+    const depth = parent ? parent.depth + 1 : 0;
+    segments.forEach((segment, index) => {
+      if (segment.type === 'omitted') {
+        rows.push({ kind: 'omitted', key: `omitted:${parentPath}:${index}:${segment.jumpPath}`,
+          depth, isArray, count: segment.hiddenCount, path: segment.jumpPath });
+        return;
+      }
+      if (segment.type === 'context') {
+        rows.push({ kind: 'context', key: `context:${parentPath}`, depth, segment });
+        return;
+      }
+      const [nodeKey, value] = segment.entry;
+      const path = treeChildPath(parentPath, nodeKey, isArray);
+      const node: NodeAddress = {
+        nodeKey, parentKey: parent?.nodeKey, path, value, depth,
+        ancestorMatched: preserveSubtree || segment.isContextSibling,
+        isArrayItem: isArray, isContextSibling: segment.isContextSibling,
+      };
+      rows.push({ kind: 'node', key: `node:${path}`, node });
+      if (!isTreeContainer(value)) return;
+      const layout = readContainerLayout(
+        node, config, store.expansion.read(path), store.chunks.read(path), reveal.get(path), true,
+      );
+      if (!layout?.renderSegments?.length) return;
+      visit(layout.renderSegments, node, layout.isArray, layout.preserveSubtree);
+      if (layout.chunkChildren && layout.remainingChildren > 0) {
+        rows.push({ kind: 'more', key: `more:${path}`, depth: depth + 1, node,
+          remaining: layout.remainingChildren, count: layout.count, limit: layout.childLimit });
+      }
+    });
+  };
+  visit(root);
+  return rows;
+}
+
+function estimateJsonRow(key: string): number {
+  return key.startsWith('node:') ? 24 : 34;
+}
+
+function WindowedJsonRows({
+  rows, config, actions, measurements, initialScrollTop, scrollPath, onPathScrolled,
+}: {
+  rows: readonly FlatRow[];
+  config: TreeLayoutConfig;
+  actions: TreeRowActions;
+  measurements: RowMeasurements;
+  initialScrollTop?: number;
+  scrollPath: string | null;
+  onPathScrolled: (path: string) => void;
+}): ReactNode {
+  const keys = useMemo(() => rows.map((row) => row.key), [rows]);
+  const windowed = useWindowedRows(keys, measurements, estimateJsonRow, initialScrollTop);
+  const targetIndex = scrollPath === null ? -1 : keys.indexOf(`node:${scrollPath}`);
+  const centered = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (targetIndex < 0) {
+      centered.current = null;
+      return;
+    }
+    if (centered.current === scrollPath) return;
+    centered.current = scrollPath;
+    windowed.scrollToRow(targetIndex);
+    if (scrollPath !== null) onPathScrolled(scrollPath);
+  }, [onPathScrolled, scrollPath, targetIndex, windowed.scrollToRow]);
+
+  return (
+    <div ref={windowed.listRef} className={styles.windowedRows}>
+      <div aria-hidden="true" style={{ height: windowed.before }} />
+      {rows.slice(windowed.start, windowed.end).map((row) => {
+        const depth = row.kind === 'node' ? row.node.depth : row.depth;
+        const indentation = { '--json-depth': depth } as CSSProperties;
+        let content: ReactNode;
+        switch (row.kind) {
+          case 'node':
+            content = <JsonNode {...row.node} config={config} actions={actions} flat />;
+            break;
+          case 'omitted':
+            content = <FilterContextLimit hiddenCount={row.count} isArray={row.isArray}
+              jumpPath={row.path} onViewInFind={actions.onViewInFind} />;
+            break;
+          case 'context':
+            content = <UnchangedContextControl {...row.segment}
+              onClick={() => actions.onToggleContextPath(row.segment.path)} />;
+            break;
+          case 'more': {
+            const { node, count, limit } = row;
+            content = <MoreChildren nodeKey={node.nodeKey} remaining={row.remaining}
+              onMore={() => actions.store.setChunk(node.path, Math.min(count, limit + CHILDREN_CHUNK_SIZE))}
+              onAll={() => actions.store.setChunk(node.path, count)} />;
+            break;
+          }
+        }
+        return (
+          <div className={styles.flatRow} key={row.key} data-window-row={row.key}
+            ref={windowed.observeRow} style={indentation}>{content}</div>
+        );
+      })}
+      <div aria-hidden="true" style={{ height: windowed.after }} />
+    </div>
+  );
+}
+
 const FILTER_PERSIST_DEBOUNCE_MS = 200;
 const COMPACT_TOOLBAR_QUERY = '(max-width: 700px)';
 
@@ -2264,27 +2417,35 @@ export const JsonTree = memo(function JsonTree({
   embedded = false,
   hideSearch = false,
   toolbarLeading,
+  session,
+  jumpToPath,
+  initialScrollTop,
+  onJumpComplete,
 }: JsonTreeProps): ReactNode {
   const [filter, setFilter] = useState(initialFilter ?? '');
-  const [searchMode, setSearchMode] = useState<'filter' | 'find'>('filter');
-  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  const localSession = useMemo(createJsonTreeSession, []);
+  const treeSession = session ?? localSession;
+  const [jumpedPath, setJumpedPath] = useState<string | null>(treeSession.jumpedPath);
+  const [searchMode, setSearchMode] = useState(treeSession.searchMode);
+  const [activeMatchIndex, setActiveMatchIndex] = useState(treeSession.activeMatchIndex);
+  useLayoutEffect(() => {
+    treeSession.searchMode = searchMode;
+    treeSession.activeMatchIndex = activeMatchIndex;
+    treeSession.jumpedPath = jumpedPath;
+  }, [activeMatchIndex, jumpedPath, searchMode, treeSession]);
   const [fullMode, setFullMode] = useState(initialExpandMode === 'expand');
   const [revealedContextPaths, setRevealedContextPaths] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const [selectedActionPath, setSelectedActionPath] = useState<string | null>(null);
-  const [expandGeneration, setExpandGeneration] = useState<{
-    mode: JsonExpandMode;
-    seq: number;
-  }>(() => ({ mode: initialExpandMode ?? 'default', seq: 0 }));
+  const [expandMode, setExpandMode] = useState<JsonExpandMode>(initialExpandMode ?? 'default');
   const [lightbox, setLightbox] = useState<{ url: string; path: string } | null>(null);
   const compactToolbar = useCompactToolbar();
   const treeRef = useRef<HTMLDivElement>(null);
-  const expansionStore = useMemo(() => createExpansionStore(initialExpanded ?? {}), []);
-  const seedExpandedPaths = useMemo(
-    () => Object.keys(initialExpanded ?? {}),
-    [],
-  );
+  const store = useMemo(() => createTreeStore(initialExpanded ?? {}, treeSession.childLimits), [treeSession]);
+  const structureRevision = useSyncExternalStore(store.subscribe, store.revision, store.revision);
+  // The keyed tree seeds its chunk limits from the entry's saved paths on mount.
+  const [restoredPaths] = useState(() => indexExpandedPaths(initialExpanded));
   const diffTree = useMemo(() => {
     if (diffBefore === undefined) return null;
     const beforeRecord =
@@ -2372,11 +2533,14 @@ export const JsonTree = memo(function JsonTree({
     pendingFilterPersistRef.current = null;
     clearPersistTimer();
     setFilter(incoming);
+    setActiveMatchIndex(0);
   }, [clearPersistTimer, initialFilter]);
 
   const handleFilterChange = useCallback(
     (next: string) => {
       setFilter(next);
+      setJumpedPath(null);
+      setActiveMatchIndex(0);
       scheduleFilterPersist(next);
     },
     [scheduleFilterPersist],
@@ -2384,10 +2548,11 @@ export const JsonTree = memo(function JsonTree({
 
   const handleTogglePath = useCallback(
     (targetPath: string, nextOpen: boolean) => {
-      const next = expansionStore.set(targetPath, nextOpen);
+      setJumpedPath(null);
+      const next = store.set(targetPath, nextOpen);
       onExpandedChangeRef.current?.(next);
     },
-    [expansionStore],
+    [store],
   );
 
   const handleRowClick = useCallback(
@@ -2437,12 +2602,13 @@ export const JsonTree = memo(function JsonTree({
 
   const resetExpansion = useCallback(
     (mode: JsonExpandMode): void => {
-      const next = expansionStore.reset();
+      setJumpedPath(null);
+    const next = store.reset();
       onExpandedChangeRef.current?.(next);
       onExpandModeChangeRef.current?.(mode);
-      setExpandGeneration((prev) => ({ mode, seq: prev.seq + 1 }));
+      setExpandMode(mode);
     },
-    [expansionStore],
+    [store],
   );
 
   const toggleContextPath = useCallback((path: string): void => {
@@ -2502,32 +2668,30 @@ export const JsonTree = memo(function JsonTree({
       ? 0
       : Math.min(activeMatchIndex, findMatches.length - 1);
   const activeMatchPath = findMatches[clampedActiveMatchIndex]?.path ?? null;
-  const expandedByFind = useMemo(() => {
-    const paths = new Set<string>();
-    const visibleMatches = findMatches.slice(0, 200);
-    const activeMatch = findMatches[clampedActiveMatchIndex];
-    if (activeMatch && !visibleMatches.includes(activeMatch)) {
-      visibleMatches.push(activeMatch);
+  const pendingJump = jumpToPath ?? jumpedPath;
+  const jumpParents = useMemo(
+    () => pendingJump ? findJsonPath(viewData, pendingJump) : null,
+    [pendingJump, viewData],
+  );
+  const jumpPath = jumpParents ? pendingJump : null;
+  const scrollPath = jumpPath ?? activeMatchPath;
+  const match = findMatches[clampedActiveMatchIndex];
+  const parentPaths = jumpParents ?? match?.ancestorPaths;
+  const reveal = useMemo(() => {
+    const children = new Map<string, string>();
+    if (scrollPath !== null && parentPaths) {
+      children.set('', parentPaths[0] ?? scrollPath);
+      parentPaths.forEach((path, index) => children.set(path, parentPaths[index + 1] ?? scrollPath));
     }
-    visibleMatches.forEach((match) => {
-      match.ancestorPaths.forEach((path) => paths.add(path));
-      paths.add(match.path);
-    });
-    return paths;
-  }, [clampedActiveMatchIndex, findMatches]);
+    return children;
+  }, [parentPaths, scrollPath]);
+  useLayoutEffect(() => {
+    store.setReveal(reveal);
+    store.setActive(scrollPath);
+  }, [reveal, scrollPath, store]);
 
-  useEffect(() => {
-    setActiveMatchIndex(0);
-  }, [deferredFilterLower, viewData]);
-
-  useEffect(() => {
-    if (searchMode !== 'find' || activeMatchPath === null) return;
-    const activeRow = Array.from(
-      treeRef.current?.querySelectorAll<HTMLElement>('[data-json-path]') ?? [],
-    ).find((row) => row.dataset.jsonPath === activeMatchPath);
-    activeRow?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
-  }, [activeMatchPath, searchMode]);
-
+  const revealedRoot = diffMode ? reveal.get('') : undefined;
+  const jumpVisible = jumpPath !== null;
   const rootSegments = useMemo<JsonTreeRenderSegment[]>(() => {
     const allEntries = Object.entries(viewData);
     const rootContextShown = fullMode || revealedContextPaths.has('');
@@ -2535,9 +2699,10 @@ export const JsonTree = memo(function JsonTree({
       ([key]) =>
         !diffMode ||
         rootContextShown ||
+        key === revealedRoot ||
         (diffNodes?.get(key)?.hasChanges ?? false),
     );
-    if (searchMode !== 'filter' || !deferredFilterLower) {
+    if (searchMode !== 'filter' || !deferredFilterLower || jumpVisible) {
       const segments: JsonTreeRenderSegment[] = entries.map((entry) => ({
         type: 'child',
         entry,
@@ -2606,6 +2771,8 @@ export const JsonTree = memo(function JsonTree({
     filterCache,
     fullMode,
     revealedContextPaths,
+    revealedRoot,
+    jumpVisible,
     resolvedRefs,
     searchMode,
     viewData,
@@ -2619,7 +2786,7 @@ export const JsonTree = memo(function JsonTree({
     [diffNodes],
   );
   const expandedAll =
-    fullMode && expandGeneration.mode === 'expand';
+    fullMode && expandMode === 'expand';
   const totalDiffChanges = diffTree
     ? diffTree.stats.added + diffTree.stats.changed + diffTree.stats.removed
     : 0;
@@ -2634,6 +2801,7 @@ export const JsonTree = memo(function JsonTree({
   const stepMatch = useCallback(
     (direction: -1 | 1) => {
       if (findMatches.length === 0) return;
+      setJumpedPath(null);
       setActiveMatchIndex(
         (clampedActiveMatchIndex + direction + findMatches.length) % findMatches.length,
       );
@@ -2654,7 +2822,7 @@ export const JsonTree = memo(function JsonTree({
     if (
       searchMode === 'find' &&
       findMatches.length > 0 &&
-      (event.key === 'Enter' || event.key === 'Tab')
+      event.key === 'Enter'
     ) {
       event.preventDefault();
       stepMatch(event.shiftKey ? -1 : 1);
@@ -2693,6 +2861,51 @@ export const JsonTree = memo(function JsonTree({
     link.click();
     URL.revokeObjectURL(url);
   };
+
+  const layoutFilter = jumpVisible ? '' : deferredFilterLower;
+  const config = useMemo<TreeLayoutConfig>(() => ({
+    filterLower: layoutFilter, searchMode, expandMode, filterCache, diffMode,
+    fullMode, diffNodes, revealedContextPaths, restoredPaths, resolvedRefs,
+  }), [layoutFilter, searchMode, expandMode, filterCache, diffMode, fullMode,
+    diffNodes, revealedContextPaths, restoredPaths, resolvedRefs]);
+  const actions = useMemo<TreeRowActions>(() => ({
+    store, onTogglePath: handleTogglePath, onToggleContextPath: toggleContextPath,
+    selectedActionPath, onRowClick: handleRowClick, onDismissRowActions: dismissRowActions,
+    onNavigateRef: handleNavigateRef, onCopy: handleCopy, onOpenLightbox: handleOpenLightbox,
+    imageScaling, onViewInFind: handleViewInFind,
+  }), [store, handleTogglePath, toggleContextPath, selectedActionPath, handleRowClick,
+    dismissRowActions, handleNavigateRef, handleCopy, handleOpenLightbox, imageScaling, handleViewInFind]);
+  const rows = useMemo(
+    () => {
+      // Container toggles and chunk changes both invalidate the visible structure.
+      return flattenVisibleRows(rootSegments, config, store, reveal);
+    },
+    [config, reveal, rootSegments, store, structureRevision],
+  );
+  const windowed = rows.length > WINDOW_THRESHOLD;
+  const lastScrollPath = useRef(initialScrollTop && !jumpToPath ? scrollPath : null);
+  const [scrollTarget, setScrollTarget] = useState<string | null>(null);
+  const handlePathScrolled = useCallback((path: string) => {
+    if (jumpToPath !== path) return;
+    setJumpedPath(path);
+    onJumpComplete?.(path);
+  }, [jumpToPath, onJumpComplete]);
+  useLayoutEffect(() => {
+    if (lastScrollPath.current === scrollPath) return;
+    lastScrollPath.current = scrollPath;
+    setScrollTarget(scrollPath);
+  }, [scrollPath]);
+
+  useLayoutEffect(() => {
+    if (!scrollTarget || windowed) return;
+    const scroller = treeRef.current;
+    const row = Array.from(
+      scroller?.querySelectorAll<HTMLElement>('[data-json-row-path]') ?? [],
+    ).find((element) => element.dataset.jsonRowPath === scrollTarget);
+    if (!row) return;
+    row.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    handlePathScrolled(scrollTarget);
+  }, [handlePathScrolled, scrollTarget, windowed]);
 
   const searchPlaceholder = compactToolbar
     ? SEARCH_PLACEHOLDERS[searchMode].compact
@@ -2794,7 +3007,9 @@ export const JsonTree = memo(function JsonTree({
           </div>
         </div>
       ) : (
-        <div className={styles.toolbar}>
+        <div className={`${styles.toolbar} ${
+          searchMode === 'find' && deferredFilterLower ? styles.findToolbar : ''
+        }`}>
           {toolbarLeading}
           {!hideSearch ? (
             <>
@@ -2836,7 +3051,7 @@ export const JsonTree = memo(function JsonTree({
                     className={styles.findStepBtn}
                     onClick={() => stepMatch(-1)}
                     disabled={findMatches.length === 0}
-                    title="Previous match (Shift+Enter / Shift+Tab)"
+                    title="Previous match (Shift+Enter)"
                     aria-label="Previous match"
                   >
                     <ArrowUpIcon size={14} />
@@ -2851,7 +3066,7 @@ export const JsonTree = memo(function JsonTree({
                     className={styles.findStepBtn}
                     onClick={() => stepMatch(1)}
                     disabled={findMatches.length === 0}
-                    title="Next match (Enter / Tab)"
+                    title="Next match (Enter)"
                     aria-label="Next match"
                   >
                     <ArrowDownIcon size={14} />
@@ -2890,13 +3105,18 @@ export const JsonTree = memo(function JsonTree({
         role="tree"
         aria-label="Definition JSON"
       >
-        {searchMode === 'filter' && deferredFilterLower && rootVisibleCount === 0 ? (
+        {searchMode === 'filter' && layoutFilter && rootVisibleCount === 0 ? (
           <div className={styles.empty}>No fields match &quot;{filter}&quot;.</div>
         ) : rootVisibleCount === 0 &&
           !rootSegments.some((segment) => segment.type === 'context') ? (
           <div className={styles.empty}>
             {diffMode ? 'No changes to show.' : 'No fields in this snapshot.'}
           </div>
+        ) : windowed ? (
+          <WindowedJsonRows rows={rows} config={config} actions={actions}
+            measurements={treeSession.measurements}
+            initialScrollTop={initialScrollTop} scrollPath={scrollTarget}
+            onPathScrolled={handlePathScrolled} />
         ) : (
           rootSegments.map((segment, segmentIndex) => {
             if (segment.type === 'omitted') {
@@ -2929,31 +3149,10 @@ export const JsonTree = memo(function JsonTree({
                 path={key}
                 value={val}
                 depth={0}
-                filterLower={deferredFilterLower}
-                searchMode={searchMode}
                 ancestorMatched={segment.isContextSibling}
-                activeMatchPath={activeMatchPath}
-                expandedByFind={expandedByFind}
-                expandGeneration={expandGeneration}
-                filterCache={filterCache}
-                diffMode={diffMode}
-                fullMode={fullMode}
-                diffNodes={diffNodes}
-                revealedContextPaths={revealedContextPaths}
-                seedExpandedPaths={seedExpandedPaths}
-                expansionStore={expansionStore}
-                onTogglePath={handleTogglePath}
-                onToggleContextPath={toggleContextPath}
-                selectedActionPath={selectedActionPath}
-                onRowClick={handleRowClick}
-                onDismissRowActions={dismissRowActions}
-                resolvedRefs={resolvedRefs}
-                onNavigateRef={handleNavigateRef}
-                onCopy={handleCopy}
-                onOpenLightbox={handleOpenLightbox}
-                imageScaling={imageScaling}
                 isContextSibling={segment.isContextSibling}
-                onViewInFind={handleViewInFind}
+                config={config}
+                actions={actions}
               />
             );
           })

@@ -19,8 +19,10 @@ import type {
   ViewMode,
 } from '../types/manifest';
 import { hasPositiveTableScopeInQuery } from '../manifest/query';
+import { isDeepSearchActive } from '../utils/queryTokens';
 import {
   ARTIFACT_PERKS_TABLE,
+  canonicalTableName,
   getFriendlyTableName,
   getShortTableName,
 } from '../manifest/tables';
@@ -62,6 +64,9 @@ export interface ResultsPaneProps {
   hiddenUnnamedCount?: number;
   /** Entries in the active table/query scope before unnamed filtering. */
   scopeEntryCount?: number;
+  selectedTableError?: string;
+  onRetryTable?: (table: string) => void;
+  onBeforeFocusDiff?: () => void;
   /** Live DOM ref so the inspector resize handle can measure this pane. */
   paneRef?: Ref<HTMLElement>;
   /**
@@ -122,6 +127,12 @@ const DATE_SORT_OPTIONS: ReadonlyArray<{ value: SortField; label: string }> = [
   { value: 'release', label: 'Released' },
   { value: 'update', label: 'Updated' },
 ];
+
+const SORT_SECTIONS: readonly SelectSection<SortField>[] = [
+  { label: 'General', options: GENERAL_SORT_OPTIONS },
+  { label: 'Dates', options: DATE_SORT_OPTIONS },
+];
+const DEEP_SEARCH_SORT_TITLE = 'Sorting is unavailable in Deep Search.';
 
 const DEFAULT_SORT_MODES: Record<SortField, SortMode> = {
   relevance: 'relevance',
@@ -761,8 +772,11 @@ export const ResultsPane = memo(function ResultsPane({
   onLoadAll,
   loadMoreStep,
   loadingMore,
-  hiddenUnnamedCount = 0,
-  scopeEntryCount = 0,
+  hiddenUnnamedCount: hiddenUnnamedCountProp,
+  scopeEntryCount: scopeEntryCountProp,
+  selectedTableError,
+  onRetryTable,
+  onBeforeFocusDiff,
   paneRef,
   width = 0,
   maxWidth = 0,
@@ -772,11 +786,18 @@ export const ResultsPane = memo(function ResultsPane({
   const totalMatches = useExplorerStore((state) => state.totalMatches);
   const searchDurationMs = useExplorerStore((state) => state.searchDurationMs);
   const searching = useExplorerStore((state) => state.searching);
+  const appliedSearch = useExplorerStore((state) => state.appliedSearch);
+  const hiddenUnnamedCount = useExplorerStore((state) =>
+    hiddenUnnamedCountProp ?? state.hiddenUnnamedCount,
+  );
+  const scopeEntryCount = useExplorerStore((state) => scopeEntryCountProp ?? state.scopeEntryCount);
+  const hiddenUnnamedMatchCount = useExplorerStore((state) => state.hiddenUnnamedMatchCount);
+  const deepSearchCoverage = useExplorerStore((state) => state.deepSearchCoverage);
   const phase = useExplorerStore((state) => state.manifestStatus.phase);
   const manifestError = useExplorerStore((state) => state.manifestStatus.error);
   const query = useExplorerStore((state) => state.query);
-  const deepSearch = useExplorerStore((state) => state.deepSearch);
-  const setDeepSearch = useExplorerStore((state) => state.setDeepSearch);
+  const deepSearch = useExplorerStore((state) => isDeepSearchActive(state.query, state.deepSearch));
+  const disableDeepSearch = useExplorerStore((state) => state.disableDeepSearch);
   const filters = useExplorerStore((state) => state.filters);
   const tables = useExplorerStore((state) => state.tables);
   const selectedResultIndex = useExplorerStore((state) => state.selectedResultIndex);
@@ -829,7 +850,12 @@ export const ResultsPane = memo(function ResultsPane({
   const [isCoarse, setIsCoarse] = useState(() => mediaMatches(COARSE_QUERY));
   const [narrowViewChoice, setNarrowViewChoice] = useState<ViewMode | null>(null);
   const viewMode: ViewMode = isNarrowPhone ? (narrowViewChoice ?? 'list') : storedViewMode;
-  const scrollScopeKey = JSON.stringify([query, deepSearch, sortMode, viewMode, groupBy, filters]);
+  const appliedQuery = appliedSearch?.query;
+  const appliedDeepToggle = appliedSearch?.deepSearch;
+  const scrollScopeKey = useMemo(
+    () => JSON.stringify([appliedQuery, appliedDeepToggle, sortMode, viewMode, groupBy, filters]),
+    [appliedQuery, appliedDeepToggle, sortMode, viewMode, groupBy, filters],
+  );
   const [scrollTop, setScrollTop] = useState(
     () => (savedResultsScroll?.scopeKey === scrollScopeKey ? savedResultsScroll.top : 0),
   );
@@ -1004,14 +1030,16 @@ export const ResultsPane = memo(function ResultsPane({
       diffStore.openDiffTab(false);
       return;
     }
+    onBeforeFocusDiff?.();
     diffStore.openDiffTab(true);
     useExplorerStore.getState().setMobileInspectorOpen(true);
-  }, [isNarrowPhone]);
+  }, [isNarrowPhone, onBeforeFocusDiff]);
 
   const openDiffTabFromBanner = useCallback(() => {
+    onBeforeFocusDiff?.();
     useDiffBucketStore.getState().openDiffTab(true);
     useExplorerStore.getState().setMobileInspectorOpen(true);
-  }, []);
+  }, [onBeforeFocusDiff]);
 
   const addCurrentResultsToDiff = useCallback(() => {
     const bucketItems: NewDiffBucketItem[] = results.map((item) => ({
@@ -1024,6 +1052,7 @@ export const ResultsPane = memo(function ResultsPane({
     const result = useDiffBucketStore.getState().addItems(bucketItems, {
       cap: DIFF_BUCKET_BULK_CAP,
     });
+    onBeforeFocusDiff?.();
     useDiffBucketStore.getState().openDiffTab(true);
     useExplorerStore.getState().setMobileInspectorOpen(true);
     useExplorerStore.getState().pushNotice({
@@ -1036,7 +1065,7 @@ export const ResultsPane = memo(function ResultsPane({
             ? `Added ${result.addedCount} of first ${DIFF_BUCKET_BULK_CAP} results to Diff bucket`
             : `Added ${result.addedCount} ${result.addedCount === 1 ? 'result' : 'results'} to Diff bucket`,
     });
-  }, [results]);
+  }, [onBeforeFocusDiff, results]);
 
   const addAllDiffCount = Math.min(results.length, DIFF_BUCKET_BULK_CAP);
   const allLoadedInDiff = useMemo(() => {
@@ -1090,15 +1119,30 @@ export const ResultsPane = memo(function ResultsPane({
   const advancedFilterCount = countAdvancedFilters(filters);
   const hasTableFilter = filters.table !== 'all' && filters.table.length > 0;
   const selectedTableStatus = hasTableFilter
-    ? tables.find((table) => table.name === filters.table)
+    ? tables.find((table) => table.name === filters.table) ??
+      tables.find((table) => canonicalTableName(table.name) === filters.table)
     : undefined;
   const emptySelectedTable =
     hasTableFilter && selectedTableStatus?.loaded === true && selectedTableStatus.count === 0;
   const hiddenUnnamed = Math.max(0, Math.floor(hiddenUnnamedCount));
   const scopedEntryCount = Math.max(0, Math.floor(scopeEntryCount));
   const allScopeEntriesHidden = scopedEntryCount > 0 && hiddenUnnamed >= scopedEntryCount;
-  const hiddenUnnamedText = `${formatCount(hiddenUnnamed)} unnamed ${
-    hiddenUnnamed === 1 ? 'definition in this scope is' : 'definitions in this scope are'
+  const completedQuery = appliedQuery ?? query;
+  const hasDraftTableScope = useMemo(() => hasPositiveTableScopeInQuery(query), [query]);
+  const hasCompletedTableScope = useMemo(
+    () => hasPositiveTableScopeInQuery(completedQuery),
+    [completedQuery],
+  );
+  const unnamedMatches = hiddenUnnamedMatchCount ?? 0;
+  const showHiddenUnnamed = allScopeEntriesHidden ||
+    (completedQuery.trim().length === 0 && hiddenUnnamed > 0) || unnamedMatches > 0;
+  const showQueryUnnamedMatches =
+    !allScopeEntriesHidden && completedQuery.trim().length > 0 && unnamedMatches > 0;
+  const hiddenCount = showQueryUnnamedMatches ? unnamedMatches : hiddenUnnamed;
+  const hiddenUnnamedText = `${formatCount(hiddenCount)} unnamed ${
+    showQueryUnnamedMatches
+      ? hiddenCount === 1 ? 'definition matches this query and is' : 'definitions match this query and are'
+      : hiddenCount === 1 ? 'definition in this scope is' : 'definitions in this scope are'
   } hidden.`;
   const activeTableLabel = hasTableFilter
     ? filters.table === ARTIFACT_PERKS_TABLE
@@ -1110,9 +1154,12 @@ export const ResultsPane = memo(function ResultsPane({
   const hasResults = results.length > 0;
   const hasMoreResults = hasResults && results.length < totalMatches;
   const remaining = Math.max(0, totalMatches - results.length);
-  const groupingActive = groupBy === 'table' && resultGroups.length > 0 && !deepSearch;
+  const appliedDeepSearch = appliedSearch
+    ? isDeepSearchActive(appliedSearch.query, appliedSearch.deepSearch)
+    : deepSearch;
+  const groupingActive = groupBy === 'table' && resultGroups.length > 0 && !appliedDeepSearch;
   const groupingBlocked =
-    hasTableFilter || hasPositiveTableScopeInQuery(query) || deepSearch;
+    hasTableFilter || hasDraftTableScope || deepSearch;
   const showTableColumn =
     filters.table === 'all' && viewportWidth > NARROW_TABLE_BADGE_PX;
   const showInlineTable =
@@ -1123,7 +1170,7 @@ export const ResultsPane = memo(function ResultsPane({
     viewMode === 'grid' &&
     !groupingActive &&
     filters.table === 'all' &&
-    !hasPositiveTableScopeInQuery(query);
+    !hasCompletedTableScope;
 
   useEffect(() => {
     if (groupBy !== 'table' && Object.keys(collapsedResultGroups).length > 0) {
@@ -1132,12 +1179,17 @@ export const ResultsPane = memo(function ResultsPane({
   }, [clearCollapsedResultGroups, collapsedResultGroups, groupBy]);
 
   const showError = phase === 'error' && !hasResults;
+  const tableUnloaded = selectedTableStatus?.loaded === false &&
+    (!hasResults || appliedSearch?.table !== filters.table);
+  const showTableError = tableUnloaded && !selectedTableStatus.loading && selectedTableError;
   const isBooting = phase === 'idle' || phase === 'fetching-index' || phase === 'loading-core';
-  const showBootSkeleton = !showError && !hasResults && (isBooting || searching);
+  const showBootSkeleton = !showError && !showTableError &&
+    (tableUnloaded || (!hasResults && (isBooting || searching)));
   const showEmpty = !showError && !showBootSkeleton && !hasResults;
 
-  const bootStatus =
-    phase === 'fetching-index'
+  const bootStatus = tableUnloaded
+    ? `Loading ${activeTableLabel}…`
+    : phase === 'fetching-index'
       ? 'Fetching Destiny 2 manifest index…'
       : phase === 'loading-core'
         ? 'Indexing core definitions…'
@@ -1154,56 +1206,36 @@ export const ResultsPane = memo(function ResultsPane({
   const showHeaderChips =
     hasActiveFilters && !(viewportWidth > 0 && viewportWidth < 360);
 
-  const baseSummaryText =
-    searching && !hasResults
-      ? deepSearch
-        ? 'Scanning JSON…'
-        : 'Searching…'
-      : hasActiveFilters
-        ? `${formatCount(totalMatches)} matches · ${formatDuration(searchDurationMs)}`
-        : `${formatCount(totalMatches)} results`;
-  const compactBaseSummaryText =
-    searching && !hasResults
-      ? deepSearch
-        ? 'Scanning JSON…'
-        : 'Searching…'
-      : hasActiveFilters
-        ? `${formatCount(totalMatches)} matches`
-        : `${formatCount(totalMatches)} results`;
+  const coverageText = deepSearch && appliedDeepSearch && appliedSearch?.table === filters.table &&
+    deepSearchCoverage && deepSearchCoverage.totalTables > 0
+    ? `${formatCount(deepSearchCoverage.scannedTables)}/${formatCount(deepSearchCoverage.totalTables)} tables`
+    : '';
+  const coverageNote = coverageText && deepSearchCoverage?.usedLiteFallback
+    ? `${coverageText} · Inventory Lite`
+    : coverageText;
+  const pendingSummary = searching
+    ? deepSearch
+      ? coverageText ? `Scanning JSON… · ${coverageText}` : 'Scanning JSON…'
+      : 'Searching…'
+    : '';
+  const baseSummaryText = hasActiveFilters
+    ? `${formatCount(totalMatches)} matches · ${formatDuration(searchDurationMs)}`
+    : `${formatCount(totalMatches)} results`;
+  const compactBaseSummaryText = `${formatCount(totalMatches)} ${hasActiveFilters ? 'matches' : 'results'}`;
   const dateStatusNote =
-    isDateSort(sortMode) && entryDatesStatus === 'loading'
+    !deepSearch && isDateSort(sortMode) && entryDatesStatus === 'loading'
       ? 'Loading dates…'
-      : isDateSort(sortMode) && entryDatesStatus === 'unavailable'
+      : !deepSearch && isDateSort(sortMode) && entryDatesStatus === 'unavailable'
         ? 'Dates unavailable'
         : '';
-  const summaryText = dateStatusNote
-    ? `${baseSummaryText} · ${dateStatusNote}`
-    : baseSummaryText;
+  const summaryText = pendingSummary ||
+    [baseSummaryText, dateStatusNote, coverageNote].filter(Boolean).join(' · ');
 
   // Keep the header on one crisp row: omit the timing suffix (shown beside the
   // search bar on wide screens) and fall back to the tabular count when tight.
-  const headerSummaryText =
-    compactHeaderSummary && !(searching && !hasResults)
-      ? dateStatusNote
-        ? `${formatCount(totalMatches)} · ${dateStatusNote}`
-        : formatCount(totalMatches)
-      : dateStatusNote
-        ? `${compactBaseSummaryText} · ${dateStatusNote}`
-        : compactBaseSummaryText;
-
-  const sortSections = useMemo<readonly SelectSection<SortField>[]>(
-    () => [
-      { label: 'General', options: GENERAL_SORT_OPTIONS },
-      {
-        label: 'Dates',
-        options: DATE_SORT_OPTIONS.map((option) => ({
-          ...option,
-          disabled: deepSearch,
-        })),
-      },
-    ],
-    [deepSearch],
-  );
+  const headerSummaryText = pendingSummary ||
+    [compactHeaderSummary ? formatCount(totalMatches) : compactBaseSummaryText, dateStatusNote]
+      .filter(Boolean).join(' · ');
   const handleSortFieldChange = useCallback(
     (field: SortField) => {
       if (field !== sortFieldForMode(sortMode)) {
@@ -1928,14 +1960,14 @@ export const ResultsPane = memo(function ResultsPane({
         <div
           className={joinClasses(
             styles.headerInfo,
-            isNarrowPhone && hasTableFilter ? styles.headerInfoWithTable : '',
+            isNarrowPhone && hasTableFilter && !searching ? styles.headerInfoWithTable : '',
           )}
         >
-          <span className={styles.summary} title={summaryText}>
+          <span className={styles.summary} title={summaryText} aria-live="polite">
             {headerSummaryText}
           </span>
 
-          {isNarrowPhone && hasTableFilter ? (
+          {isNarrowPhone && hasTableFilter && !searching ? (
             <span className={styles.tableChip}>
               <span className={styles.tableChipLabel} title={activeTableLabel}>
                 {activeTableLabel}
@@ -1963,7 +1995,7 @@ export const ResultsPane = memo(function ResultsPane({
                     className={styles.chipClear}
                     aria-label="Disable deep search"
                     title="Disable deep search"
-                    onClick={() => setDeepSearch(false)}
+                    onClick={disableDeepSearch}
                     onKeyDown={stopActivationKeys}
                   >
                     <CloseIcon size={10} />
@@ -2016,7 +2048,8 @@ export const ResultsPane = memo(function ResultsPane({
                     type="button"
                     className={styles.chipClear}
                     aria-label="Clear all filters"
-                    title="Clear all filters"
+                    title={deepSearch ? 'Filters are unavailable in Deep Search.' : 'Clear all filters'}
+                    disabled={deepSearch}
                     onClick={resetFilters}
                     onKeyDown={stopActivationKeys}
                   >
@@ -2078,9 +2111,10 @@ export const ResultsPane = memo(function ResultsPane({
             <Select
               className={styles.sort}
               value={sortFieldForMode(sortMode)}
-              sections={sortSections}
+              sections={SORT_SECTIONS}
               aria-label="Sort results"
-              title="Sort results"
+              title={deepSearch ? DEEP_SEARCH_SORT_TITLE : 'Sort results'}
+              disabled={deepSearch}
               align="end"
               minPopupWidth={176}
               onChange={handleSortFieldChange}
@@ -2091,7 +2125,8 @@ export const ResultsPane = memo(function ResultsPane({
                 type="button"
                 className={styles.sortDirBtn}
                 aria-label={sortOrderLabel(sortMode)}
-                title={sortOrderLabel(sortMode)}
+                title={deepSearch ? DEEP_SEARCH_SORT_TITLE : sortOrderLabel(sortMode)}
+                disabled={deepSearch}
                 onClick={handleSortDirectionToggle}
                 onKeyDown={stopActivationKeys}
               >
@@ -2294,6 +2329,22 @@ export const ResultsPane = memo(function ResultsPane({
                 </button>
               </div>
             </div>
+          ) : showTableError ? (
+            <div className={styles.stateBlock} role="alert">
+              <p className={styles.stateTitle}>Couldn't load {activeTableLabel}.</p>
+              <p className={styles.stateText}>{selectedTableError}</p>
+              {onRetryTable ? (
+                <div className={styles.stateActions}>
+                  <button
+                    type="button"
+                    className={styles.primaryBtn}
+                    onClick={() => onRetryTable(filters.table)}
+                  >
+                    Retry
+                  </button>
+                </div>
+              ) : null}
+            </div>
           ) : showEmpty ? (
             <div className={styles.stateBlock} role="status">
               {emptySelectedTable ? (
@@ -2313,7 +2364,7 @@ export const ResultsPane = memo(function ResultsPane({
                     </button>
                   </div>
                 </>
-              ) : hiddenUnnamed > 0 ? (
+              ) : showHiddenUnnamed ? (
                 <>
                   <p className={styles.stateTitle}>
                     {allScopeEntriesHidden
@@ -2332,7 +2383,7 @@ export const ResultsPane = memo(function ResultsPane({
                     </button>
                   </div>
                 </>
-              ) : trimmedQuery.length > 0 ? (
+              ) : completedQuery.trim().length > 0 ? (
                 <>
                   <p className={styles.stateTitle}>No definitions match this query.</p>
                   <p className={styles.stateText}>

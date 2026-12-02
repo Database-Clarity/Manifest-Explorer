@@ -9,6 +9,7 @@ import {
   useState,
   type MouseEvent,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import type {
   ClarityDescriptionEntry,
@@ -552,12 +553,14 @@ interface SocketsSectionProps {
   categories: OverviewSocketCategory[];
   socketEntries: unknown[];
   onNavigate: NavigateRef;
+  headingRef: RefObject<HTMLHeadingElement | null>;
 }
 
 const SocketsSection = memo(function SocketsSection({
   categories,
   socketEntries,
   onNavigate,
+  headingRef,
 }: SocketsSectionProps): ReactNode {
   const [overrides, setOverrides] = useState<Record<number, boolean>>({});
   const [socketOverrides, setSocketOverrides] = useState<Record<string, boolean>>({});
@@ -581,7 +584,7 @@ const SocketsSection = memo(function SocketsSection({
   return (
     <section className={styles.section}>
       <div className={styles.sectionHead}>
-        <h3 className={styles.sectionTitle}>Sockets</h3>
+        <h3 ref={headingRef} className={styles.sectionTitle} tabIndex={-1}>Sockets</h3>
         <div className={styles.sectionActions}>
           <button type="button" className={styles.smallBtn} onClick={() => setAll(true)}>
             Expand all
@@ -925,9 +928,20 @@ export const OverviewTab = memo(function OverviewTab({
     const rawEntries = (sockets as Record<string, unknown>).socketEntries;
     return Array.isArray(rawEntries) ? rawEntries : [];
   }, [detail.data.sockets]);
+  const socketsHeading = useRef<HTMLHeadingElement>(null);
 
   return (
     <div className={styles.scrollBody} data-inspector-scroll="true">
+      {socketCategories.length > 0 && (
+        <div className={styles.overviewQuickLinks}>
+          <button type="button" className={styles.smallBtn} onClick={() => {
+            socketsHeading.current?.focus({ preventScroll: true });
+            socketsHeading.current?.scrollIntoView({ block: 'start', behavior: 'instant' });
+          }}>
+            Sockets <ChevronDownIcon size={13} />
+          </button>
+        </div>
+      )}
       {detail.isLite && (
         <div className={styles.noticeBanner}>
           <span>
@@ -1154,6 +1168,7 @@ export const OverviewTab = memo(function OverviewTab({
           key={`sockets:${detail.table}:${detail.hash}`}
           categories={socketCategories}
           socketEntries={socketEntries}
+          headingRef={socketsHeading}
           onNavigate={handleNavigateRef}
         />
       )}

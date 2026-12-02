@@ -281,6 +281,37 @@
   flex-direction: column;
 }
 
+.windowedRows {
+  overflow-anchor: none;
+}
+
+.flatRow {
+  --json-indent: calc(1.4375rem + 1px);
+  --json-guide: 0.4375rem;
+  box-sizing: border-box;
+  padding-inline-start: calc(var(--json-depth) * var(--json-indent));
+  background-image: repeating-linear-gradient(
+    to right,
+    transparent 0 var(--json-guide),
+    var(--hair) var(--json-guide) calc(var(--json-guide) + 1px),
+    transparent calc(var(--json-guide) + 1px) var(--json-indent)
+  );
+  background-size: calc(var(--json-depth) * var(--json-indent)) 100%;
+  background-repeat: no-repeat;
+
+  @include theme.mobile {
+    --json-indent: calc(0.9375rem + 1px);
+    --json-guide: 0.3125rem;
+  }
+}
+
+.moreChildren {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.375rem 0.25rem;
+}
+
 .children {
   padding-left: 1rem;
   border-left: 1px solid var(--hair);
@@ -1021,6 +1052,29 @@
     grid-row: 1;
     width: var(--tap);
     padding: 0;
+  }
+
+  .toolbar.findToolbar {
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+
+    .filterWrap {
+      grid-column: 1 / -1;
+    }
+
+    .searchModes,
+    .treeExpandBtn,
+    .treeCollapseBtn {
+      grid-row: 2;
+    }
+
+    .searchModes {
+      grid-column: 1;
+    }
+
+    .findControls {
+      grid-column: 2;
+      justify-self: end;
+    }
   }
 
   // Phone-width layout hides the labels, matching the square touch targets

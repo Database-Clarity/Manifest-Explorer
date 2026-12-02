@@ -249,6 +249,27 @@ describe('Select', () => {
     expect(document.querySelector('[data-select-popup]')).toBeNull();
   });
 
+  it('lets Home and End edit a searchable select without changing the highlighted option', () => {
+    renderSelect({
+      value: 'stable',
+      searchable: true,
+      options: [
+        { value: 'stable', label: 'Stable build' },
+        { value: 'beta', label: 'Preview build' },
+      ],
+      onChange: vi.fn(),
+    });
+    act(() => trigger().click());
+    const input = popup().querySelector<HTMLInputElement>('[data-select-search]');
+    if (!input) throw new Error('Search field was not rendered');
+    setInputValue(input, 'build');
+    expect(dispatchKey(input, 'End').defaultPrevented).toBe(false);
+    expect(activeLabel()).toBe('Stable build');
+    expect(dispatchKey(input, 'ArrowDown').defaultPrevented).toBe(true);
+    expect(dispatchKey(input, 'Home').defaultPrevented).toBe(false);
+    expect(activeLabel()).toBe('Preview build');
+  });
+
   it('supports custom two-line options while keeping the trigger label and popup width constrained', () => {
     const options: readonly SelectOption[] = [
       {

@@ -11,14 +11,15 @@ import {
   fuzzinessLevel,
   useSettingsStore,
 } from '../stores/settings';
-import { CheckIcon, ChevronRightIcon, SearchIcon } from '../ui/Icons';
+import { CheckIcon, ChevronRightIcon, CloseIcon, SearchIcon } from '../ui/Icons';
 import { ClearSearchInput } from '../ui/ClearSearchInput';
 import { Popover } from '../ui/Popover';
 import {
   clearQueryFilterTokens,
-  countQueryFilterTokens,
-  hasQueryToken,
-  toggleQueryToken,
+  clearQueryTableTerms,
+  isDeepSearchActive,
+  readQueryTokens,
+  stripDeepSearchPrefix,
   toggleQueryTokenInGroup,
   type FilterGroupId,
 } from '../utils/queryTokens';
@@ -43,6 +44,8 @@ interface TokenOption {
   /** Item matches for this option; shown subtly inside the chip when > 0. */
   count?: number;
 }
+
+const REGULAR_SEARCH_ONLY = 'Available in regular search. Deep Search scans raw JSON.';
 
 /**
  * Curated from a live-manifest audit (Lite + Full boots): every chip here
@@ -286,8 +289,11 @@ function FiltersPopoverBody({
   const filterCatalog = useExplorerStore((state) => state.filterCatalog);
   const tables = useExplorerStore((state) => state.tables);
   const indexedEntryCount = useExplorerStore((state) => state.manifestStatus.indexedEntryCount);
-  const deepSearch = useExplorerStore((state) => state.deepSearch);
-  const toggleDeepSearch = useExplorerStore((state) => state.toggleDeepSearch);
+  const deepSearchToggle = useExplorerStore((state) => state.deepSearch);
+  const setDeepSearch = useExplorerStore((state) => state.setDeepSearch);
+  const disableDeepSearch = useExplorerStore((state) => state.disableDeepSearch);
+  const deepSearch = isDeepSearchActive(query, deepSearchToggle);
+  const queryTokens = useMemo(() => readQueryTokens(stripDeepSearchPrefix(query)), [query]);
 
   const fuzzySearch = useSettingsStore((state) => state.fuzzySearch);
   const fuzziness = useSettingsStore((state) => state.fuzziness);
@@ -312,18 +318,15 @@ function FiltersPopoverBody({
       ),
     [uniqueTables],
   );
-  const querySelectedTable = uniqueTables.find((table) =>
-    hasQueryToken(query, `table:${getShortTableName(table.name)}`),
-  );
   const selectedTableKey =
     tableFilter === 'all'
-      ? (querySelectedTable?.name ?? 'all')
+      ? 'all'
       : (uniqueTables.find(
           (table) => getShortTableName(table.name) === getShortTableName(tableFilter),
         )?.name ?? tableFilter);
   const activeTableLabel =
     tableFilter === 'all'
-      ? (querySelectedTable?.shortName ?? 'All tables')
+      ? 'All tables'
       : (uniqueTables.find(
           (table) => getShortTableName(table.name) === getShortTableName(tableFilter),
         )?.shortName ?? getFriendlyTableName(tableFilter));
@@ -336,7 +339,7 @@ function FiltersPopoverBody({
     () =>
       new Set(
         sources
-          .filter((source) => hasQueryToken(query, `source:${source.key}`))
+          .filter((source) => queryTokens.has(`source:${source.key}`))
           .map((source) => source.key),
       ),
   );
@@ -344,7 +347,7 @@ function FiltersPopoverBody({
     () =>
       new Set(
         categories
-          .filter((option) => hasQueryToken(query, categoryToken(option.label)))
+          .filter((option) => queryTokens.has(categoryToken(option.label)))
           .map((option) => String(option.value)),
       ),
   );
@@ -414,13 +417,13 @@ function FiltersPopoverBody({
     filters.includeUnnamed ||
     filters.onlyRedacted ||
     filters.unnamedMode !== 'auto' ||
-    countQueryFilterTokens(query) > 0;
+    (!deepSearch && queryTokens.count > 0);
 
   function refreshPinnedSources(): void {
     setPinnedSources(
       new Set(
         sources
-          .filter((source) => hasQueryToken(query, `source:${source.key}`))
+          .filter((source) => queryTokens.has(`source:${source.key}`))
           .map((source) => source.key),
       ),
     );
@@ -430,7 +433,7 @@ function FiltersPopoverBody({
     setPinnedCategories(
       new Set(
         categories
-          .filter((option) => hasQueryToken(query, categoryToken(option.label)))
+          .filter((option) => queryTokens.has(categoryToken(option.label)))
           .map((option) => String(option.value)),
       ),
     );
@@ -448,27 +451,12 @@ function FiltersPopoverBody({
     }
   }
 
-  function toggleTableOption(table: TableStatus): void {
-    const token = `table:${getShortTableName(table.name)}`;
-    const querySelected = hasQueryToken(query, token);
-    const stateSelected =
-      tableFilter !== 'all' &&
-      getShortTableName(table.name) === getShortTableName(tableFilter);
-
-    if (querySelected) {
-      setQuery(toggleQueryToken(query, token));
-      if (stateSelected) handleSelectTable('all');
-      return;
-    }
-    handleSelectTable(table.name);
-  }
-
   function toggleToken(token: string, groupId: FilterGroupId): void {
     setQuery(toggleQueryTokenInGroup(query, token, groupId));
   }
 
   function handleReset(): void {
-    setQuery(clearQueryFilterTokens(query));
+    if (!deepSearch) setQuery(clearQueryFilterTokens(query));
     resetFilters();
     setCategoryQuery('');
     setSourceQuery('');
@@ -483,14 +471,15 @@ function FiltersPopoverBody({
     groupId: FilterGroupId,
     onToggle?: () => void,
   ): ReactNode {
-    const selected = hasQueryToken(query, option.token);
+    const selected = queryTokens.has(option.token);
     return (
       <button
         key={option.token}
         type="button"
         className={cx(styles.chip, selected && styles.chipOn)}
         aria-pressed={selected}
-        title={option.token}
+        title={deepSearch ? REGULAR_SEARCH_ONLY : option.token}
+        disabled={deepSearch}
         onClick={() => {
           toggleToken(option.token, groupId);
           onToggle?.();
@@ -519,7 +508,7 @@ function FiltersPopoverBody({
     return (
       <section className={styles.group}>
         <h3 className={styles.groupTitle}>{title}</h3>
-        <div className={styles.chips}>
+        <div className={cx(styles.chips, groupId === 'damage' && styles.elementChips)}>
           {options.map((option) => renderTokenChip(option, groupId))}
         </div>
       </section>
@@ -531,7 +520,7 @@ function FiltersPopoverBody({
     options: readonly TokenOption[],
     groupId: FilterGroupId,
   ): ReactNode {
-    const hasSelected = options.some((option) => hasQueryToken(query, option.token));
+    const hasSelected = options.some((option) => queryTokens.has(option.token));
     const isOpen = hasSelected || collapsibleOpen[summary] === true;
 
     return (
@@ -578,11 +567,14 @@ function FiltersPopoverBody({
           <div className={styles.optionsInline} role="group" aria-label="Search options">
             <label
               className={styles.checkRow}
-              title="Include definitions without a display name (shown automatically when viewing a specific table)"
+              title={deepSearch
+                ? REGULAR_SEARCH_ONLY
+                : 'Include definitions without a display name (shown automatically when viewing a specific table)'}
             >
               <input
                 type="checkbox"
                 checked={effectiveIncludeUnnamed}
+                disabled={deepSearch}
                 onChange={(event) => {
                   const checked = event.target.checked;
                   if (checked) {
@@ -600,10 +592,14 @@ function FiltersPopoverBody({
               />
               <span>Unnamed</span>
             </label>
-            <label className={styles.checkRow} title="Fuzzy search (match typos)">
+            <label
+              className={styles.checkRow}
+              title={deepSearch ? REGULAR_SEARCH_ONLY : 'Fuzzy search (match typos)'}
+            >
               <input
                 type="checkbox"
                 checked={fuzzySearch}
+                disabled={deepSearch}
                 onChange={(event) => setFuzzySearch(event.target.checked)}
                 aria-label="Fuzzy search (match typos)"
               />
@@ -616,7 +612,7 @@ function FiltersPopoverBody({
               <input
                 type="checkbox"
                 checked={deepSearch}
-                onChange={toggleDeepSearch}
+                onChange={() => deepSearch ? disableDeepSearch() : setDeepSearch(true)}
                 aria-label="Deep Search"
               />
               <span>Deep Search</span>
@@ -624,10 +620,10 @@ function FiltersPopoverBody({
             <label
               className={styles.checkRow}
               title={
-                tableScoped
-                  ? 'Group by table is available only when searching all tables.'
-                  : deepSearch
-                    ? 'Grouping is unavailable in Deep Search.'
+                deepSearch
+                  ? REGULAR_SEARCH_ONLY
+                  : tableScoped
+                    ? 'Group by table is available only when searching all tables.'
                     : 'Group results into manifest table sections'
               }
             >
@@ -652,7 +648,8 @@ function FiltersPopoverBody({
                   onChange={(event) => setFuzziness(Number(event.target.value))}
                   aria-label="Fuzziness"
                   aria-valuetext={`${fuzzinessPercent}% · ${fuzzinessTier}`}
-                  title="Fuzziness"
+                  title={deepSearch ? REGULAR_SEARCH_ONLY : 'Fuzziness'}
+                  disabled={deepSearch}
                 />
                 <output
                   className={styles.fuzzinessReadout}
@@ -684,7 +681,49 @@ function FiltersPopoverBody({
           >
             <summary className={styles.searchableSummary}>
               <span className={styles.groupTitle}>Table</span>
-              <span className={styles.tableSelection}>· {activeTableLabel}</span>
+              <span className={styles.tableScope}>
+                <span className={styles.tableSelection} title={activeTableLabel}>
+                  {queryTokens.tableTerms.length > 0 ? 'Selected · ' : '· '}
+                  {activeTableLabel}
+                </span>
+                {tableFilter !== 'all' && (
+                  <button
+                    type="button"
+                    className={styles.clearTableScope}
+                    aria-label="Clear selected table"
+                    title="Clear selected table"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      handleSelectTable('all');
+                    }}
+                  >
+                    <CloseIcon size={10} />
+                  </button>
+                )}
+              </span>
+              {queryTokens.tableTerms.length > 0 && (
+                <span className={styles.tableScope}>
+                  <span
+                    className={styles.tableSelection}
+                    title={deepSearch ? REGULAR_SEARCH_ONLY : query}
+                  >
+                    Query · {queryTokens.tableTerms.join(', ')}
+                  </span>
+                  <button
+                    type="button"
+                    className={styles.clearTableScope}
+                    aria-label="Clear query table terms"
+                    title={deepSearch ? REGULAR_SEARCH_ONLY : 'Clear query table terms'}
+                    disabled={deepSearch}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      setQuery(clearQueryTableTerms(query));
+                    }}
+                  >
+                    <CloseIcon size={10} />
+                  </button>
+                </span>
+              )}
               <ChevronRightIcon size={11} className={styles.summaryChevron} />
             </summary>
             <div className={styles.searchableBody}>
@@ -712,7 +751,7 @@ function FiltersPopoverBody({
               <div className={styles.optionList}>
                 {filteredTableOptions.map((option) => {
                   if (option.key === 'all') {
-                    const selected = tableFilter === 'all' && querySelectedTable === undefined;
+                    const selected = tableFilter === 'all';
                     return (
                       <button
                         key="all"
@@ -734,16 +773,13 @@ function FiltersPopoverBody({
 
                   const table = option.table;
                   if (!table) return null;
-                  const selected =
-                    hasQueryToken(query, `table:${getShortTableName(table.name)}`) ||
-                    (tableFilter !== 'all' &&
-                      getShortTableName(table.name) === getShortTableName(tableFilter));
+                  const selected = selectedTableKey === table.name;
                   return (
                     <button
                       key={table.name}
                       type="button"
                       className={cx(styles.optionRow, selected && styles.categoryRowOn)}
-                      onClick={() => toggleTableOption(table)}
+                      onClick={() => handleSelectTable(table.name)}
                       aria-current={selected ? 'true' : undefined}
                       title={table.name}
                     >
@@ -862,14 +898,15 @@ function FiltersPopoverBody({
                     <div className={styles.optionList}>
                       {filteredSources.map((source) => {
                         const token = `source:${source.key}`;
-                        const selected = hasQueryToken(query, token);
+                        const selected = queryTokens.has(token);
                         return (
                           <button
                             key={source.key}
                             type="button"
                             className={cx(styles.optionRow, selected && styles.categoryRowOn)}
                             aria-pressed={selected}
-                            title={token}
+                            title={deepSearch ? REGULAR_SEARCH_ONLY : token}
+                            disabled={deepSearch}
                             onClick={() => toggleToken(token, 'source')}
                           >
                             <span className={styles.optionCheck} aria-hidden="true">
@@ -926,14 +963,15 @@ function FiltersPopoverBody({
                     <div className={styles.optionList}>
                       {filteredCategories.map((option) => {
                         const token = categoryToken(option.label);
-                        const selected = hasQueryToken(query, token);
+                        const selected = queryTokens.has(token);
                         return (
                           <button
                             key={option.value}
                             type="button"
                             className={cx(styles.optionRow, selected && styles.categoryRowOn)}
                             aria-pressed={selected}
-                            title={token}
+                            title={deepSearch ? REGULAR_SEARCH_ONLY : token}
+                            disabled={deepSearch}
                             onClick={() => toggleToken(token, 'category')}
                           >
                             <span className={styles.optionCheck} aria-hidden="true">

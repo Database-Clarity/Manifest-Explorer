@@ -1,4 +1,4 @@
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
   DefinitionRef,
   ReverseReference,
@@ -8,13 +8,16 @@ import { getFriendlyTableName, getShortTableName } from '../../manifest/tables';
 import { BungieIcon } from '../BungieIcon';
 import { Skeleton } from '../../ui/Skeleton';
 import { ClearSearchInput } from '../../ui/ClearSearchInput';
-import { ExternalLinkIcon } from '../../ui/Icons';
+import { ChevronDownIcon, ExternalLinkIcon } from '../../ui/Icons';
+import { Popover } from '../../ui/Popover';
 import { activateOnMiddleClick, preventMiddleClickAutoScroll } from '../middleClick';
+import { useWindowedRows, type RowMeasurements } from './jsonTreeFilter';
 import styles from './InspectorTabs.module.scss';
 
 /** Definitions like weapon tiers can be referenced by thousands of items. */
 const REFERENCE_CHUNK_SIZE = 80;
 const REFERENCE_FILTER_THRESHOLD = 40;
+const WINDOWED_GROUP_THRESHOLD = 120;
 
 export interface ReferencesTabProps {
   /** Stable identity of the definition; response refreshes may add tables. */
@@ -22,6 +25,7 @@ export interface ReferencesTabProps {
   response: ReverseReferenceResponse | null;
   loading: boolean;
   onNavigateRef: (ref: DefinitionRef, inNewTab?: boolean) => void;
+  onJumpToPath: (ref: DefinitionRef, path: string, inNewTab?: boolean) => void;
   onLoadPriorityTable: (table: string) => void;
 }
 
@@ -48,10 +52,21 @@ function referenceMatches(
 const ReferenceRow = memo(function ReferenceRow({
   reference,
   onNavigateRef,
+  onJumpToPath,
 }: {
   reference: ReverseReference;
   onNavigateRef: (ref: DefinitionRef, inNewTab?: boolean) => void;
+  onJumpToPath: ReferencesTabProps['onJumpToPath'];
 }): ReactNode {
+  const [pathsOpen, setPathsOpen] = useState(false);
+  const pathButton = useRef<HTMLButtonElement>(null);
+  const firstPath = useRef<HTMLButtonElement>(null);
+  const closePaths = useCallback(() => setPathsOpen(false), []);
+  useEffect(() => {
+    if (!pathsOpen) return;
+    const frame = requestAnimationFrame(() => firstPath.current?.focus({ preventScroll: true }));
+    return () => cancelAnimationFrame(frame);
+  }, [pathsOpen]);
   const refName =
     reference.sourceName ||
     `${getShortTableName(reference.sourceTable)} ${reference.sourceHash}`;
@@ -83,14 +98,20 @@ const ReferenceRow = memo(function ReferenceRow({
         <span className={styles.entityText}>
           <span className={styles.entityName}>{refName}</span>
           <span className={`${styles.entitySub} mono`}>
-            {reference.paths.slice(0, 3).join(', ')}
-            {reference.paths.length > 3
-              ? ` (+${reference.paths.length - 3} more)`
-              : ''}
+            {reference.paths[0]}
           </span>
         </span>
         <span className={styles.entityHash}>{reference.sourceHash}</span>
       </button>
+      {reference.paths.length > 0 && (
+        <button type="button" className={styles.referencePathToggle} ref={pathButton}
+          aria-expanded={pathsOpen} aria-haspopup="dialog"
+          aria-label={`Jump to field in ${refName}`}
+          onClick={() => setPathsOpen((open) => !open)}>
+          {reference.paths.length} {reference.paths.length === 1 ? 'path' : 'paths'}
+          <ChevronDownIcon size={12} />
+        </button>
+      )}
       <button
         type="button"
         className={styles.openInNewTabBtn}
@@ -104,15 +125,60 @@ const ReferenceRow = memo(function ReferenceRow({
       >
         <ExternalLinkIcon size={14} />
       </button>
+      <Popover open={pathsOpen} onClose={closePaths} anchorRef={pathButton} align="end"
+        label={`Matching fields in ${refName}`} width="24rem"
+        panelClassName={styles.referencePathList}>
+        {pathsOpen && reference.paths.map((path, index) => (
+          <button type="button" key={path} ref={index === 0 ? firstPath : undefined}
+            className={styles.referencePath}
+            onClick={(event) => {
+              closePaths();
+              onJumpToPath(definitionRef, path, event.ctrlKey || event.metaKey || event.shiftKey);
+            }}
+            onMouseDown={preventMiddleClickAutoScroll}
+            onAuxClick={(event) => activateOnMiddleClick(event, () => {
+              closePaths();
+              onJumpToPath(definitionRef, path, true);
+            })}>
+            {path}
+          </button>
+        ))}
+      </Popover>
     </div>
   );
 });
+
+type ReferenceNavigation = Pick<ReferencesTabProps, 'onNavigateRef' | 'onJumpToPath'>;
+
+const estimateReferenceHeight = () => 49;
+
+function WindowedReferenceGroup({
+  refs, onNavigateRef, onJumpToPath,
+}: ReferenceNavigation & {
+  refs: readonly ReverseReference[];
+}): ReactNode {
+  const measurements = useMemo<RowMeasurements>(() => ({ width: 0, heights: new Map() }), []);
+  const keys = useMemo(() => refs.map((ref) => String(ref.sourceHash)), [refs]);
+  const windowed = useWindowedRows(keys, measurements, estimateReferenceHeight);
+  return (
+    <div className={`${styles.entityList} ${styles.referenceWindow}`} ref={windowed.listRef}>
+      <div aria-hidden="true" style={{ height: windowed.before }} />
+      {refs.slice(windowed.start, windowed.end).map((reference) => (
+        <div key={reference.sourceHash} data-window-row={reference.sourceHash} ref={windowed.observeRow}>
+          <ReferenceRow reference={reference} onNavigateRef={onNavigateRef} onJumpToPath={onJumpToPath} />
+        </div>
+      ))}
+      <div aria-hidden="true" style={{ height: windowed.after }} />
+    </div>
+  );
+}
 
 export const ReferencesTab = memo(function ReferencesTab({
   scopeKey,
   response,
   loading,
   onNavigateRef,
+  onJumpToPath,
   onLoadPriorityTable,
 }: ReferencesTabProps): ReactNode {
   const [filter, setFilter] = useState('');
@@ -270,15 +336,17 @@ export const ReferencesTab = memo(function ReferencesTab({
                 {getFriendlyTableName(group.table)} ({group.refs.length}
                 {query ? ` of ${group.total.toLocaleString()}` : ''})
               </h3>
-              <div className={styles.entityList}>
-                {shown.map((ref) => (
-                  <ReferenceRow
-                    key={`${ref.sourceTable}:${ref.sourceHash}`}
-                    reference={ref}
-                    onNavigateRef={onNavigateRef}
-                  />
-                ))}
-              </div>
+              {shown.length > WINDOWED_GROUP_THRESHOLD ? (
+                <WindowedReferenceGroup refs={shown}
+                  onNavigateRef={onNavigateRef} onJumpToPath={onJumpToPath} />
+              ) : (
+                <div className={styles.entityList}>
+                  {shown.map((ref) => (
+                    <ReferenceRow key={ref.sourceHash} reference={ref}
+                      onNavigateRef={onNavigateRef} onJumpToPath={onJumpToPath} />
+                  ))}
+                </div>
+              )}
               {remaining > 0 && (
                 <div className={styles.inlineBtnGroup}>
                   <button

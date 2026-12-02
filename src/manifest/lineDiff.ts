@@ -71,7 +71,7 @@ function commonPrefixLength(left: string[], right: string[]): number {
   while (
     index < left.length &&
     index < right.length &&
-    normalizedLineKey(left[index]!) === normalizedLineKey(right[index]!)
+    left[index] === right[index]
   ) {
     index += 1;
   }
@@ -83,15 +83,14 @@ function commonSuffixLength(left: string[], right: string[], prefix: number): nu
   while (
     count < left.length - prefix &&
     count < right.length - prefix &&
-    normalizedLineKey(left[left.length - count - 1]!) ===
-      normalizedLineKey(right[right.length - count - 1]!)
+    left[left.length - count - 1] === right[right.length - count - 1]
   ) {
     count += 1;
   }
   return count;
 }
 
-function lcsEdits(left: string[], right: string[]): Edit[] {
+function lcsEdits(left: string[], right: string[], leftKeys: string[], rightKeys: string[]): Edit[] {
   const rows = left.length + 1;
   const columns = right.length + 1;
   const table = Array.from({ length: rows }, () => new Uint32Array(columns));
@@ -101,7 +100,7 @@ function lcsEdits(left: string[], right: string[]): Edit[] {
     if (!row || !nextRow) continue;
     for (let j = right.length - 1; j >= 0; j -= 1) {
       row[j] =
-        normalizedLineKey(left[i]!) === normalizedLineKey(right[j]!)
+        leftKeys[i] === rightKeys[j]
           ? (nextRow[j + 1] ?? 0) + 1
           : Math.max(nextRow[j] ?? 0, row[j + 1] ?? 0);
     }
@@ -114,7 +113,7 @@ function lcsEdits(left: string[], right: string[]): Edit[] {
     if (
       i < left.length &&
       j < right.length &&
-      normalizedLineKey(left[i]!) === normalizedLineKey(right[j]!)
+      leftKeys[i] === rightKeys[j]
     ) {
       edits.push(equalLineEdit(left[i]!, right[j]!));
       i += 1;
@@ -134,34 +133,36 @@ function lcsEdits(left: string[], right: string[]): Edit[] {
   return edits;
 }
 
-function myersEdits(left: string[], right: string[]): Edit[] | null {
+function myersEdits(
+  left: string[],
+  right: string[],
+  leftKeys: string[],
+  rightKeys: string[],
+): Edit[] | null {
   const max = left.length + right.length;
-  if (max === 0) return [];
-  const offset = max + 1;
-  let frontier = new Int32Array(max * 2 + 3);
-  frontier.fill(-1);
-  frontier[offset + 1] = 0;
   const trace: Int32Array[] = [];
   let work = 0;
   let endDistance = -1;
 
   for (let distance = 0; distance <= Math.min(max, MAX_MYERS_DISTANCE); distance += 1) {
-    const next = frontier.slice();
+    const previous = trace[distance - 1];
+    // At distance d only diagonals -d through d can be reached.
+    const next = new Int32Array(distance * 2 + 1);
     for (let diagonal = -distance; diagonal <= distance; diagonal += 2) {
       work += 1;
       if (work > MAX_MYERS_WORK) return null;
 
-      const index = offset + diagonal;
+      const index = distance + diagonal;
       const down =
         diagonal === -distance ||
         (diagonal !== distance &&
-          (frontier[index - 1] ?? -1) < (frontier[index + 1] ?? -1));
-      let x = down ? (frontier[index + 1] ?? 0) : (frontier[index - 1] ?? 0) + 1;
+          previous![index - 2]! < previous![index]!);
+      let x = down ? (previous?.[index] ?? 0) : previous![index - 2]! + 1;
       let y = x - diagonal;
       while (
         x < left.length &&
         y < right.length &&
-        normalizedLineKey(left[x]!) === normalizedLineKey(right[y]!)
+        leftKeys[x] === rightKeys[y]
       ) {
         x += 1;
         y += 1;
@@ -170,14 +171,12 @@ function myersEdits(left: string[], right: string[]): Edit[] | null {
       }
       next[index] = x;
       if (x >= left.length && y >= right.length) {
-        trace.push(next);
         endDistance = distance;
         break;
       }
     }
     if (endDistance >= 0) break;
     trace.push(next);
-    frontier = next;
   }
 
   if (endDistance < 0) return null;
@@ -189,14 +188,14 @@ function myersEdits(left: string[], right: string[]): Edit[] | null {
     const previous = trace[distance - 1];
     if (!previous) return null;
     const diagonal = x - y;
-    const index = offset + diagonal;
+    const index = distance + diagonal;
     const previousDiagonal =
       diagonal === -distance ||
       (diagonal !== distance &&
-        (previous[index - 1] ?? -1) < (previous[index + 1] ?? -1))
+        previous[index - 2]! < previous[index]!)
         ? diagonal + 1
         : diagonal - 1;
-    const previousX = previous[offset + previousDiagonal] ?? 0;
+    const previousX = previous[distance - 1 + previousDiagonal]!;
     const previousY = previousX - previousDiagonal;
 
     while (x > previousX && y > previousY) {
@@ -234,14 +233,21 @@ function fallbackEdits(left: string[], right: string[]): Edit[] {
 }
 
 function diffEdits(left: string[], right: string[]): Edit[] {
-  const prefix = commonPrefixLength(left, right);
-  const suffix = commonSuffixLength(left, right, prefix);
+  const leftKeys = left.map(normalizedLineKey);
+  const rightKeys = right.map(normalizedLineKey);
+  const prefix = commonPrefixLength(leftKeys, rightKeys);
+  const suffix = commonSuffixLength(leftKeys, rightKeys, prefix);
   const middleLeft = left.slice(prefix, left.length - suffix);
   const middleRight = right.slice(prefix, right.length - suffix);
+  const middleLeftKeys = leftKeys.slice(prefix, left.length - suffix);
+  const middleRightKeys = rightKeys.slice(prefix, right.length - suffix);
   const middle =
-    middleLeft.length * middleRight.length <= MAX_LCS_CELLS
-      ? lcsEdits(middleLeft, middleRight)
-      : myersEdits(middleLeft, middleRight) ?? fallbackEdits(middleLeft, middleRight);
+    middleLeft.length === 0 || middleRight.length === 0
+      ? fallbackEdits(middleLeft, middleRight)
+      : middleLeft.length * middleRight.length <= MAX_LCS_CELLS
+        ? lcsEdits(middleLeft, middleRight, middleLeftKeys, middleRightKeys)
+        : myersEdits(middleLeft, middleRight, middleLeftKeys, middleRightKeys) ??
+          fallbackEdits(middleLeft, middleRight);
 
   return [
     ...left
@@ -594,6 +600,93 @@ export function createJsonLineDiff(
   return { lines: attachInlineSpans(lines), added, removed };
 }
 
+interface ScopeFrame {
+  label: string;
+  kind: 'object' | 'array';
+  indent: number;
+  childIndex: number;
+  parent: ScopeFrame | undefined;
+}
+
+interface DiffScope {
+  frame: ScopeFrame | undefined;
+  arrayChild?: string;
+}
+
+const diffScopes = new WeakMap<readonly JsonDiffLine[], Map<number, DiffScope>>();
+const SCOPE_PROPERTY = /^"((?:\\.|[^"\\])*)"\s*:\s*(.*)$/;
+
+function getDiffScopes(lines: readonly JsonDiffLine[]): Map<number, DiffScope> {
+  const cached = diffScopes.get(lines);
+  if (cached) return cached;
+  const scopes = new Map<number, DiffScope>();
+  let before: ScopeFrame | undefined;
+  let after: ScopeFrame | undefined;
+
+  function advance(frame: ScopeFrame | undefined, text: string, index?: number): ScopeFrame | undefined {
+    const trimmed = text.trimStart();
+    const indent = text.length - trimmed.length;
+    const isArrayChild = frame?.kind === 'array' && indent === frame.indent + 2;
+    if (index !== undefined && frame) {
+      scopes.set(index, isArrayChild
+        ? { frame, arrayChild: `${frame.label}[${frame.childIndex}]` }
+        : { frame });
+    }
+    if (/^[}\]]/.test(trimmed)) {
+      while (frame && frame.indent >= indent) frame = frame.parent;
+      return frame;
+    }
+    if (isArrayChild && frame && trimmed.length > 0) {
+      const childIndex = frame.childIndex++;
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        return {
+          label: `${frame.label}[${childIndex}]`,
+          kind: trimmed.startsWith('[') ? 'array' : 'object',
+          indent,
+          childIndex: 0,
+          parent: frame,
+        };
+      }
+    }
+    const property = trimmed.match(SCOPE_PROPERTY);
+    const value = property?.[2];
+    if (value?.startsWith('{') || value?.startsWith('[')) {
+      return {
+        label: property![1]!,
+        kind: value.startsWith('[') ? 'array' : 'object',
+        indent,
+        childIndex: 0,
+        parent: frame,
+      };
+    }
+    return frame;
+  }
+
+  lines.forEach((line, index) => {
+    if (line.oldLine !== null) {
+      before = advance(before, line.beforeText ?? line.text, line.kind === 'removed' ? index : undefined);
+    }
+    if (line.newLine !== null) {
+      after = advance(after, line.text, line.kind === 'added' ? index : undefined);
+    }
+  });
+  diffScopes.set(lines, scopes);
+  return scopes;
+}
+
+function readScope(scope: DiffScope | undefined): string[] {
+  if (!scope) return [];
+  const labels = scope.arrayChild ? [scope.arrayChild] : [];
+  let child = scope.arrayChild ? scope.frame : undefined;
+  for (let frame = child ? child.parent : scope.frame; frame; frame = frame.parent) {
+    if (frame.label && (frame.kind !== 'array' || !child?.label.startsWith(`${frame.label}[`))) {
+      labels.push(frame.label);
+    }
+    child = frame;
+  }
+  return labels.reverse();
+}
+
 /**
  * Group unchanged lines into visible change hunks and collapsed gaps. Each
  * change keeps `context` lines on either side; callers may reveal extra line
@@ -624,87 +717,6 @@ export function groupJsonDiffLines(
   }
 
   const segments: JsonDiffSegment[] = [];
-  const oldLines = lines
-    .filter((line) => line.oldLine !== null)
-    .map((line) => line.beforeText ?? line.text);
-  const newLines = lines
-    .filter((line) => line.newLine !== null)
-    .map((line) => line.text);
-
-  const scopeAtLine = (source: readonly string[], targetLine: number): string[] => {
-    interface ScopeFrame {
-      label: string;
-      kind: 'object' | 'array';
-      indent: number;
-      childIndex: number;
-    }
-    const stack: ScopeFrame[] = [];
-    const indentOf = (text: string): number => text.length - text.trimStart().length;
-    const keyPattern = /^"((?:\\.|[^"\\])*)"\s*:\s*(.*)$/;
-    const walkEnd = Math.min(targetLine - 1, source.length);
-
-    for (let index = 0; index < walkEnd; index += 1) {
-      const text = source[index] ?? '';
-      const trimmed = text.trimStart();
-      const indent = indentOf(text);
-      const closesContainer = /^[}\]]/.test(trimmed);
-      if (closesContainer) {
-        while (stack.length > 0 && stack.at(-1)!.indent >= indent) stack.pop();
-      }
-
-      const parent = stack.at(-1);
-      if (
-        !closesContainer &&
-        parent?.kind === 'array' &&
-        indent === parent.indent + 2 &&
-        trimmed.length > 0
-      ) {
-        parent.childIndex += 1;
-        if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-          stack.push({
-            label: `${parent.label}[${parent.childIndex - 1}]`,
-            kind: trimmed.startsWith('[') ? 'array' : 'object',
-            indent,
-            childIndex: 0,
-          });
-          continue;
-        }
-      }
-
-      const property = trimmed.match(keyPattern);
-      if (!property) continue;
-      const value = property[2]?.trimStart() ?? '';
-      if (value.startsWith('{') || value.startsWith('[')) {
-        stack.push({
-          label: property[1] ?? '',
-          kind: value.startsWith('[') ? 'array' : 'object',
-          indent,
-          childIndex: 0,
-        });
-      }
-    }
-
-    const targetText = source[targetLine - 1] ?? '';
-    const targetIndent = indentOf(targetText);
-    const parent = stack.at(-1);
-    const targetIsArrayChild =
-      parent?.kind === 'array' && targetIndent === parent.indent + 2;
-    const labels = stack
-      .filter((frame, index) => {
-        if (targetIsArrayChild && frame === parent) return false;
-        return (
-          frame.kind !== 'array' ||
-          !stack[index + 1]?.label.startsWith(`${frame.label}[`)
-        );
-      })
-      .map((frame) => frame.label)
-      .filter(Boolean);
-    if (targetIsArrayChild && parent) {
-      return [...labels, `${parent.label}[${parent.childIndex}]`].filter(Boolean);
-    }
-    return labels;
-  };
-
   let start = 0;
   while (start < lines.length) {
     const isVisible = visible[start] === 1;
@@ -718,12 +730,7 @@ export function groupJsonDiffLines(
       while (changedIndex < end && lines[changedIndex]?.kind === 'context') changedIndex += 1;
       const changed = lines[changedIndex];
       if (changed) {
-        const scope =
-          changed.kind === 'removed' && changed.oldLine !== null
-            ? scopeAtLine(oldLines, changed.oldLine)
-            : changed.newLine !== null
-              ? scopeAtLine(newLines, changed.newLine)
-              : [];
+        const scope = readScope(getDiffScopes(lines).get(changedIndex));
         const leadingContext = lines
           .slice(start, changedIndex)
           .map((line) => line.text)

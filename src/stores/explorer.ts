@@ -6,6 +6,7 @@ import type {
   ManifestStatus,
   ResolvedSummaryEntry,
   SearchFilters,
+  SearchResponse,
   SearchResultGroup,
   SearchResultItem,
   TableStatus,
@@ -13,6 +14,7 @@ import type {
 } from '../types/manifest';
 import { hasPositiveTableScopeInQuery } from '../manifest/query';
 import { ARTIFACT_PERKS_TABLE, TABLE_METADATA, getShortTableName } from '../manifest/tables';
+import { stripDeepSearchPrefix } from '../utils/queryTokens';
 import { useDiffBucketStore } from './diffBucket';
 
 export type NoticeTone = 'info' | 'warn' | 'danger';
@@ -61,6 +63,14 @@ export interface InspectorSession {
   historyIndex: number;
 }
 
+export interface AppliedSearch {
+  query: string;
+  table: string;
+  deepSearch: boolean;
+}
+
+const EMPTY_COLLAPSED_GROUPS: Record<string, true> = Object.freeze({});
+
 export interface ExplorerState {
   query: string;
   deepSearch: boolean;
@@ -73,6 +83,9 @@ export interface ExplorerState {
   searchDurationMs: number;
   scopeEntryCount: number;
   hiddenUnnamedCount: number;
+  hiddenUnnamedMatchCount?: number;
+  deepSearchCoverage?: SearchResponse['deepSearchCoverage'];
+  appliedSearch: AppliedSearch | null;
   resultGroups: SearchResultGroup[];
   collapsedResultGroups: Record<string, true>;
   versionDates: number[];
@@ -93,6 +106,7 @@ export interface ExplorerState {
 
   setQuery: (query: string) => void;
   setDeepSearch: (enabled: boolean) => void;
+  disableDeepSearch: () => void;
   toggleDeepSearch: () => void;
   setFilters: (filters: Partial<SearchFilters>) => void;
   resetFilters: () => void;
@@ -107,6 +121,9 @@ export interface ExplorerState {
     resultGroups?: SearchResultGroup[],
     versionDates?: number[],
     entryDatesStatus?: 'idle' | 'loading' | 'ready' | 'unavailable',
+    metadata?: Pick<SearchResponse, 'hiddenUnnamedMatchCount' | 'deepSearchCoverage'> & {
+      appliedSearch: AppliedSearch;
+    },
   ) => void;
   setSearching: (searching: boolean) => void;
   setManifestStatus: (status: Partial<ManifestStatus>) => void;
@@ -397,8 +414,9 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
   searchDurationMs: 0,
   scopeEntryCount: 0,
   hiddenUnnamedCount: 0,
+  appliedSearch: null,
   resultGroups: [],
-  collapsedResultGroups: {},
+  collapsedResultGroups: EMPTY_COLLAPSED_GROUPS,
   versionDates: [],
   entryDatesStatus: 'idle',
   searching: false,
@@ -415,24 +433,26 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
   notices: [],
 
   setQuery: (query) =>
-    set((state) => ({
-      query,
-      selectedResultIndex: 0,
-      ...(query !== state.query ? { collapsedResultGroups: {} } : {}),
-    })),
+    set((state) => (query === state.query ? state : { query })),
 
   setDeepSearch: (deepSearch) =>
     set((state) => ({
       deepSearch,
       selectedResultIndex: 0,
-      ...(deepSearch !== state.deepSearch ? { collapsedResultGroups: {} } : {}),
+      ...(deepSearch !== state.deepSearch ? { collapsedResultGroups: EMPTY_COLLAPSED_GROUPS } : {}),
+    })),
+
+  disableDeepSearch: () =>
+    set((state) => ({
+      deepSearch: false,
+      query: stripDeepSearchPrefix(state.query),
     })),
 
   toggleDeepSearch: () =>
     set((state) => ({
       deepSearch: !state.deepSearch,
       selectedResultIndex: 0,
-      collapsedResultGroups: {},
+      collapsedResultGroups: EMPTY_COLLAPSED_GROUPS,
     })),
 
   setFilters: (filters) =>
@@ -452,7 +472,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       return {
         filters: nextFilters,
         selectedResultIndex: 0,
-        collapsedResultGroups: {},
+        collapsedResultGroups: EMPTY_COLLAPSED_GROUPS,
       };
     }),
 
@@ -460,7 +480,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     set({
       filters: createDefaultFilters(),
       selectedResultIndex: 0,
-      collapsedResultGroups: {},
+      collapsedResultGroups: EMPTY_COLLAPSED_GROUPS,
     }),
 
   setTableFilter: (table) =>
@@ -473,7 +493,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
           ...(resetUnnamedOverride ? { unnamedMode: 'auto' as const, includeUnnamed: false } : {}),
         },
         selectedResultIndex: 0,
-        collapsedResultGroups: {},
+        collapsedResultGroups: EMPTY_COLLAPSED_GROUPS,
       };
     }),
 
@@ -487,29 +507,31 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     resultGroups = [],
     versionDates = [],
     entryDatesStatus = 'idle',
+    metadata,
   ) =>
     set((state) => ({
       results: items,
       totalMatches: Math.max(0, totalMatches),
       searchDurationMs: Math.max(0, durationMs),
       hiddenUnnamedCount: Math.max(0, hiddenUnnamedCount),
+      hiddenUnnamedMatchCount: metadata?.hiddenUnnamedMatchCount,
+      deepSearchCoverage: metadata?.deepSearchCoverage,
+      appliedSearch: metadata?.appliedSearch ?? state.appliedSearch,
       scopeEntryCount: Math.max(0, scopeEntryCount),
       resultGroups,
       versionDates,
       entryDatesStatus,
       searching: false,
+      collapsedResultGroups: preserveCursor
+        ? state.collapsedResultGroups
+        : EMPTY_COLLAPSED_GROUPS,
       selectedResultIndex: preserveCursor
         ? Math.min(state.selectedResultIndex, Math.max(0, items.length - 1))
         : 0,
     })),
 
   setSearching: (searching) =>
-    set((state) => ({
-      searching,
-      ...(searching && Object.keys(state.collapsedResultGroups).length > 0
-        ? { collapsedResultGroups: {} }
-        : {}),
-    })),
+    set((state) => (searching === state.searching ? state : { searching })),
 
   setManifestStatus: (status) =>
     set((state) => ({
@@ -546,8 +568,8 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
   clearCollapsedResultGroups: () =>
     set((state) =>
       Object.keys(state.collapsedResultGroups).length > 0
-        ? { collapsedResultGroups: {} }
-        : {},
+        ? { collapsedResultGroups: EMPTY_COLLAPSED_GROUPS }
+        : state,
     ),
 
   navigateInTab: (ref, jsonFilter) => {
@@ -1065,7 +1087,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       ...syncActiveSession(sessions, activeIdx),
       mobileInspectorOpen: sessions.length > 0,
       selectedResultIndex: 0,
-      collapsedResultGroups: {},
+      collapsedResultGroups: EMPTY_COLLAPSED_GROUPS,
     }));
   },
 

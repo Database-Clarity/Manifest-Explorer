@@ -25,6 +25,9 @@ export interface DiffTabProps {
   targetDetail: DefinitionDetailPayload | null;
   baseLoading: boolean;
   targetLoading: boolean;
+  baseError?: string | null;
+  targetError?: string | null;
+  onRetrySide?: (side: 'base' | 'target') => void;
   activeItem: NewDiffBucketItem | null;
   bucketOpen: boolean;
   setBucketOpen: (open: boolean | ((current: boolean) => boolean)) => void;
@@ -83,6 +86,9 @@ export const DiffTab = memo(function DiffTab({
   targetDetail,
   baseLoading,
   targetLoading,
+  baseError,
+  targetError,
+  onRetrySide,
   activeItem,
   bucketOpen,
   setBucketOpen,
@@ -185,8 +191,11 @@ export const DiffTab = memo(function DiffTab({
 
   const chooseBase = (key: string): void => setBase(key || null);
   const chooseTarget = (key: string): void => setTarget(key || null);
-  const loading = Boolean(baseItem && targetItem && baseKey !== targetKey && (baseLoading || targetLoading));
-  const filter = '';
+  const failedSides = [
+    { side: 'base', label: 'Base', error: baseError, loading: baseLoading, detail: baseDetail },
+    { side: 'target', label: 'Target', error: targetError, loading: targetLoading, detail: targetDetail },
+  ] as const;
+  const blockingErrors = failedSides.filter(({ error, loading, detail }) => error && !loading && !detail);
 
   return (
     <section className={styles.diffTab} aria-label="Compare definitions">
@@ -368,7 +377,20 @@ export const DiffTab = memo(function DiffTab({
           <strong>Same entry selected</strong>
           <span>Choose two different items from the bucket to compare.</span>
         </div>
-      ) : loading || !baseDetail || !targetDetail ? (
+      ) : blockingErrors.length ? (
+        <div className={styles.compareErrors}>
+          {blockingErrors.map(({ side, label, error }) => (
+            <div className={styles.compareError} key={side} role="alert">
+              <div><strong>{label} definition could not load</strong><span>{error}</span></div>
+              {onRetrySide && (
+                <button type="button" aria-label={`Retry ${side} definition`} onClick={() => onRetrySide(side)}>
+                  Retry
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : !baseDetail || !targetDetail ? (
         <div className={styles.loadingState} aria-label="Loading comparison">
           <Skeleton height="1.5rem" width="42%" />
           <Skeleton height="1rem" width="78%" />
@@ -379,9 +401,9 @@ export const DiffTab = memo(function DiffTab({
         <div className={styles.viewer}>
           {mode === 'diff' ? (
             <JsonDiffView
+              key={`${baseKey}:${targetKey}`}
               before={baseDetail.data}
               after={targetDetail.data}
-              filter={filter}
               layout={layout}
               onLayoutChange={setLayout}
               onCopy={onCopy}

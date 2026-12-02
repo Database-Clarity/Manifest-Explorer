@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useExplorerStore } from '../../stores/explorer';
 import { useSearchHistoryStore } from '../../stores/searchHistory';
-import { Header } from '../Header';
+import { Header, type HeaderProps } from '../Header';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -17,7 +17,9 @@ const mounted: MountedView[] = [];
 const noop = (): void => {};
 const scope = { table: 'all', deepSearch: false };
 
-function mountHeader(): { host: HTMLDivElement; field: HTMLTextAreaElement } {
+function mountHeader(
+  searchProps: Pick<HeaderProps, 'onSearchCommit' | 'onResultKey'> = {},
+): { host: HTMLDivElement; field: HTMLTextAreaElement } {
   const host = document.createElement('div');
   document.body.append(host);
   const root = createRoot(host);
@@ -38,6 +40,7 @@ function mountHeader(): { host: HTMLDivElement; field: HTMLTextAreaElement } {
           diffCount={0}
           diffTabOpen={false}
           onOpenDiff={noop}
+          {...searchProps}
         />
       ) as ReactNode,
     ),
@@ -74,6 +77,7 @@ beforeEach(() => {
   useExplorerStore.getState().setQuery('');
   useExplorerStore.getState().setTableFilter('all');
   useExplorerStore.getState().setDeepSearch(false);
+  useExplorerStore.setState({ appliedSearch: null, searching: false });
 });
 
 afterEach(() => {
@@ -88,6 +92,28 @@ afterEach(() => {
 });
 
 describe('Header search history menu', () => {
+  it('lets the committed search field navigate results when history entries exist', () => {
+    useSearchHistoryStore.getState().recordSearch('older search', scope, 'enter');
+    const onSearchCommit = vi.fn(() => {
+      useExplorerStore.setState({
+        appliedSearch: { query: 'fixture', ...scope },
+      });
+    });
+    const onResultKey = vi.fn(() => true);
+    const { field } = mountHeader({ onSearchCommit, onResultKey });
+    act(() => field.focus());
+    type(field, 'fixture');
+
+    pressKey(field, 'Enter');
+    expect(onSearchCommit).toHaveBeenCalledOnce();
+    expect(field.getAttribute('aria-expanded')).toBe('false');
+    pressKey(field, 'ArrowDown');
+    pressKey(field, 'Enter');
+
+    expect(onResultKey.mock.calls).toEqual([['ArrowDown'], ['Enter']]);
+    expect(onSearchCommit).toHaveBeenCalledOnce();
+  });
+
   it('opens on empty focus with up to four saved and six recent rows', () => {
     const history = useSearchHistoryStore.getState();
     for (let index = 0; index < 6; index += 1) {

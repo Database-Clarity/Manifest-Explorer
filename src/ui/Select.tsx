@@ -359,6 +359,8 @@ export function Select<T extends string = string>({
   ): void => {
     if (event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
     const { key } = event;
+    const editingSearch =
+      event.target instanceof HTMLInputElement && event.target.hasAttribute('data-select-search');
     const stop = (): void => {
       event.preventDefault();
       event.stopPropagation();
@@ -419,7 +421,7 @@ export function Select<T extends string = string>({
         index: move(highlight.index, key === 'PageDown' ? 1 : -1, true),
         scroll: true,
       });
-    } else if (key === 'Home' || key === 'End') {
+    } else if (!editingSearch && (key === 'Home' || key === 'End')) {
       stop();
       setHighlight({
         index: key === 'Home' ? firstEnabledIndex(visibleOptions) : lastEnabledIndex(visibleOptions),

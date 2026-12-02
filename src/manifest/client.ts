@@ -25,6 +25,7 @@ import type {
 } from '../types/manifest';
 import type {
   CacheStatsResult,
+  CancelDeepSearchRequest,
   CheckForUpdatesRequest,
   ClearCacheRequest,
   DeepSearchRequest,
@@ -68,6 +69,7 @@ function getWorker(): Worker {
         if (!entry) return;
         pending.delete(message.id);
         if (message.ok) entry.resolve(message.result);
+        else if (message.aborted) entry.reject(new DOMException(message.error, 'AbortError'));
         else entry.reject(new Error(message.error));
         return;
       }
@@ -173,6 +175,16 @@ export function deepSearch(
     maxResults,
   };
   return send<DeepSearchRequest, SearchResponse>(request);
+}
+
+/**
+ * Signal the worker to cancel any in-flight Deep Search scan.
+ * Safe no-op when the worker has not been started yet.
+ */
+export function cancelDeepSearch(): void {
+  if (!worker) return;
+  const request: CancelDeepSearchRequest = { type: 'cancelDeepSearch', id: ++nextId };
+  worker.postMessage(request);
 }
 
 export function getDefinition(

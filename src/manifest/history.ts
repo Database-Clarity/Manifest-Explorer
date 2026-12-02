@@ -570,6 +570,19 @@ function findEarliestAddedVersion(revisions: readonly ItemRevision[]): number | 
   return earliest;
 }
 
+function replayToVersion(
+  currentData: unknown,
+  revisions: readonly ItemRevision[],
+  target: number,
+): unknown {
+  const snapshot = cloneJsonValue(currentData);
+  const laterRevisions = revisions
+    .filter((revision) => revision.v > target)
+    .sort((a, b) => b.v - a.v);
+  for (const revision of laterRevisions) reversePatchRange(snapshot, revision.d ?? []);
+  return snapshot;
+}
+
 /**
  * Reconstruct the item as it appeared at a manifest version. Revisions describe
  * forward changes, so changes after the target version are applied in reverse,
@@ -590,18 +603,7 @@ export function reconstructRevisionSnapshot(
   if (firstAddedVersion !== null && target < firstAddedVersion) {
     return null;
   }
-  const snapshot = cloneJsonValue(currentData);
-  const laterRevisions: ItemRevision[] = [];
-  for (const revision of revisions) {
-    if (revision.v > target) {
-      laterRevisions.push(revision);
-    }
-  }
-  laterRevisions.sort((a, b) => b.v - a.v);
-  for (const revision of laterRevisions) {
-    reversePatchRange(snapshot, revision.d ?? []);
-  }
-  return snapshot;
+  return replayToVersion(currentData, revisions, target);
 }
 
 export interface RevisionSnapshotPair {
@@ -624,20 +626,16 @@ export function reconstructRevisionPair(
   targetVersion: number | HistoryVersionMeta,
 ): RevisionSnapshotPair {
   const target = typeof targetVersion === 'number' ? targetVersion : targetVersion.i;
-  const after = reconstructRevisionSnapshot(currentData, revisions, target);
-  if (after === null) {
+  const firstAddedVersion = findEarliestAddedVersion(revisions);
+  if (firstAddedVersion !== null && target < firstAddedVersion) {
     return { before: null, after: null };
   }
-  const targetRevision = revisions.find((revision) => revision.v === target);
-  if (!targetRevision) {
-    return { before: cloneJsonValue(after), after };
-  }
-  if (targetRevision.k === 'a' && target === findEarliestAddedVersion(revisions)) {
-    // The item did not exist one version earlier.
-    return { before: null, after };
-  }
+  const after = replayToVersion(currentData, revisions, target);
+  if (after === null || firstAddedVersion === target) return { before: null, after };
   const before = cloneJsonValue(after);
-  reversePatchRange(before, targetRevision.d ?? []);
+  for (const revision of revisions) {
+    if (revision.v === target) reversePatchRange(before, revision.d ?? []);
+  }
   return { before, after };
 }
 

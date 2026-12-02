@@ -32,7 +32,6 @@ import {
   useSettingsStore,
 } from './stores/settings';
 import { useSearchHistoryStore } from './stores/searchHistory';
-import { hasPositiveTableScopeInQuery } from './manifest/query';
 import { Header } from './components/Header';
 import { ResultsPane } from './components/ResultsPane';
 import { StatusBar } from './components/StatusBar';
@@ -58,6 +57,7 @@ import {
   referencesCache,
   variantsCache,
 } from './utils/inspectorCache';
+import { isDeepSearchActive, stripDeepSearchPrefix } from './utils/queryTokens';
 import styles from './App.module.scss';
 
 const TAB_KEYS: readonly InspectorTab[] = [
@@ -178,6 +178,19 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && target.tagName === 'SELECT';
 }
 
+const INTERACTIVE_CONTROL =
+  'button, a[href], input, textarea, select, summary, [role="button"], [role="switch"], ' +
+  '[role="menuitem"], [role="option"], [role="tab"], [contenteditable]';
+
+type DiffSide = 'base' | 'target';
+
+interface DiffSideState {
+  key: string;
+  detail: DefinitionDetailPayload | null;
+  loading: boolean;
+  error?: string | null;
+}
+
 function nextVisibleResultIndex(
   index: number,
   direction: -1 | 1,
@@ -249,7 +262,7 @@ function cacheDefinition(
 }
 
 export function App(): ReactNode {
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchInputRef = useRef<HTMLTextAreaElement | null>(null);
   const [pathname, setPathname] = useState(
     () => (typeof window === 'undefined' ? '/' : window.location.pathname),
   );
@@ -281,7 +294,9 @@ export function App(): ReactNode {
     };
   }, []);
   const searchSeqRef = useRef(0);
+  const searchDebounceRef = useRef<number | null>(null);
   const detailSeqRef = useRef(0);
+  const tableLoadsInFlight = useRef(new Set<string>());
   const syncingHashRef = useRef(false);
   const applyingPopStateRef = useRef(false);
   const lastHandledHashRef = useRef('');
@@ -380,6 +395,11 @@ export function App(): ReactNode {
   // Explorer state
   const deepSearch = useExplorerStore((s) => s.deepSearch);
   const filters = useExplorerStore((s) => s.filters);
+  const selectedTableStatus = useExplorerStore((s) =>
+    s.filters.table === 'all'
+      ? undefined
+      : s.tables.find((table) => table.name === s.filters.table),
+  );
   const manifestLocale = useExplorerStore((s) => s.manifestStatus.locale);
   const manifestPhase = useExplorerStore((s) => s.manifestStatus.phase);
   const manifestIndexedEntryCount = useExplorerStore(
@@ -391,13 +411,7 @@ export function App(): ReactNode {
   const manifestVersionSignature = useExplorerStore(
     (s) => s.manifestStatus.versionSignature,
   );
-  const results = useExplorerStore((s) => s.results);
   const totalMatches = useExplorerStore((s) => s.totalMatches);
-  const scopeEntryCount = useExplorerStore((s) => s.scopeEntryCount);
-  const hiddenUnnamedCount = useExplorerStore((s) => s.hiddenUnnamedCount);
-  const selectedResultIndex = useExplorerStore((s) => s.selectedResultIndex);
-  const resultGroups = useExplorerStore((s) => s.resultGroups);
-  const collapsedResultGroups = useExplorerStore((s) => s.collapsedResultGroups);
   const sessionsCount = useExplorerStore((s) => s.sessions.length);
   const sessionRefSignature = useExplorerStore((s) => getSessionRefSignature(s.sessions));
   const activeEntry = useExplorerStore((s) =>
@@ -418,7 +432,6 @@ export function App(): ReactNode {
   const setSearchResults = useExplorerStore((s) => s.setSearchResults);
   const setSearching = useExplorerStore((s) => s.setSearching);
   const setTableFilter = useExplorerStore((s) => s.setTableFilter);
-  const setSelectedResultIndex = useExplorerStore((s) => s.setSelectedResultIndex);
   const navigateInTab = useExplorerStore((s) => s.navigateInTab);
   const openInNewTab = useExplorerStore((s) => s.openInNewTab);
   const switchSession = useExplorerStore((s) => s.switchSession);
@@ -436,12 +449,12 @@ export function App(): ReactNode {
   const hydrateFromHashUrl = useExplorerStore((s) => s.hydrateFromHashUrl);
   const buildHashUrl = useExplorerStore((s) => s.buildHashUrl);
 
-  const [resultLimit, setResultLimit] = useState(() =>
-    initialResultLimit(
-      useExplorerStore.getState().deepSearch ||
-        /^deep:/i.test(useExplorerStore.getState().query.trim()),
-    ),
-  );
+  const [resultLimit, setResultLimit] = useState(() => {
+    const { query, deepSearch: enabled } = useExplorerStore.getState();
+    return initialResultLimit(
+      isDeepSearchActive(query, enabled) && stripDeepSearchPrefix(query).trim().length > 0,
+    );
+  });
   const [loadingMore, setLoadingMore] = useState(false);
   const isHistoryRoute = pathname === '/history' || pathname.startsWith('/history/');
   const historyVersionIndex = getHistoryVersionFromPath(pathname);
@@ -466,6 +479,7 @@ export function App(): ReactNode {
   const handleOpenDiffFromMenu = useCallback(() => {
     const diffStore = useDiffBucketStore.getState();
     const stayingOnResults = isNarrowLayout && diffStore.items.length < 2;
+    if (!stayingOnResults) flushActiveInspectorDomScroll();
     diffStore.openDiffTab(!stayingOnResults);
     setMobileInspectorOpen(!stayingOnResults);
     if (window.location.pathname.startsWith('/history')) {
@@ -528,16 +542,14 @@ export function App(): ReactNode {
   const [referencesLoading, setReferencesLoading] = useState(false);
   const [refReloadCounter, setRefReloadCounter] = useState(0);
 
-  const [baseDetailState, setBaseDetailState] = useState<{
-    key: string;
-    detail: DefinitionDetailPayload | null;
-    loading: boolean;
-  }>({ key: '', detail: null, loading: false });
-  const [targetDetailState, setTargetDetailState] = useState<{
-    key: string;
-    detail: DefinitionDetailPayload | null;
-    loading: boolean;
-  }>({ key: '', detail: null, loading: false });
+  const [baseDetailState, setBaseDetailState] = useState<DiffSideState>({
+    key: '', detail: null, loading: false,
+  });
+  const [targetDetailState, setTargetDetailState] = useState<DiffSideState>({
+    key: '', detail: null, loading: false,
+  });
+  const [diffRetries, setDiffRetries] = useState({ base: 0, target: 0 });
+  const [tableLoadErrors, setTableLoadErrors] = useState<Record<string, string>>({});
 
   const [clarityEntry, setClarityEntry] = useState<ClarityDescriptionEntry | null>(null);
   const [clarityLoading, setClarityLoading] = useState(false);
@@ -796,42 +808,47 @@ export function App(): ReactNode {
 
   // Keep query keystrokes out of App's render cycle. Only publish a debounced
   // query to React; URL synchronization can use the store's latest snapshot.
-  const [debouncedQuery, setDebouncedQuery] = useState(
-    () => useExplorerStore.getState().query,
+  const [committedSearch, setCommittedSearch] = useState(
+    () => ({ query: useExplorerStore.getState().query }),
   );
-  useEffect(() => {
-    const initialQuery = useExplorerStore.getState().query;
-    setDebouncedQuery((current) =>
-      current === initialQuery ? current : initialQuery,
+  const { query: debouncedQuery } = committedSearch;
+
+  const commitSearch = useCallback(() => {
+    const { query } = useExplorerStore.getState();
+    const hadPendingDraft = searchDebounceRef.current !== null;
+    if (searchDebounceRef.current !== null) {
+      window.clearTimeout(searchDebounceRef.current);
+      searchDebounceRef.current = null;
+    }
+    setCommittedSearch((current) =>
+      hadPendingDraft || current.query !== query ? { query } : current,
     );
-    let timer: number | null = null;
+  }, []);
+
+  useEffect(() => {
+    if (isHistoryRoute) return;
+    commitSearch();
     const unsubscribe = useExplorerStore.subscribe((state, previousState) => {
-      if (
-        state.query !== previousState.query ||
-        state.deepSearch !== previousState.deepSearch
-      ) {
-        setResultLimit(
-          initialResultLimit(
-            state.deepSearch || /^deep:/i.test(state.query.trim()),
-          ),
-        );
-        setLoadingMore(false);
-        if (timer !== null) {
-          window.clearTimeout(timer);
-          timer = null;
+      const queryChanged = state.query !== previousState.query;
+      const wasDeep = isDeepSearchActive(previousState.query, previousState.deepSearch);
+      const isDeep = isDeepSearchActive(state.query, state.deepSearch);
+      if (queryChanged || wasDeep !== isDeep) {
+        searchSeqRef.current++;
+        if (wasDeep && (!isDeep || !stripDeepSearchPrefix(state.query).trim())) {
+          manifestClient.cancelDeepSearch();
         }
-        const trimmed = state.query.trim();
-        if (state.query.length === 0) {
-          setDebouncedQuery(state.query);
+        setLoadingMore(false);
+        if (state.manifestStatus.phase !== 'error') setSearching(true);
+        if (!queryChanged || !state.query.trim() || (wasDeep && !isDeep)) {
+          commitSearch();
         } else {
-          const isDeepQuery = state.deepSearch || /^deep:/i.test(trimmed);
-          timer = window.setTimeout(
-            () => setDebouncedQuery(state.query),
-            isDeepQuery ? 450 : 280,
-          );
+          if (searchDebounceRef.current !== null) {
+            window.clearTimeout(searchDebounceRef.current);
+          }
+          searchDebounceRef.current = window.setTimeout(commitSearch, isDeep ? 450 : 280);
         }
       }
-      if (state.query !== previousState.query) {
+      if (queryChanged) {
         if (state.query.length === 0) {
           // Clearing is an explicit action; drop the pending write and update now.
           syncBrowserHistory('replace');
@@ -842,24 +859,46 @@ export function App(): ReactNode {
     });
     return () => {
       unsubscribe();
-      if (timer !== null) {
-        window.clearTimeout(timer);
+      if (searchDebounceRef.current !== null) {
+        window.clearTimeout(searchDebounceRef.current);
+        searchDebounceRef.current = null;
       }
     };
-  }, [syncBrowserHistory, scheduleQueryHistorySync]);
+  }, [commitSearch, isHistoryRoute, setSearching, syncBrowserHistory, scheduleQueryHistorySync]);
 
   // Worker subscriptions + boot
+  const manifestBootRef = useRef<{
+    locale: BungieLocale;
+    apiKey: string;
+    promise: Promise<void>;
+  } | null>(null);
   const bootManifest = useCallback(
-    (targetLocale: BungieLocale, apiKey: string, forceRefresh = false) => {
-      void manifestClient
-        .init(targetLocale, apiKey.trim() || undefined, forceRefresh)
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : 'Failed to load manifest.';
-          setManifestStatus({ phase: 'error', error: msg });
-          pushNotice({ tone: 'danger', message: msg });
-        });
+    (targetLocale: BungieLocale, apiKey: string, forceRefresh = false): Promise<void> => {
+      const trimmedKey = apiKey.trim();
+      const current = manifestBootRef.current;
+      if (!forceRefresh && current?.locale === targetLocale && current.apiKey === trimmedKey) {
+        return current.promise;
+      }
+      const promise = (async () => {
+        await manifestClient.init(targetLocale, trimmedKey || undefined, forceRefresh);
+      })();
+      manifestBootRef.current = { locale: targetLocale, apiKey: trimmedKey, promise };
+      void promise.catch((err: unknown) => {
+        if (manifestBootRef.current?.promise !== promise) return;
+        manifestBootRef.current = null;
+        const msg = err instanceof Error ? err.message : 'Failed to load manifest.';
+        setManifestStatus({ phase: 'error', error: msg });
+        setSearching(false);
+        pushNotice({ tone: 'danger', message: msg });
+      });
+      return promise;
     },
-    [pushNotice, setManifestStatus],
+    [pushNotice, setManifestStatus, setSearching],
+  );
+
+  const ensureManifestInitialized = useCallback(
+    () => bootManifest(locale, bungieApiKey),
+    [bootManifest, bungieApiKey, locale],
   );
 
   useEffect(() => {
@@ -869,6 +908,7 @@ export function App(): ReactNode {
         clearInspectorCaches();
         detailLoadedTableCounts.clear();
         detailRefreshInFlight.clear();
+        setTableLoadErrors({});
       }
       setManifestStatus(status);
     });
@@ -886,8 +926,8 @@ export function App(): ReactNode {
   }, [setManifestStatus, setTables, setFilterCatalog]);
 
   useEffect(() => {
-    bootManifest(locale, bungieApiKey, false);
-  }, [locale, bungieApiKey, bootManifest]);
+    if (!isHistoryRoute) void ensureManifestInitialized();
+  }, [isHistoryRoute, ensureManifestInitialized]);
 
   useEffect(
     () => startAppUpdateWatcher(markAppUpdateAvailable),
@@ -895,6 +935,7 @@ export function App(): ReactNode {
   );
 
   const manifestReady =
+    !isHistoryRoute &&
     manifestLocale === locale &&
     (manifestIndexedEntryCount > 0 || manifestPhase === 'ready');
 
@@ -910,6 +951,7 @@ export function App(): ReactNode {
 
   useEffect(() => {
     if (diffTabOpen && sessionsCount === 0 && !diffTabActive) {
+      flushActiveInspectorDomScroll();
       useDiffBucketStore.getState().focusDiffTab();
     }
   }, [diffTabActive, diffTabOpen, sessionsCount]);
@@ -954,16 +996,19 @@ export function App(): ReactNode {
     hydrateEntrySummaries,
   ]);
 
-  // Run search whenever debouncedQuery, deepSearch, filters, sort, fuzzy
-  // settings, query logic, or indexed entry count changes
+  const deepSearchEnabled = isDeepSearchActive(debouncedQuery, deepSearch);
+  const deepQuery = stripDeepSearchPrefix(debouncedQuery).trim();
+  const useDeep = deepSearchEnabled && deepQuery.length > 0;
+
+  // Run committed searches and refresh them as indexed coverage grows.
   useEffect(() => {
-    const baseSearchKey = `${debouncedQuery}|${deepSearch ? '1' : '0'}|${sortMode}|${groupBy}|${JSON.stringify(filters)}|${fuzzySearch ? '1' : '0'}|${queryPrecedence}`;
-    const searchKey = `${baseSearchKey}|${fuzziness}`;
+    if (!manifestReady) return;
+    const baseSearchKey = JSON.stringify(useDeep
+      ? [debouncedQuery, useDeep, filters.table]
+      : [debouncedQuery, deepSearchEnabled, sortMode, groupBy, filters, fuzzySearch, queryPrecedence]);
+    const searchKey = useDeep ? baseSearchKey : `${baseSearchKey}|${fuzziness}`;
     const baseChanged = baseSearchKey !== lastBaseKeyRef.current;
     lastBaseKeyRef.current = baseSearchKey;
-    const trimmed = debouncedQuery.trim();
-    const hasDeepPrefix = /^deep:/i.test(trimmed);
-    const useDeep = (deepSearch || hasDeepPrefix) && trimmed.length > 0;
     const initialLimit = initialResultLimit(useDeep);
     const limitSearchKeyChanged = searchKey !== lastLimitSearchKeyRef.current;
     const seq = ++searchSeqRef.current;
@@ -981,13 +1026,6 @@ export function App(): ReactNode {
     const limitChanged = resultLimit !== lastResultLimitRef.current;
     lastResultLimitRef.current = resultLimit;
 
-    if (
-      manifestLocale !== locale ||
-      (manifestIndexedEntryCount === 0 && manifestPhase !== 'ready')
-    ) {
-      return;
-    }
-
     // The raw query can be ahead of its debounced search value. Do not issue a
     // second search for the previous query just because its result limit reset.
     if (useExplorerStore.getState().query !== debouncedQuery) {
@@ -996,10 +1034,8 @@ export function App(): ReactNode {
 
     const isLimitExpansion = resultLimit > initialLimit;
     const isBackgroundIndexRefresh =
-      !limitChanged && searchKey === lastSearchKeyRef.current;
-    const effectiveDeepQuery = hasDeepPrefix
-      ? trimmed.replace(/^deep:\s*/i, '').trim()
-      : trimmed;
+      !limitChanged && !useExplorerStore.getState().searching &&
+      searchKey === lastSearchKeyRef.current;
 
     // Debounce only fuzziness-slider drags (~120ms) so it feels smooth; toggle
     // and every other change (query/filters/sort) runs immediately.
@@ -1007,11 +1043,11 @@ export function App(): ReactNode {
       ? 0
       : isBackgroundIndexRefresh
         ? 500
-        : baseChanged || limitChanged
+        : baseChanged || limitChanged || searchKey === lastSearchKeyRef.current
           ? 0
           : 120;
 
-    const timer = window.setTimeout(() => {
+    const runSearch = (): void => {
       lastSearchKeyRef.current = searchKey;
       if (!isLimitExpansion && !isBackgroundIndexRefresh) {
         setSearching(true);
@@ -1019,10 +1055,10 @@ export function App(): ReactNode {
 
       const activeLimit = limitSearchKeyChanged ? initialLimit : resultLimit;
       const promise =
-        useDeep && effectiveDeepQuery.length > 0
-          ? manifestClient.deepSearch(effectiveDeepQuery, filters, activeLimit)
+        useDeep
+          ? manifestClient.deepSearch(deepQuery, filters, activeLimit)
           : manifestClient.search(
-              debouncedQuery,
+              deepSearchEnabled ? deepQuery : debouncedQuery,
               filters,
               sortMode,
               activeLimit,
@@ -1046,6 +1082,15 @@ export function App(): ReactNode {
             res.groups,
             res.versionDates,
             res.entryDatesStatus,
+            {
+              appliedSearch: {
+                query: debouncedQuery,
+                table: filters.table,
+                deepSearch,
+              },
+              hiddenUnnamedMatchCount: res.hiddenUnnamedMatchCount,
+              deepSearchCoverage: res.deepSearchCoverage,
+            },
           );
           setLoadingMore(false);
         })
@@ -1055,12 +1100,21 @@ export function App(): ReactNode {
             setLoadingMore(false);
           }
         });
-    }, delay);
+    };
 
+    if (delay === 0) {
+      runSearch();
+      return;
+    }
+    const timer = window.setTimeout(runSearch, delay);
     return () => window.clearTimeout(timer);
   }, [
+    committedSearch,
     debouncedQuery,
+    deepQuery,
     deepSearch,
+    deepSearchEnabled,
+    useDeep,
     filters,
     sortMode,
     groupBy,
@@ -1069,15 +1123,23 @@ export function App(): ReactNode {
     queryPrecedence,
     resultLimit,
     locale,
+    manifestReady,
     manifestIndexedEntryCount,
     manifestPhase,
     setSearchResults,
     setSearching,
   ]);
 
-  const isDeepSearchActive =
-    deepSearch || /^deep:/i.test(debouncedQuery.trim());
-  const loadMoreStep = isDeepSearchActive ? 1000 : 10_000;
+  useEffect(() => {
+    if (!isHistoryRoute) return;
+    searchSeqRef.current++;
+    const { query, deepSearch: enabled } = useExplorerStore.getState();
+    if (isDeepSearchActive(query, enabled)) manifestClient.cancelDeepSearch();
+    setSearching(false);
+    setLoadingMore(false);
+  }, [isHistoryRoute, setSearching]);
+
+  const loadMoreStep = useDeep ? 1000 : 10_000;
 
   const handleLoadMore = useCallback(() => {
     if (
@@ -1445,29 +1507,27 @@ export function App(): ReactNode {
     ? cacheKey(targetBucketItem.table, targetBucketItem.hash)
     : '';
 
-  // Warm each selected side even while the Diff tab is in the background. A
-  // cached payload stays visible during refreshes as additional tables load.
-  useEffect(() => {
-    if (!diffTabOpen) return;
-    const loadSide = (
-      item: (typeof baseBucketItem),
+  // Keep each cached side visible while its definition refreshes.
+  const loadDiffSide = useCallback(
+    (
+      item: DefinitionRef | null,
       setSide: typeof setBaseDetailState,
-    ): (() => void) => {
+    ): (() => void) | undefined => {
+      if (!diffTabOpen || isHistoryRoute) return;
       if (!item) {
         setSide({ key: '', detail: null, loading: false });
-        return () => undefined;
+        return;
       }
       const key = cacheKey(item.table, item.hash);
       const cached = detailCache.get(key) ?? null;
       const cachedTableCount = detailLoadedTableCounts.get(key) ?? 0;
       const shouldRefresh =
         !cached || Boolean(cached.isLite) || cachedTableCount < manifestLoadedTableCount;
-      setSide((previous) => ({
-        key,
-        detail: cached ?? (previous.key === key ? previous.detail : null),
-        loading: !cached && manifestReady,
-      }));
-      if (!manifestReady || !shouldRefresh) return () => undefined;
+      setSide((previous) => {
+        const detail = cached ?? (previous.key === key ? previous.detail : null);
+        return { key, detail, loading: !detail && manifestReady };
+      });
+      if (!manifestReady || !shouldRefresh) return;
 
       let cancelled = false;
       const refreshCount = manifestLoadedTableCount;
@@ -1483,89 +1543,88 @@ export function App(): ReactNode {
             );
           }
           if (!cancelled) {
-            setSide({ key, detail: full, loading: Boolean(full.isLite) });
+            setSide({ key, detail: full, loading: false });
           }
         })
-        .catch(() => {
+        .catch((err: unknown) => {
           if (!cancelled) {
-            setSide((previous) =>
-              previous.key === key ? { ...previous, loading: false } : previous,
-            );
+            setSide((previous) => {
+              if (previous.key !== key) return previous;
+              const detail = detailCache.get(key) ?? previous.detail;
+              const error = detail
+                ? null
+                : err instanceof Error
+                  ? err.message
+                  : 'Could not load definition.';
+              return { key, detail, loading: false, error };
+            });
           }
         });
       return () => {
         cancelled = true;
       };
-    };
-
-    const stopBase = loadSide(baseBucketItem, setBaseDetailState);
-    const stopTarget = loadSide(targetBucketItem, setTargetDetailState);
-    return () => {
-      stopBase();
-      stopTarget();
-    };
-  }, [
-    diffTabOpen,
-    baseBucketItem?.key,
-    targetBucketItem?.key,
-    manifestReady,
-    manifestLoadedTableCount,
-    locale,
-    manifestVersionSignature,
-  ]);
-
-  // Actions
-  const handleSelectTable = useCallback(
-    (table: string) => {
-      setTableFilter(table);
-      if (table !== 'all') {
-        const status = useExplorerStore
-          .getState()
-          .tables.find((t) => t.name === table);
-        if (status && !status.loaded && !status.loading) {
-          void manifestClient.loadTable(table).catch((err: unknown) => {
-            pushNotice({
-              tone: 'danger',
-              message:
-                err instanceof Error
-                  ? err.message
-                  : `Failed to load ${getShortTableName(table)}.`,
-            });
-          });
-        }
-      }
     },
-    [pushNotice, setTableFilter],
+    [diffTabOpen, isHistoryRoute, locale, manifestLoadedTableCount, manifestReady, manifestVersionSignature],
+  );
+  useEffect(
+    () => loadDiffSide(baseBucketItem, setBaseDetailState),
+    [baseBucketItem, diffRetries.base, loadDiffSide],
+  );
+  useEffect(
+    () => loadDiffSide(targetBucketItem, setTargetDetailState),
+    [targetBucketItem, diffRetries.target, loadDiffSide],
   );
 
+  const handleRetryDiffSide = useCallback((side: DiffSide) => {
+    const bucket = useDiffBucketStore.getState();
+    if (bucket.baseKey !== diffBaseKey || bucket.targetKey !== diffTargetKey) return;
+    setDiffRetries((current) => ({ ...current, [side]: current[side] + 1 }));
+  }, [diffBaseKey, diffTargetKey]);
+
+  // Actions
   const handleLoadTable = useCallback(
-    (table: string) => {
+    (table: string, announce = true) => {
+      if (tableLoadsInFlight.current.has(table)) return;
+      tableLoadsInFlight.current.add(table);
+      setTableLoadErrors((current) => {
+        if (!(table in current)) return current;
+        const next = { ...current };
+        delete next[table];
+        return next;
+      });
       void manifestClient
         .loadTable(table)
         .then(() => {
           setRefReloadCounter((c) => c + 1);
-          pushNotice({
-            tone: 'info',
-            message: `Loaded ${getShortTableName(table)}`,
-          });
+          if (announce) {
+            pushNotice({ tone: 'info', message: `Loaded ${getShortTableName(table)}` });
+          }
         })
         .catch((err: unknown) => {
-          pushNotice({
-            tone: 'danger',
-            message:
-              err instanceof Error
-                ? err.message
-                : `Failed to load ${getShortTableName(table)}.`,
-          });
+          const message = err instanceof Error
+            ? err.message
+            : `Failed to load ${getShortTableName(table)}.`;
+          setTableLoadErrors((current) => ({ ...current, [table]: message }));
+          pushNotice({ tone: 'danger', message });
+        })
+        .finally(() => {
+          tableLoadsInFlight.current.delete(table);
         });
     },
     [pushNotice],
   );
 
+  useEffect(() => {
+    if (!manifestReady || !selectedTableStatus || selectedTableStatus.loaded ||
+      selectedTableStatus.loading || tableLoadErrors[selectedTableStatus.name]) return;
+    handleLoadTable(selectedTableStatus.name, false);
+  }, [handleLoadTable, manifestReady, selectedTableStatus, tableLoadErrors]);
+
   const handleLoadAllTables = useCallback(() => {
     pushNotice({ tone: 'info', message: 'Loading remaining manifest tables…' });
-    void manifestClient
-      .loadAllTables()
+    const ready = isHistoryRoute ? bootManifest(locale, bungieApiKey) : Promise.resolve();
+    void ready
+      .then(() => manifestClient.loadAllTables())
       .then(() => {
         setRefReloadCounter((c) => c + 1);
         pushNotice({ tone: 'info', message: 'Loaded all manifest tables' });
@@ -1577,7 +1636,7 @@ export function App(): ReactNode {
             err instanceof Error ? err.message : 'Failed loading all manifest tables.',
         });
       });
-  }, [pushNotice]);
+  }, [bootManifest, bungieApiKey, isHistoryRoute, locale, pushNotice]);
 
   const handleCheckUpdates = useCallback(() => {
     void checkForAppUpdate().then((result) => {
@@ -1586,8 +1645,9 @@ export function App(): ReactNode {
       }
     });
 
-    void manifestClient
-      .checkForUpdates()
+    const ready = isHistoryRoute ? bootManifest(locale, bungieApiKey) : Promise.resolve();
+    void ready
+      .then(() => manifestClient.checkForUpdates())
       .then((res) => {
         if (res.error) {
           pushNotice({ tone: 'warn', message: res.error });
@@ -1612,7 +1672,7 @@ export function App(): ReactNode {
           message: err instanceof Error ? err.message : 'Update check failed.',
         });
       });
-  }, [bootManifest, bungieApiKey, locale, markAppUpdateAvailable, pushNotice]);
+  }, [bootManifest, bungieApiKey, isHistoryRoute, locale, markAppUpdateAvailable, pushNotice]);
 
   const handleReloadApp = useCallback(() => {
     // Reloading the current document naturally retains its URL hash.
@@ -1681,22 +1741,20 @@ export function App(): ReactNode {
         return;
       }
 
-      const searchState = useExplorerStore.getState();
-      useSearchHistoryStore.getState().recordSearch(
-        searchState.query,
-        {
-          table: hasPositiveTableScopeInQuery(searchState.query)
-            ? 'all'
-            : searchState.filters.table,
-          deepSearch: searchState.deepSearch,
-        },
-        'result',
-      );
+      const appliedSearch = useExplorerStore.getState().appliedSearch;
+      if (appliedSearch) {
+        const { query, table, deepSearch: appliedDeepSearch } = appliedSearch;
+        useSearchHistoryStore.getState().recordSearch(
+          query,
+          { table, deepSearch: appliedDeepSearch },
+          'result',
+        );
+      }
 
       const wasMobileInspectorOpen = useExplorerStore.getState().mobileInspectorOpen;
       flushActiveInspectorDomScroll();
-      const rawFilter = item.deepMatch
-        ? useExplorerStore.getState().query.trim().replace(/^deep:\s*/i, '').trim()
+      const rawFilter = item.deepMatch && appliedSearch
+        ? stripDeepSearchPrefix(appliedSearch.query).trim()
         : undefined;
 
       // Clicking any entry in the searchable results pane always opens a new tab on Pretty.
@@ -1863,33 +1921,40 @@ export function App(): ReactNode {
     [switchSession, syncBrowserHistory],
   );
 
-  // Global keyboard shortcuts (capture phase so '/' reliably jumps to search without typing '/')
+  const handleResultKey = useCallback((key: string): boolean => {
+    const state = useExplorerStore.getState();
+    const { selectedResultIndex, results, resultGroups, collapsedResultGroups } = state;
+    if (key === 'Enter' && results[selectedResultIndex]) {
+      handleOpenResult(results[selectedResultIndex]);
+      return true;
+    }
+    if (results.length === 0) return false;
+    const direction = key === 'ArrowDown' || key === 'j' ? 1
+      : key === 'ArrowUp' || key === 'k' ? -1
+        : null;
+    if (direction === null) return false;
+    state.setSelectedResultIndex(
+      nextVisibleResultIndex(
+        selectedResultIndex,
+        direction,
+        results,
+        groupBy,
+        resultGroups,
+        collapsedResultGroups,
+      ),
+    );
+    return true;
+  }, [groupBy, handleOpenResult]);
+
+  // Capture the search shortcuts before the browser inserts text or opens its UI.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape' && document.querySelector('[data-select-open]')) {
-        return;
-      }
-      if (
-        event.target instanceof HTMLElement &&
-        event.target.closest('[data-select-popup]')
-      ) {
-        return;
-      }
-      if (
-        event.key !== 'Escape' &&
-        !(event.altKey && event.key.toLowerCase() === 'w') &&
-        event.target instanceof HTMLElement &&
-        event.target.closest('[data-select-trigger]')
-      ) {
-        return;
-      }
-      if (
-        event.key === 'Enter' &&
-        event.target instanceof HTMLElement &&
-        event.target.closest('[data-group-header], [data-sticky-group-indicator]')
-      ) {
-        return;
-      }
+      if (event.isComposing || event.defaultPrevented) return;
+      const target = event.target instanceof Element ? event.target : document.activeElement;
+      const overlay = '[role="dialog"], [data-popover], [data-select-popup]';
+      if (target?.closest(overlay)) return;
+      if (event.key === 'Escape' && document.querySelector(overlay)) return;
+      const interactive = Boolean(target?.closest(INTERACTIVE_CONTROL));
 
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
@@ -1901,13 +1966,13 @@ export function App(): ReactNode {
         return;
       }
 
-      if (event.altKey && event.key === 'ArrowLeft') {
+      if (!interactive && event.altKey && event.key === 'ArrowLeft') {
         event.preventDefault();
         handleNavigateBack();
         return;
       }
 
-      if (event.altKey && event.key === 'ArrowRight') {
+      if (!interactive && event.altKey && event.key === 'ArrowRight') {
         event.preventDefault();
         handleNavigateForward();
         return;
@@ -1934,7 +1999,7 @@ export function App(): ReactNode {
         !event.ctrlKey &&
         !event.metaKey &&
         !event.altKey &&
-        !isTextInputTarget(event.target)
+        !isTextInputTarget(target)
       ) {
         event.preventDefault();
         event.stopPropagation();
@@ -1946,18 +2011,21 @@ export function App(): ReactNode {
         return;
       }
 
-      if (isEditableTarget(event.target)) {
+      if (isEditableTarget(target)) {
+        if (target === searchInputRef.current) return;
         const isClosedSelectTrigger =
-          event.target instanceof HTMLElement &&
-          Boolean(event.target.closest('[data-select-trigger]')) &&
+          target instanceof HTMLElement &&
+          Boolean(target.closest('[data-select-trigger]')) &&
           !document.querySelector('[data-select-open]');
         if (!(event.key === 'Escape' && isClosedSelectTrigger)) {
           if (event.key === 'Escape') {
-            (event.target as HTMLElement).blur();
+            (target as HTMLElement).blur();
           }
           return;
         }
       }
+
+      if (isHistoryRoute) return;
 
       if (event.key === '?' && !event.ctrlKey && !event.metaKey) {
         event.preventDefault();
@@ -1970,9 +2038,6 @@ export function App(): ReactNode {
           setHelpOpen(false);
           return;
         }
-        if (document.querySelector('[role="dialog"]')) {
-          return;
-        }
         if (liveDiffTabActive) {
           useDiffBucketStore.getState().closeDiffTab();
           if (sessionsCount === 0) setMobileInspectorOpen(false);
@@ -1982,43 +2047,9 @@ export function App(): ReactNode {
         return;
       }
 
-      if (event.key === 'ArrowDown' || event.key === 'j') {
-        if (results.length > 0) {
-          event.preventDefault();
-          setSelectedResultIndex(
-            nextVisibleResultIndex(
-              selectedResultIndex,
-              1,
-              results,
-              groupBy,
-              resultGroups,
-              collapsedResultGroups,
-            ),
-          );
-        }
-        return;
-      }
-
-      if (event.key === 'ArrowUp' || event.key === 'k') {
-        if (results.length > 0) {
-          event.preventDefault();
-          setSelectedResultIndex(
-            nextVisibleResultIndex(
-              selectedResultIndex,
-              -1,
-              results,
-              groupBy,
-              resultGroups,
-              collapsedResultGroups,
-            ),
-          );
-        }
-        return;
-      }
-
-      if (event.key === 'Enter' && results[selectedResultIndex]) {
+      if (interactive) return;
+      if (!event.ctrlKey && !event.metaKey && !event.altKey && handleResultKey(event.key)) {
         event.preventDefault();
-        handleOpenResult(results[selectedResultIndex]!);
         return;
       }
 
@@ -2085,20 +2116,13 @@ export function App(): ReactNode {
     detail,
     handleNavigateBack,
     handleNavigateForward,
-    handleOpenResult,
-    groupBy,
+    handleResultKey,
     helpOpen,
+    isHistoryRoute,
     pushNotice,
-    results,
-    resultGroups,
-    collapsedResultGroups,
-    selectedResultIndex,
     sessionsCount,
     setActiveTab,
     setMobileInspectorOpen,
-    setSelectedResultIndex,
-    diffTabActive,
-    diffTabOpen,
   ]);
 
   // The inspector owns the leftover width on desktop, so the results list keeps
@@ -2121,7 +2145,9 @@ export function App(): ReactNode {
         onOpenHelp={handleOpenHelp}
         onOpenChangelog={handleOpenChangelog}
         onLocaleChange={handleLocaleChange}
-        onSelectTable={handleSelectTable}
+        onSelectTable={setTableFilter}
+        onSearchCommit={commitSearch}
+        onResultKey={handleResultKey}
         diffCount={diffBucketItems.length}
         diffTabOpen={diffTabOpen}
         onOpenDiff={handleOpenDiffFromMenu}
@@ -2166,6 +2192,7 @@ export function App(): ReactNode {
               versionIndex={historyVersionIndex}
               onSelectVersion={selectHistoryVersion}
               onNavigateExplorer={navigateExplorerDefinition}
+              ensureManifestInitialized={ensureManifestInitialized}
             />
           </Suspense>
         ) : (
@@ -2175,7 +2202,7 @@ export function App(): ReactNode {
               collapsed={railCollapsed}
               onToggleCollapse={handleToggleRail}
               onResize={handleRailResize}
-              onSelectTable={handleSelectTable}
+              onSelectTable={setTableFilter}
               onLoadTable={handleLoadTable}
               onLoadAllTables={handleLoadAllTables}
             />
@@ -2194,8 +2221,9 @@ export function App(): ReactNode {
                 onLoadAll={handleLoadAll}
                 loadMoreStep={loadMoreStep}
                 loadingMore={loadingMore}
-                hiddenUnnamedCount={hiddenUnnamedCount}
-                scopeEntryCount={scopeEntryCount}
+                selectedTableError={tableLoadErrors[filters.table]}
+                onRetryTable={handleLoadTable}
+                onBeforeFocusDiff={flushActiveInspectorDomScroll}
               />
             )}
 
@@ -2229,6 +2257,9 @@ export function App(): ReactNode {
                   }
                   baseLoading={baseDetailState.key === activeBaseKey && baseDetailState.loading}
                   targetLoading={targetDetailState.key === activeTargetKey && targetDetailState.loading}
+                  baseError={baseDetailState.key === activeBaseKey ? baseDetailState.error : null}
+                  targetError={targetDetailState.key === activeTargetKey ? targetDetailState.error : null}
+                  onRetrySide={handleRetryDiffSide}
                   clarityEntry={clarityEntry}
                   clarityLoading={clarityLoading}
                   showClarity={showClarityDescriptions}

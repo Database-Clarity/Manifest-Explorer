@@ -1,5 +1,7 @@
 import {
+  lazy,
   memo,
+  Suspense,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -19,6 +21,7 @@ import {
   fetchItemHistory,
   fetchManifestRelease,
   reconstructRemovedSnapshot,
+  reconstructRevisionPair,
   reconstructRevisionSnapshot,
   type HistoryManifestIndex,
   type HistoryVersionMeta,
@@ -46,10 +49,10 @@ import {
   resolveManifestPatchNote,
 } from '../../data/manifestPatchNotes';
 import { BungieIcon } from '../BungieIcon';
-import { JsonDiffView } from '../inspector/JsonDiffView';
 import { JsonTree } from '../inspector/JsonTree';
 import {
   ArrowLeftIcon,
+  ArrowUpIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   ExternalLinkIcon,
@@ -67,10 +70,15 @@ import {
 } from './historyBuckets';
 import styles from './ManifestHistoryPage.module.scss';
 
+const JsonDiffView = lazy(() =>
+  import('../inspector/JsonDiffView').then(({ JsonDiffView }) => ({ default: JsonDiffView })),
+);
+
 export interface ManifestHistoryPageProps {
   versionIndex: number | null;
   onSelectVersion: (versionIndex: number, replace?: boolean) => void;
   onNavigateExplorer: (table: string, hash: number) => void;
+  ensureManifestInitialized?: () => Promise<void>;
 }
 
 type ChangeKind = keyof ReleaseTableChanges;
@@ -144,7 +152,6 @@ const EMPTY_OVERVIEW_WORKSPACE: HistoryOverviewWorkspace =
   createHistoryOverviewWorkspace();
 
 const RELEASE_KINDS: readonly ChangeKind[] = ['a', 'm', 'r', 'u', 'c'];
-const releaseTupleSearchText = new WeakMap<ReleaseItemTuple, Map<string, string>>();
 // Re-created `ChangedEntry` objects defeat `memo(EntryCard)` and churn hundreds
 // of objects on every search keystroke. Cache one entry per release tuple/kind;
 // the release object identity bounds the cache lifetime.
@@ -190,7 +197,7 @@ function entryFromReleaseTuple(
 
   const tableLabel = friendlyTableName(table);
   const entry: ChangedEntry = {
-    key: `${table}:${tuple[0]}:${kind}`,
+    key: `${release.v}:${table}:${tuple[0] >>> 0}:${kind}`,
     table,
     hash: tuple[0] >>> 0,
     name: tuple[1] || `${tableLabel} ${tuple[0]}`,
@@ -207,20 +214,28 @@ function entryFromReleaseTuple(
   return entry;
 }
 
-function tupleSearchText(tuple: ReleaseItemTuple, table: string): string {
-  let byTable = releaseTupleSearchText.get(tuple);
-  if (!byTable) {
-    byTable = new Map();
-    releaseTupleSearchText.set(tuple, byTable);
+type ReleaseSearchIndex = Map<string, Partial<Record<ChangeKind, string[]>>>;
+const releaseSearchIndexes = new WeakMap<ManifestReleaseSummary, ReleaseSearchIndex>();
+
+function getReleaseSearchIndex(release: ManifestReleaseSummary): ReleaseSearchIndex {
+  const cached = releaseSearchIndexes.get(release);
+  if (cached) return cached;
+  const index: ReleaseSearchIndex = new Map();
+  for (const [table, changes] of Object.entries(release.tables)) {
+    const tableLabel = friendlyTableName(table);
+    const tableTerms = ` ${table} ${tableLabel}`.toLowerCase();
+    const byKind: Partial<Record<ChangeKind, string[]>> = {};
+    for (const kind of RELEASE_KINDS) {
+      const tuples = changes[kind];
+      if (!tuples?.length) continue;
+      byKind[kind] = tuples.map(([hash, name, subtitle]) =>
+        `${name || `${tableLabel} ${hash}`} ${subtitle || tableLabel} ${hash}`.toLowerCase() + tableTerms,
+      );
+    }
+    index.set(table, byKind);
   }
-  const cached = byTable.get(table);
-  if (cached !== undefined) return cached;
-  const tableLabel = friendlyTableName(table);
-  const text =
-    `${tuple[1] || `${tableLabel} ${tuple[0]}`} ${tuple[2] || tableLabel} ${tuple[0]} ${table} ${tableLabel}`
-      .toLowerCase();
-  byTable.set(table, text);
-  return text;
+  releaseSearchIndexes.set(release, index);
+  return index;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -284,6 +299,62 @@ const EntryCard = memo(function EntryCard({
   );
 });
 
+interface ReleaseGroup {
+  table: string;
+  tuplesByKind: Record<ChangeKind, readonly ReleaseItemTuple[]>;
+  countsByKind: Record<ChangeKind, number>;
+  count: number;
+}
+
+interface OverviewRow {
+  group: ReleaseGroup;
+  kind: 'header' | 'cards' | 'footer';
+  offset: number;
+  top: number;
+  height: number;
+  last: boolean;
+  shown: number;
+  open: boolean;
+}
+
+const OVERVIEW_GAP = 10;
+const OVERVIEW_OVERSCAN = 210;
+
+function overviewRowAt(rows: readonly OverviewRow[], y: number): number {
+  let first = 0;
+  let last = rows.length;
+  while (first < last) {
+    const middle = Math.floor((first + last) / 2);
+    const row = rows[middle]!;
+    if (row.top + row.height <= y) first = middle + 1;
+    else last = middle;
+  }
+  return first;
+}
+
+function overviewRowEntries(
+  release: ManifestReleaseSummary,
+  group: ReleaseGroup,
+  offset: number,
+  count: number,
+  date: string,
+): ChangedEntry[] {
+  const entries: ChangedEntry[] = [];
+  for (const kind of RELEASE_KINDS) {
+    const tuples = group.tuplesByKind[kind];
+    if (offset >= tuples.length) {
+      offset -= tuples.length;
+      continue;
+    }
+    for (let index = offset; index < tuples.length && entries.length < count; index += 1) {
+      entries.push(entryFromReleaseTuple(release, group.table, kind, tuples[index]!, date));
+    }
+    if (entries.length >= count) break;
+    offset = 0;
+  }
+  return entries;
+}
+
 const ReleaseOverview = memo(function ReleaseOverview({
   release,
   activeVersion,
@@ -301,6 +372,14 @@ const ReleaseOverview = memo(function ReleaseOverview({
   const patchNote = resolveManifestPatchNote(releaseDate);
   const overviewScrollRef = useRef<HTMLDivElement | null>(null);
   const overviewScrollTopRef = useRef<number | null>(null);
+  const searchRowRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const headerObserverRef = useRef<ResizeObserver | null>(null);
+  const pendingFocus = useRef<{ row: number; button: number } | null>(null);
+  const [focusedRow, setFocusedRow] = useState<number | null>(null);
+  const [metrics, setMetrics] = useState({ width: 0, height: 0, top: 0, rem: 16, touch: false });
+  const [headerHeights, setHeaderHeights] = useState<Record<string, number>>({});
+  const [scrollTop, setScrollTop] = useState(0);
   const savedOverview = useHistoryWorkspaceStore(
     (state) => state.overviews[String(release.v)],
   );
@@ -308,11 +387,12 @@ const ReleaseOverview = memo(function ReleaseOverview({
   const updateOverview = useHistoryWorkspaceStore((state) => state.updateOverview);
   const kindFilter = overviewWorkspace.kindFilter;
   const search = overviewWorkspace.search;
-  const searchKey = useDeferredValue(search).trim();
+  const deferredSearch = useDeferredValue(search);
+  const searchKey = deferredSearch.trim();
+  const searchPending = search.trim() !== searchKey;
   // Typing must stay instant on releases with 61k entries: the cheap input
   // update renders immediately while the expensive tuple filtering below runs
   // at a lower priority against the deferred query.
-  const deferredSearch = searchKey;
   const isSearching = searchKey.length > 0;
   const manualBucketOverrides = overviewWorkspace.manualBucketOverrides;
   const searchBucketOverrides =
@@ -328,13 +408,14 @@ const ReleaseOverview = memo(function ReleaseOverview({
   }, [overviewWorkspace.searchBucketState.query, release.v, searchKey, updateOverview]);
   const openBucketOverrides = isSearching ? searchBucketOverrides : manualBucketOverrides;
   const showCounts = overviewWorkspace.visibleCategoryCounts;
+  const searchIndex = useMemo(() => getReleaseSearchIndex(release), [release]);
   const allKindCounts = useMemo(() => countReleaseKinds(release.tables), [release]);
   const allEntryCount = RELEASE_KINDS.reduce(
     (total, kind) => total + allKindCounts[kind],
     0,
   );
-  const groups = useMemo(() => {
-    const query = deferredSearch.trim().toLowerCase();
+  const groups = useMemo<ReleaseGroup[]>(() => {
+    const query = searchKey.toLowerCase();
     const tables = Object.entries(release.tables).map(([table, changes]) => {
       const tuplesByKind = {} as Record<ChangeKind, readonly ReleaseItemTuple[]>;
       const countsByKind: Record<ChangeKind, number> = {
@@ -345,6 +426,7 @@ const ReleaseOverview = memo(function ReleaseOverview({
         c: 0,
       };
 
+      const haystacks = searchIndex.get(table);
       for (const kind of RELEASE_KINDS) {
         const tuples = changes[kind] ?? [];
         if (kindFilter !== 'all' && kindFilter !== kind) {
@@ -352,7 +434,7 @@ const ReleaseOverview = memo(function ReleaseOverview({
           continue;
         }
         const matchingTuples = query
-          ? tuples.filter((tuple) => tupleSearchText(tuple, table).includes(query))
+          ? tuples.filter((_, index) => haystacks?.[kind]?.[index]?.includes(query))
           : tuples;
         tuplesByKind[kind] = matchingTuples;
         countsByKind[kind] = matchingTuples.length;
@@ -368,12 +450,62 @@ const ReleaseOverview = memo(function ReleaseOverview({
       .sort((a, b) =>
         friendlyTableName(a.table).localeCompare(friendlyTableName(b.table)),
       );
-  }, [deferredSearch, kindFilter, release]);
+  }, [kindFilter, release, searchIndex, searchKey]);
   const allVisibleGroupsOpen =
     groups.length > 0 &&
     groups.every((group) =>
       isBucketExpanded(group.table, openBucketOverrides, isSearching),
     );
+  const matchCount = useMemo(() => groups.reduce((count, group) => count + group.count, 0), [groups]);
+  const columns = Math.max(1, Math.floor((metrics.width - metrics.rem * 0.625 - 2) / (metrics.rem * 22.375)));
+  const observeHeader = useCallback((element: HTMLDivElement | null) => {
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const observer = (headerObserverRef.current ??= new ResizeObserver((entries) => {
+      setHeaderHeights((current) => {
+        let next = current;
+        for (const { target, borderBoxSize } of entries) {
+          const table = target.getAttribute('data-overview-header');
+          const height = borderBoxSize?.[0]?.blockSize ?? target.getBoundingClientRect().height;
+          if (!table || height <= 0 || current[table] === height) continue;
+          if (next === current) next = { ...current };
+          next[table] = height;
+        }
+        return next;
+      });
+    }));
+    observer.observe(element, { box: 'border-box' });
+    return () => observer.unobserve(element);
+  }, []);
+  const { rows, height: listHeight } = useMemo(() => {
+    const rows: OverviewRow[] = [];
+    let top = 0;
+    for (const group of groups) {
+      const open = isBucketExpanded(group.table, openBucketOverrides, isSearching);
+      const shown = open ? Math.min(group.count, showCounts[group.table] ?? 120) : 0;
+      const addRow = (kind: OverviewRow['kind'], offset: number, height: number): void => {
+        rows.push({ group, kind, offset, top, height, shown, open, last: false });
+        top += height;
+      };
+      addRow('header', 0, headerHeights[group.table] ?? metrics.rem * 2.75);
+      for (let offset = 0; offset < shown; offset += columns) {
+        addRow('cards', offset, metrics.rem * 3.625);
+      }
+      if (open && shown < group.count) addRow('footer', shown, metrics.touch ? 60 : 44);
+      rows.at(-1)!.last = true;
+      top += OVERVIEW_GAP;
+    }
+    return { rows, height: Math.max(0, top - OVERVIEW_GAP) };
+  }, [columns, groups, headerHeights, isSearching, metrics.rem, metrics.touch, openBucketOverrides, showCounts]);
+  const windowed = metrics.height > 0 || typeof ResizeObserver !== 'undefined';
+  const firstRow = windowed ? overviewRowAt(rows, scrollTop - metrics.top - OVERVIEW_OVERSCAN) : 0;
+  const lastRow = windowed
+    ? Math.min(rows.length, overviewRowAt(rows, scrollTop - metrics.top + (metrics.height || 600) + OVERVIEW_OVERSCAN) + 1)
+    : rows.length;
+  const visibleRowIndexes = Array.from({ length: lastRow - firstRow }, (_, index) => firstRow + index);
+  if (focusedRow !== null && focusedRow < rows.length) {
+    if (focusedRow < firstRow) visibleRowIndexes.unshift(focusedRow);
+    if (focusedRow >= lastRow) visibleRowIndexes.push(focusedRow);
+  }
 
   const setBucketOpen = useCallback(
     (table: string, open: boolean) => {
@@ -436,7 +568,9 @@ const ReleaseOverview = memo(function ReleaseOverview({
 
   const handleOverviewScroll = useCallback(() => {
     if (isActive && overviewScrollRef.current) {
-      overviewScrollTopRef.current = overviewScrollRef.current.scrollTop;
+      const top = overviewScrollRef.current.scrollTop;
+      overviewScrollTopRef.current = top;
+      setScrollTop(top);
     }
   }, [isActive]);
   const handleOpenEntry = useCallback(
@@ -454,8 +588,74 @@ const ReleaseOverview = memo(function ReleaseOverview({
       const scrollTop = overviewScrollTopRef.current ?? overviewWorkspace.scrollTop;
       overviewScrollTopRef.current = scrollTop;
       overviewScrollRef.current.scrollTop = scrollTop;
+      setScrollTop(overviewScrollRef.current.scrollTop);
     }
   }, [isActive, release.v]);
+
+  useLayoutEffect(() => {
+    const scroll = overviewScrollRef.current;
+    const list = listRef.current;
+    if (!scroll || !list) return;
+    const update = (): void => {
+      if (scroll.clientHeight === 0) return;
+      const height = scroll.clientHeight;
+      const width = list.clientWidth;
+      const top = list.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop;
+      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const touch = window.matchMedia?.('(max-width: 700px), (pointer: coarse)').matches ?? false;
+      setMetrics((prior) =>
+        prior.height === height && prior.width === width && prior.top === top && prior.rem === rem && prior.touch === touch
+          ? prior
+          : { height, width, top, rem, touch },
+      );
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(update);
+    observer.observe(scroll);
+    observer.observe(list);
+    if (searchRowRef.current) observer.observe(searchRowRef.current.parentElement!);
+    if (scroll.firstElementChild) observer.observe(scroll.firstElementChild);
+    return () => observer.disconnect();
+  }, [groups.length > 0, isActive]);
+
+  const showEntries = (row: OverviewRow, count: number): void => {
+    // Keep keyboard focus near the former footer when its cards are revealed.
+    const firstNewRow = Math.floor(row.shown / columns);
+    const rowIndex = overviewRowAt(rows, row.top) - Math.ceil(row.shown / columns) + firstNewRow;
+    pendingFocus.current = { row: rowIndex, button: row.shown % columns };
+    setFocusedRow(rowIndex);
+    updateOverview(release.v, (current) => ({
+      ...current,
+      visibleCategoryCounts: { ...current.visibleCategoryCounts, [row.group.table]: count },
+    }));
+  };
+
+  useLayoutEffect(() => {
+    const target = pendingFocus.current;
+    if (!target) return;
+    const row = listRef.current?.querySelector(`[data-overview-row="${target.row}"]`);
+    const buttons = row?.querySelectorAll('button');
+    const button = buttons?.[target.button < 0 ? buttons.length - 1 : target.button];
+    if (!button) return;
+    pendingFocus.current = null;
+    button.focus({ preventScroll: true });
+    button.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  });
+
+  const handleOverviewTab = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (event.key !== 'Tab' || event.defaultPrevented) return;
+    const item = (event.target as HTMLElement).closest<HTMLElement>('[data-overview-row]');
+    if (!item) return;
+    const buttons = item.querySelectorAll('button');
+    const edge = event.shiftKey ? buttons[0] : buttons[buttons.length - 1];
+    if (event.target !== edge) return;
+    const next = Number(item.dataset.overviewRow) + (event.shiftKey ? -1 : 1);
+    if (next < 0 || next >= rows.length || listRef.current?.querySelector(`[data-overview-row="${next}"]`)) return;
+    event.preventDefault();
+    pendingFocus.current = { row: next, button: event.shiftKey ? -1 : 0 };
+    setFocusedRow(next);
+  };
 
   useEffect(
     () => () => {
@@ -477,6 +677,10 @@ const ReleaseOverview = memo(function ReleaseOverview({
       ref={overviewScrollRef}
       className={styles.overviewScroll}
       onScroll={handleOverviewScroll}
+      onKeyDown={handleOverviewTab}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setFocusedRow(null);
+      }}
     >
       <header className={styles.releaseHeader}>
         <div>
@@ -539,7 +743,7 @@ const ReleaseOverview = memo(function ReleaseOverview({
             </button>
           ))}
         </div>
-        <div className={styles.overviewSearchRow}>
+        <div className={styles.overviewSearchRow} ref={searchRowRef}>
           {groups.length > 0 && (
             <button
               type="button"
@@ -560,50 +764,44 @@ const ReleaseOverview = memo(function ReleaseOverview({
             aria-label="Search changed entries"
             clearLabel="Clear entry search"
           />
+          {(search.trim() || searchPending) && (
+            <span className={styles.searchCount} role="status" aria-busy={searchPending}
+              title={searchPending ? 'Updating search results' : undefined}>
+              {formatCount(matchCount)} {matchCount === 1 ? 'match' : 'matches'}
+              {searchPending && <span className={styles.searchPending} aria-hidden="true" />}
+            </span>
+          )}
         </div>
       </div>
 
       {groups.length === 0 ? (
         <p className={styles.emptyMessage}>No changed entries match this filter.</p>
       ) : (
-        <div className={styles.tableGroups}>
-          {groups.map((group) => {
+        <div
+          ref={listRef}
+          className={styles.tableGroups}
+          style={{ height: listHeight, '--overview-columns': columns } as CSSProperties}
+        >
+          {visibleRowIndexes.map((index) => {
+            const row = rows[index]!;
+            const { group, kind: rowKind, open: isOpen } = row;
             const { table } = group;
-            const showLimit = showCounts[table] ?? 120;
-            const isOpen = isBucketExpanded(table, openBucketOverrides, isSearching);
-            const shown: ChangedEntry[] = [];
-            if (isOpen) {
-              for (const kind of RELEASE_KINDS) {
-                for (const tuple of group.tuplesByKind[kind]) {
-                  if (shown.length >= showLimit) break;
-                  shown.push(entryFromReleaseTuple(release, table, kind, tuple, releaseDate));
-                }
-                if (shown.length >= showLimit) break;
-              }
-            }
-            const groupId = `history-group-${release.v}-${encodeURIComponent(table)}`;
-            return (
-              <section className={styles.tableGroup} key={table}>
+            let content: ReactNode;
+            if (rowKind === 'header') {
+              content = (
                 <button
                   type="button"
                   className={styles.tableGroupSummary}
                   aria-expanded={isOpen}
-                  aria-controls={groupId}
                   onClick={() => setBucketOpen(table, !isOpen)}
                 >
                   <span className={styles.tableGroupTitle}>
                     <ChevronRightIcon
-                      className={
-                        isOpen
-                          ? `${styles.bucketChevron} ${styles.bucketChevronOpen}`
-                          : styles.bucketChevron
-                      }
+                      className={isOpen ? `${styles.bucketChevron} ${styles.bucketChevronOpen}` : styles.bucketChevron}
                       size={14}
                     />
                     <span className={styles.tableGroupName}>{friendlyTableName(table)}</span>
-                    <span className={styles.entryTotal}>
-                      {formatBucketEntryCount(group.count)}
-                    </span>
+                    <span className={styles.entryTotal}>{formatBucketEntryCount(group.count)}</span>
                   </span>
                   <span className={styles.tableGroupAside}>
                     <span className={styles.tableKindCounts}>
@@ -623,10 +821,7 @@ const ReleaseOverview = memo(function ReleaseOverview({
                       <span className={styles.diffBar} aria-hidden="true">
                         {RELEASE_KINDS.map((kind) => {
                           if (kind === 'c') return null;
-                          const count =
-                            kind === 'u'
-                              ? group.countsByKind.u + group.countsByKind.c
-                              : group.countsByKind[kind];
+                          const count = kind === 'u' ? group.countsByKind.u + group.countsByKind.c : group.countsByKind[kind];
                           if (count === 0) return null;
                           const barKind = kind === 'u' ? 'other' : kind;
                           return (
@@ -641,62 +836,61 @@ const ReleaseOverview = memo(function ReleaseOverview({
                     )}
                   </span>
                 </button>
-                <div id={groupId} className={styles.tableGroupContent}>
-                  {isOpen && (
-                    <>
-                      <div className={styles.entryGrid}>
-                        {shown.map((entry) => (
-                          <EntryCard
-                            entry={entry}
-                            onOpen={handleOpenEntry}
-                            isActive={entry.key === activeKey}
-                            key={entry.key}
-                          />
-                        ))}
-                      </div>
-                      {group.count > shown.length && (
-                        <div className={styles.showMoreActions}>
-                          {group.count - shown.length > 250 && (
-                            <button
-                              type="button"
-                              className={styles.showMore}
-                              onClick={() =>
-                                updateOverview(release.v, (current) => ({
-                                  ...current,
-                                  visibleCategoryCounts: {
-                                    ...current.visibleCategoryCounts,
-                                    [table]: Math.min(group.count, showLimit + 250),
-                                  },
-                                }))
-                              }
-                            >
-                              Show 250 more
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className={styles.showMore}
-                            onClick={() =>
-                              updateOverview(release.v, (current) => ({
-                                ...current,
-                                visibleCategoryCounts: {
-                                  ...current.visibleCategoryCounts,
-                                  [table]: group.count,
-                                },
-                              }))
-                            }
-                          >
-                            Show all ({formatCount(group.count - shown.length)} remaining)
-                          </button>
-                        </div>
-                      )}
-                    </>
-                  )}
+              );
+            } else if (rowKind === 'cards') {
+              const entries = overviewRowEntries(release, group, row.offset, Math.min(columns, row.shown - row.offset), releaseDate);
+              content = (
+                <div className={styles.entryGrid}>
+                  {entries.map((entry) => (
+                    <EntryCard entry={entry} onOpen={handleOpenEntry} isActive={entry.key === activeKey} key={entry.key} />
+                  ))}
                 </div>
-              </section>
+              );
+            } else {
+              const remaining = group.count - row.shown;
+              content = (
+                <div className={styles.showMoreActions}>
+                  {remaining > 250 && (
+                    <button type="button" className={styles.showMore} onClick={() => showEntries(row, row.shown + 250)}>
+                      Show 250 more
+                    </button>
+                  )}
+                  <button type="button" className={styles.showMore} onClick={() => showEntries(row, group.count)}>
+                    Show all ({formatCount(remaining)} remaining)
+                  </button>
+                </div>
+              );
+            }
+            return (
+              <div
+                className={styles.tableGroup}
+                data-first={rowKind === 'header' || undefined}
+                data-last={row.last || undefined}
+                data-overview-header={rowKind === 'header' ? table : undefined}
+                data-overview-row={index}
+                key={`${table}:${rowKind}:${rowKind === 'cards' ? row.offset : 0}`}
+                ref={rowKind === 'header' ? observeHeader : undefined}
+                onFocus={() => setFocusedRow(index)}
+                style={{ top: row.top, height: rowKind === 'header' ? undefined : row.height }}
+              >
+                {content}
+              </div>
             );
           })}
         </div>
+      )}
+      {scrollTop > Math.max(500, metrics.height) && (
+        <button
+          type="button"
+          className={styles.backToSearch}
+          onClick={() => {
+            overviewScrollRef.current?.scrollTo({ top: 0 });
+            searchRowRef.current?.querySelector('input')?.focus({ preventScroll: true });
+          }}
+          title="Back to release search"
+        >
+          <ArrowUpIcon size={14} /> Back to search
+        </button>
       )}
     </div>
   );
@@ -705,11 +899,13 @@ const ReleaseOverview = memo(function ReleaseOverview({
 export const EntryDiffPanel = memo(function EntryDiffPanel({
   entry,
   onNavigateExplorer,
+  ensureManifestInitialized,
   initialJsonState,
   onJsonStateChange,
 }: {
   entry: ChangedEntry;
   onNavigateExplorer: (table: string, hash: number) => void;
+  ensureManifestInitialized?: () => Promise<void>;
   initialJsonState?: EntryJsonState;
   onJsonStateChange: (key: string, patch: Partial<EntryJsonState>) => void;
 }): ReactNode {
@@ -750,8 +946,14 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
     setRevisions([]);
     setHistoryError(null);
     setLoading(true);
+    const loadDefinition = async (): Promise<DefinitionDetailPayload | null> => {
+      await ensureManifestInitialized?.();
+      if (!active) return null;
+      const detail = await manifestClient.getDefinition(entry.table, entry.hash, true);
+      return detail?.isLite ? null : detail;
+    };
     void Promise.all([
-      manifestClient.getDefinition(entry.table, entry.hash, true).catch(() => null),
+      loadDefinition().catch(() => null),
       fetchItemHistory(entry.table, entry.hash),
     ]).then(([detail, history]) => {
       if (!active) return;
@@ -763,7 +965,7 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
     return () => {
       active = false;
     };
-  }, [entry.hash, entry.table]);
+  }, [ensureManifestInitialized, entry.hash, entry.table]);
 
   // One reconstruction per `(table, hash, versionIndex)` per fetched revision
   // set. `readSnapshot` is stable for as long as the tab stays open, so
@@ -783,14 +985,9 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
 
   const snapshots = useMemo(() => {
     const prefix = `${entry.table}:${entry.hash}`;
-    const removalAtRelease = revisions.find(
-      (revision) => revision.v === entry.versionIndex && revision.k === 'r',
-    );
-    const latestRemoval = [...revisions]
-      .filter((revision) => revision.k === 'r')
-      .sort((a, b) => b.v - a.v)[0];
+    const revisionAtRelease = revisions.find((revision) => revision.v === entry.versionIndex);
 
-    if (removalAtRelease) {
+    if (revisions.some((revision) => revision.v === entry.versionIndex && revision.k === 'r')) {
       return {
         before: readSnapshot(`${prefix}:removed@${entry.versionIndex}`, () =>
           reconstructRemovedSnapshot(revisions, entry.versionIndex),
@@ -799,6 +996,11 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
       };
     }
     if (definition) {
+      if (revisionAtRelease) {
+        return readSnapshot(`${prefix}:pair@${entry.versionIndex}`, () =>
+          reconstructRevisionPair(definition.data, revisions, entry.versionIndex),
+        );
+      }
       return {
         before: readSnapshot(`${prefix}:revision@${entry.versionIndex - 1}`, () =>
           reconstructRevisionSnapshot(
@@ -812,6 +1014,10 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
         ),
       };
     }
+    const latestRemoval = revisions.reduce<ItemRevision | undefined>(
+      (latest, revision) => revision.k === 'r' && (!latest || revision.v > latest.v) ? revision : latest,
+      undefined,
+    );
     if (!latestRemoval) return { before: null, after: null };
 
     const removedBase = readSnapshot<Record<string, unknown> | null>(
@@ -821,6 +1027,11 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
     if (!removedBase) return { before: null, after: null };
     const beforeRemovalRevisions = revisions.filter((revision) => revision.v < latestRemoval.v);
     if (entry.versionIndex > latestRemoval.v) return { before: null, after: null };
+    if (revisionAtRelease) {
+      return readSnapshot(`${prefix}:removed-pair@${entry.versionIndex}`, () =>
+        reconstructRevisionPair(removedBase, beforeRemovalRevisions, entry.versionIndex),
+      );
+    }
     return {
       before: readSnapshot(`${prefix}:removed-revision@${entry.versionIndex - 1}`, () =>
         reconstructRevisionSnapshot(
@@ -885,6 +1096,11 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
 
       {loading ? (
         <div className={styles.entryState}>Loading definition and archived revisions…</div>
+      ) : snapshots.before === null && snapshots.after === null ? (
+        <div className={styles.entryState} role="status">
+          <strong>Entry diff unavailable</strong>
+          <span>{historyError ?? 'The definition could not be reconstructed from the current manifest or archived revisions.'}</span>
+        </div>
       ) : mode === 'diff' ? (
         <div className={`${styles.entryContent} ${styles.entryContentDiff}`}>
           {historyError && (
@@ -892,15 +1108,17 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
               {historyError} {definition ? 'Showing the current definition where available.' : ''}
             </div>
           )}
-          <JsonDiffView
-            before={snapshots.before}
-            after={snapshots.after}
-            defaultLayout="split"
-            layout={diffLayout}
-            onLayoutChange={setDiffLayout}
-            toolbarLeading={entryModeToggle}
-            onCopy={(text) => copyText(text)}
-          />
+          <Suspense fallback={<div className={styles.entryState}>Loading diff viewer…</div>}>
+            <JsonDiffView
+              before={snapshots.before}
+              after={snapshots.after}
+              defaultLayout="split"
+              layout={diffLayout}
+              onLayoutChange={setDiffLayout}
+              toolbarLeading={entryModeToggle}
+              onCopy={copyText}
+            />
+          </Suspense>
         </div>
       ) : mode === 'formatted' ? (
         <div className={styles.entryContent}>
@@ -964,8 +1182,12 @@ function HistoryEntryTabs({
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const activeTabRef = useRef<HTMLDivElement | null>(null);
   const nameCounts = new Map<string, number>();
+  const releaseCounts = new Map<string, Set<number>>();
   for (const entry of tabs) {
     nameCounts.set(entry.name, (nameCounts.get(entry.name) ?? 0) + 1);
+    const versions = releaseCounts.get(entry.name) ?? new Set<number>();
+    versions.add(entry.versionIndex);
+    releaseCounts.set(entry.name, versions);
   }
 
   useLayoutEffect(() => {
@@ -994,6 +1216,8 @@ function HistoryEntryTabs({
     >
       {tabs.map((entry) => {
         const tableAndHash = `${entry.table}:${entry.hash}`;
+        const sharedName = (nameCounts.get(entry.name) ?? 0) > 1;
+        const acrossReleases = (releaseCounts.get(entry.name)?.size ?? 0) > 1;
         return (
           <div
             ref={activeKey === entry.key ? activeTabRef : undefined}
@@ -1016,17 +1240,20 @@ function HistoryEntryTabs({
               type="button"
               role="tab"
               aria-selected={activeKey === entry.key}
-              aria-label={`${entry.name}, ${entry.table}, hash ${entry.hash}`}
+              aria-label={`${entry.name}, ${entry.table}, hash ${entry.hash}${acrossReleases ? `, ${formatDate(entry.date)}` : ''}`}
               className={styles.entryTabSelect}
               onClick={() => onSelectEntry(entry.key)}
-              title={`${entry.name} (${tableAndHash})`}
+              title={`${entry.name} (${tableAndHash}) · ${formatDate(entry.date)}`}
             >
               <BungieIcon icon={entry.icon} size={19} />
               <span>{entry.name}</span>
-              {(nameCounts.get(entry.name) ?? 0) > 1 && (
+              {sharedName && (
                 <span className={styles.entryTabCategory}>
                   {getShortTableName(entry.table)}
                 </span>
+              )}
+              {acrossReleases && (
+                <span className={styles.entryTabDate}>{formatDate(entry.date)}</span>
               )}
             </button>
             <button
@@ -1048,6 +1275,7 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
   versionIndex,
   onSelectVersion,
   onNavigateExplorer,
+  ensureManifestInitialized,
 }: ManifestHistoryPageProps): ReactNode {
   const [index, setIndex] = useState<HistoryManifestIndex | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -1508,11 +1736,12 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
               </div>
             ) : release ? (
               <ReleaseOverview
+                key={release.v}
                 release={release}
                 activeVersion={activeVersion}
                 onOpenEntry={openEntry}
                 activeKey={tabState.activeKey}
-                isActive={!isMobile || !mobileInspectorOpen}
+                isActive={isMobile ? !mobileInspectorOpen : !inspectorMaximized}
               />
             ) : (
               <div className={styles.pageState}>Choose a manifest version to explore.</div>
@@ -1588,6 +1817,7 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
                   <EntryDiffPanel
                     entry={entry}
                     onNavigateExplorer={onNavigateExplorer}
+                    ensureManifestInitialized={ensureManifestInitialized}
                     initialJsonState={getEntryJsonState(entry.key)}
                     onJsonStateChange={saveEntryJsonState}
                   />

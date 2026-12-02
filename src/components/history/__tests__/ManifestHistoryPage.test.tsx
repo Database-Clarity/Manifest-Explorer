@@ -2,13 +2,16 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getDefinition } from '../../../manifest/client';
+import { fetchItemHistory } from '../../../manifest/history';
 import { useHistoryWorkspaceStore } from '../../../stores/historyWorkspace';
 import {
   manifestReleaseSearchTerms,
   resolveManifestReleaseName,
 } from '../../../data/manifestReleases';
 
-vi.mock('../../../manifest/history', () => ({
+vi.mock('../../../manifest/history', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../manifest/history')>(),
   fetchHistoryVersionsIndex: vi.fn(async () => ({
       schema: 1,
       generatedAt: '2024-01-01T00:00:00.000Z',
@@ -46,8 +49,6 @@ vi.mock('../../../manifest/history', () => ({
     versions: [],
     revisions: [],
   })),
-  reconstructRemovedSnapshot: vi.fn(() => null),
-  reconstructRevisionSnapshot: vi.fn(() => null),
 }));
 
 vi.mock('../../../manifest/client', () => ({
@@ -85,6 +86,7 @@ async function renderHistory(
   root: Root,
   versionIndex = 2,
   onSelectVersion: (versionIndex: number, replace?: boolean) => void = () => {},
+  ensureManifestInitialized?: () => Promise<void>,
 ): Promise<void> {
   await act(async () => {
     root.render(
@@ -92,6 +94,7 @@ async function renderHistory(
         versionIndex={versionIndex}
         onSelectVersion={onSelectVersion}
         onNavigateExplorer={() => {}}
+        ensureManifestInitialized={ensureManifestInitialized}
       />,
     );
     await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
@@ -162,6 +165,64 @@ afterEach(() => {
 });
 
 describe('ManifestHistoryPage workspace', () => {
+  it('boots the manifest on a cold history entry open before requesting its definition', async () => {
+    window.history.replaceState(null, '', '/history/2');
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = mountPage(host);
+    let finishBoot!: () => void;
+    const boot = new Promise<void>((resolve) => { finishBoot = resolve; });
+    const ensureManifestInitialized = vi.fn(() => boot);
+    const table = 'DestinyInventoryItemDefinition';
+    const version = { i: 2, id: 'manifest-2', date: '2026-06-09', source: 'test' };
+    const definitionRequest = vi.mocked(getDefinition).mockClear().mockResolvedValueOnce({
+      table,
+      hash: 1234,
+      data: { hash: 1234, displayProperties: { name: 'Test Item' } },
+      coTables: [],
+      resolvedRefs: {},
+    });
+    vi.mocked(fetchItemHistory).mockResolvedValueOnce({
+      available: true,
+      versions: [version],
+      revisions: [{ v: 2, k: 'a', version }],
+    });
+    await import('../../inspector/JsonDiffView');
+    await renderHistory(root, 2, undefined, ensureManifestInitialized);
+    expect(ensureManifestInitialized).not.toHaveBeenCalled();
+    expect(definitionRequest).not.toHaveBeenCalled();
+
+    expandRelease(host);
+    openTestEntry(host);
+    expect(ensureManifestInitialized).toHaveBeenCalledOnce();
+    expect(definitionRequest).not.toHaveBeenCalled();
+
+    await act(async () => finishBoot());
+    expect(definitionRequest).toHaveBeenCalledExactlyOnceWith(table, 1234, true);
+    const diff = host.querySelector('[aria-label="JSON diff"]');
+    expect(diff?.textContent).toContain('1 change');
+    expect(diff?.querySelector('[data-row-index]')).not.toBeNull();
+
+    host.remove();
+  });
+
+  it('shows an unavailable notice when a failed definition request leaves no archived snapshot', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = mountPage(host);
+    vi.mocked(getDefinition).mockRejectedValueOnce(new Error('Network failed'));
+    await renderHistory(root, 2, undefined, async () => {});
+    expandRelease(host);
+    openTestEntry(host);
+    await flushHistoryLoads();
+
+    expect(host.querySelector('[role="tabpanel"] [role="status"]')?.textContent)
+      .toContain('Entry diff unavailable');
+    expect(host.querySelector('[aria-label="JSON diff"]')).toBeNull();
+
+    host.remove();
+  });
+
   it('shows patch and release context in the picker and links the official patch notes', async () => {
     const host = document.createElement('div');
     document.body.append(host);
@@ -249,6 +310,32 @@ describe('ManifestHistoryPage workspace', () => {
     expect(host.querySelector('[aria-label="Resize release changes pane"]')).toBeNull();
     expect(host.querySelector('[aria-label="Release changes"]')).not.toBeNull();
 
+    host.remove();
+  });
+
+  it('keeps the same entry in separate tabs across releases and reuses a tab within one release', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = mountPage(host);
+    await renderHistory(root, 2);
+    expandRelease(host);
+    openTestEntry(host);
+    await flushHistoryLoads();
+
+    await renderHistory(root, 1);
+    expandRelease(host);
+    openTestEntry(host);
+    await flushHistoryLoads();
+    openTestEntry(host);
+
+    const tabs = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0]?.title).toContain('Jun 9, 2026');
+    expect(tabs[1]?.title).toContain('Jul 7, 2020');
+    expect(tabs[0]?.textContent).toContain('Jun 9, 2026');
+    expect(tabs[1]?.textContent).toContain('Jul 7, 2020');
+    expect(tabs[1]?.getAttribute('aria-selected')).toBe('true');
+    expect(useHistoryWorkspaceStore.getState().tabs.map((entry) => entry.versionIndex)).toEqual([2, 1]);
     host.remove();
   });
 

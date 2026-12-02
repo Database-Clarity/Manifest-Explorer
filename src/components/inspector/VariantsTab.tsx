@@ -1,4 +1,4 @@
-import { memo, useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import type { DefinitionRef, VariantItem } from '../../types/manifest';
 import { BungieIcon } from '../BungieIcon';
 import { DiffIcon, ExternalLinkIcon } from '../../ui/Icons';
@@ -9,6 +9,10 @@ import styles from './InspectorTabs.module.scss';
 
 /** Dummy, ornament, and shader families can run into the hundreds. */
 const VARIANT_CHUNK_SIZE = 120;
+
+function variantLabel(item: VariantItem): string {
+  return JSON.stringify([item.name.trim() || 'Unnamed', item.subtitle.trim()]);
+}
 
 export interface VariantsTabProps {
   currentRef: DefinitionRef;
@@ -30,6 +34,16 @@ export const VariantsTab = memo(function VariantsTab({
   const limit = chunk.key === scopeKey ? chunk.limit : VARIANT_CHUNK_SIZE;
   const visible = variants.length > limit ? variants.slice(0, limit) : variants;
   const remaining = variants.length - visible.length;
+  const labelGroups = useMemo(() => {
+    const groups = new Map<string, Map<number | undefined, number>>();
+    for (const item of variants) {
+      const label = variantLabel(item);
+      let indexes = groups.get(label);
+      if (!indexes) groups.set(label, indexes = new Map());
+      indexes.set(item.index, (indexes.get(item.index) ?? 0) + 1);
+    }
+    return groups;
+  }, [variants]);
 
   if (loading) {
     return (
@@ -63,6 +77,11 @@ export const VariantsTab = memo(function VariantsTab({
           const isCurrent =
             item.hash === currentRef.hash && item.table === currentRef.table;
           const tierColor = getTierColorVar(item.tierType);
+          const labelGroup = labelGroups.get(variantLabel(item));
+          const indexCount = labelGroup?.get(item.index) ?? 0;
+          const detailLabel = (labelGroup?.size ?? 0) > 1 || indexCount > 1
+            ? item.index !== undefined && indexCount === 1 ? `Index ${item.index}` : `#${item.hash}`
+            : '';
           const itemNavRef: DefinitionRef = {
             table: item.table,
             hash: item.hash,
@@ -111,6 +130,11 @@ export const VariantsTab = memo(function VariantsTab({
                     style={tierColor ? { color: tierColor } : undefined}
                   >
                     {item.subtitle}
+                    {detailLabel && (
+                      <span className={styles.tagMuted}>
+                        {item.subtitle && ' · '}{detailLabel}
+                      </span>
+                    )}
                   </span>
                 </span>
               </button>

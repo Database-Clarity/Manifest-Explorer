@@ -11,6 +11,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import type { ImageScalingMode } from '../../types/manifest';
+import { supportsBungieAssetCors } from '../../manifest/hash';
 import type { RgbaImage } from '../../utils/upscale';
 import {
   CheckIcon,
@@ -589,12 +590,7 @@ export function ImageLightbox({
       });
     };
 
-    const corsImage = new Image();
-    corsImage.crossOrigin = 'anonymous';
-    corsImage.decoding = 'async';
-    corsImage.onload = () => settle(corsImage, true);
-    corsImage.onerror = () => {
-      if (cancelled) return;
+    const loadPlain = (): HTMLImageElement => {
       const plainImage = new Image();
       plainImage.decoding = 'async';
       plainImage.onload = () => settle(plainImage, false);
@@ -603,6 +599,26 @@ export function ImageLightbox({
         setLoadError(true);
       };
       plainImage.src = url;
+      return plainImage;
+    };
+
+    if (!supportsBungieAssetCors(url)) {
+      const plainImage = loadPlain();
+      return () => {
+        cancelled = true;
+        plainImage.onload = null;
+        plainImage.onerror = null;
+      };
+    }
+
+    let fallbackImage: HTMLImageElement | null = null;
+    const corsImage = new Image();
+    corsImage.crossOrigin = 'anonymous';
+    corsImage.decoding = 'async';
+    corsImage.onload = () => settle(corsImage, true);
+    corsImage.onerror = () => {
+      if (cancelled) return;
+      fallbackImage = loadPlain();
     };
     corsImage.src = url;
 
@@ -610,6 +626,10 @@ export function ImageLightbox({
       cancelled = true;
       corsImage.onload = null;
       corsImage.onerror = null;
+      if (fallbackImage) {
+        fallbackImage.onload = null;
+        fallbackImage.onerror = null;
+      }
     };
   }, [url]);
 

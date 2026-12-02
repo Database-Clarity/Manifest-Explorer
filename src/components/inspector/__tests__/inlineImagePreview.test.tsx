@@ -137,4 +137,34 @@ describe('Inline image preview aspect ratios', () => {
     expect(img.style.width).toBe('');
     expect(img.style.height).toBe('');
   });
+
+  it('loads /img/ paths like pgcrImage without crossOrigin so Bungie CORS restrictions do not hide them', () => {
+    const host = mountImage('/img/destiny_content/pgcr/mission_aground.jpg');
+    const img = previewButton(host).querySelector('img');
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute('crossorigin')).toBeNull();
+    expect(previewButton(host).dataset.previewSize).toBe('wide');
+
+    loadImage(host, 1920, 1080);
+    expect(host.textContent).toContain('1920 × 1080');
+  });
+
+  it('retries without crossOrigin if a /common/ asset fails CORS before hiding the preview', () => {
+    const host = mountImage('/common/destiny2_content/icons/cors-restricted.png');
+    const img = previewButton(host).querySelector('img');
+    expect(img?.getAttribute('crossorigin')).toBe('anonymous');
+
+    act(() => {
+      img?.dispatchEvent(new Event('error'));
+    });
+
+    const retriedImg = previewButton(host).querySelector('img');
+    expect(retriedImg).not.toBeNull();
+    expect(retriedImg?.getAttribute('crossorigin')).toBeNull();
+
+    act(() => {
+      retriedImg?.dispatchEvent(new Event('error'));
+    });
+    expect(host.querySelector('button[aria-label^="Open image"]')).toBeNull();
+  });
 });

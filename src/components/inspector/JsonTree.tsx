@@ -25,6 +25,7 @@ import {
   getTargetTablesForField,
   getTargetTablesForObjectKey,
   isBungieImagePath,
+  supportsBungieAssetCors,
   toUnsignedHash,
 } from '../../manifest/hash';
 import { getShortTableName } from '../../manifest/tables';
@@ -899,9 +900,13 @@ function InlineImagePreview({
   imageScaling,
   onOpenLightbox,
 }: InlineImagePreviewProps): ReactNode {
-  const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
-  const [errored, setErrored] = useState(false);
+  const [dimsState, setDimsState] = useState<{ url: string; w: number; h: number } | null>(null);
+  const [plainCorsUrl, setPlainCorsUrl] = useState<string | null>(null);
+  const [erroredUrl, setErroredUrl] = useState<string | null>(null);
   const url = bungieAssetUrl(path);
+  const dims = dimsState?.url === url ? dimsState : null;
+  const errored = erroredUrl === url;
+  const useAnonymousCors = supportsBungieAssetCors(path) && plainCorsUrl !== url;
   const isInteger = imageScaling === 'integer';
   const looksLikeScreenshot = /screenshot|banner|pgcr/i.test(path);
   // Only compact square-ish icons get the small frame. Screenshots, emblem
@@ -936,7 +941,7 @@ function InlineImagePreview({
         aria-label={`Open image ${path}`}
       >
         <img
-          crossOrigin="anonymous"
+          crossOrigin={useAnonymousCors ? 'anonymous' : undefined}
           src={url}
           alt=""
           loading="lazy"
@@ -947,10 +952,16 @@ function InlineImagePreview({
           onLoad={(e) => {
             const img = e.currentTarget;
             if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-              setDims({ w: img.naturalWidth, h: img.naturalHeight });
+              setDimsState({ url, w: img.naturalWidth, h: img.naturalHeight });
             }
           }}
-          onError={() => setErrored(true)}
+          onError={() => {
+            if (useAnonymousCors) {
+              setPlainCorsUrl(url);
+              return;
+            }
+            setErroredUrl(url);
+          }}
         />
       </button>
       <div className={styles.imageMeta}>

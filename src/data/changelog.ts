@@ -28,6 +28,20 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.02-4',
+    date: 'Dec 2, 2026',
+    title: 'Inline previews for /img/ assets',
+    summary: 'Fixed inline Formatted JSON image previews hiding /img/ assets (such as activity PGCR banners) when Bungie’s CDN rejects anonymous CORS requests.',
+    sections: [
+      {
+        heading: 'Image previews',
+        items: [
+          'Loaded /img/ asset paths (such as pgcrImage and releaseIcon) directly without anonymous CORS headers—and added a plain-image fallback for any other CORS-restricted asset—so valid Bungie images always preview instead of silently disappearing.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.02-3',
     date: 'Dec 2, 2026',
     title: 'Changelog dismiss animation',

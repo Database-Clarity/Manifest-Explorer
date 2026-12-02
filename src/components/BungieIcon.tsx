@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react';
-import { bungieAssetUrl } from '../manifest/hash';
+import { bungieAssetUrl, supportsBungieAssetCors } from '../manifest/hash';
 import type { ImageScalingMode } from '../types/manifest';
 import { useSettingsStore } from '../stores/settings';
 import styles from './BungieIcon.module.scss';
@@ -100,7 +100,13 @@ export function BungieIcon({
       {showWatermark ? (
         <img
           className={styles.watermark}
-          crossOrigin={plainWatermark === watermarkSrc ? undefined : 'anonymous'}
+          crossOrigin={
+            watermarkSrc !== null &&
+            supportsBungieAssetCors(watermarkSrc) &&
+            plainWatermark !== watermarkSrc
+              ? 'anonymous'
+              : undefined
+          }
           src={watermarkSrc}
           alt=""
           loading={
@@ -119,7 +125,7 @@ export function BungieIcon({
           }}
           onError={() => {
             if (watermarkSrc === null) return;
-            if (plainWatermark !== watermarkSrc) {
+            if (supportsBungieAssetCors(watermarkSrc) && plainWatermark !== watermarkSrc) {
               setPlainWatermark(watermarkSrc);
               return;
             }
@@ -134,7 +140,11 @@ export function BungieIcon({
       {showIcon ? (
         <img
           className={imageClass}
-          crossOrigin={plainIcon === iconSrc ? undefined : 'anonymous'}
+          crossOrigin={
+            iconSrc !== null && supportsBungieAssetCors(iconSrc) && plainIcon !== iconSrc
+              ? 'anonymous'
+              : undefined
+          }
           src={iconSrc}
           alt={alt ?? ''}
           loading={iconSrc !== null && loadedIconUrls.has(iconSrc) ? 'eager' : 'lazy'}
@@ -145,7 +155,7 @@ export function BungieIcon({
           }}
           onError={() => {
             if (iconSrc === null) return;
-            if (plainIcon !== iconSrc) {
+            if (supportsBungieAssetCors(iconSrc) && plainIcon !== iconSrc) {
               setPlainIcon(iconSrc);
               return;
             }

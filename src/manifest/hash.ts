@@ -338,6 +338,23 @@ export function bungieAssetUrl(path: string): string {
   return `${BUNGIE_ASSET_HOST}${trimmed.startsWith('/') ? trimmed : `/${trimmed}`}`;
 }
 
+/**
+ * True when Bungie's CDN serves `Access-Control-Allow-Origin: *` for the asset.
+ * `/img/*` paths return `Access-Control-Allow-Origin: https://www.bungie.net`
+ * instead of `*`, so requesting them with `crossOrigin="anonymous"` fails CORS.
+ */
+export function supportsBungieAssetCors(pathOrUrl: string): boolean {
+  const trimmed = pathOrUrl.trim().toLowerCase();
+  if (
+    trimmed.startsWith('/img/') ||
+    trimmed.startsWith('https://www.bungie.net/img/') ||
+    trimmed.startsWith('http://www.bungie.net/img/')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Range check helper used by callers that accept numeric hash input. */
 export function isValidHashNumber(value: number): boolean {
   return Number.isInteger(value) && value >= 0 && value <= UINT32_MAX;

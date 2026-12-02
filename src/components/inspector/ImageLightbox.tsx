@@ -5,6 +5,8 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -47,6 +49,35 @@ interface DisplaySize {
   scale: number;
 }
 
+interface UpscaledAsset {
+  /** Session-scoped `blob:` URL kept alive by the FIFO ring buffer. */
+  url: string;
+  blob: Blob;
+  width: number;
+  height: number;
+  mode: ScalingMode;
+  /** Source image URL so a cached result never leaks across assets. */
+  sourceUrl: string;
+}
+
+interface PanOffset {
+  x: number;
+  y: number;
+}
+
+interface Size {
+  width: number;
+  height: number;
+}
+
+interface DragState {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  originX: number;
+  originY: number;
+}
+
 type FeedbackKind = 'copied' | 'copy-unavailable' | 'export-unavailable';
 type ExportAction = 'copy' | 'download' | 'open';
 type UpscaleResult =
@@ -57,6 +88,7 @@ type UpscaleResult =
   | 'ready-perk-vector'
   | 'perk-fallback'
   | 'ready-smooth'
+  | 'ready-nearest'
   | 'native'
   | 'cors'
   | 'engine-load'
@@ -81,7 +113,7 @@ const MAX_UPSCALE_SCALE = 12;
 const STAGE_PADDING = 32;
 const FEEDBACK_MS = 1_800;
 const DOWNLOAD_URL_REVOKE_MS = 1_000;
-const OPEN_TAB_URL_REVOKE_MS = 60_000;
+const MAX_RETAINED_BLOB_URLS = 8;
 const AUTO_UPSCALE_ICON_MAX_DIMENSION = 256;
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -182,6 +214,41 @@ export function computeUpscaleTarget(
     else height -= 1;
   }
   return { width, height };
+}
+
+/**
+ * Clamp a pan translation so an oversized image can never expose empty space:
+ * at `+maxX` the left edge sits exactly `STAGE_PADDING / 2` inside the stage,
+ * and at `-maxX` the right edge sits the same distance inside the other side.
+ */
+export function clampPanOffset(pan: PanOffset, display: Size, view: Size): PanOffset {
+  const maxX = Math.max(0, (display.width - view.width) / 2);
+  const maxY = Math.max(0, (display.height - view.height) / 2);
+  const x = Math.min(maxX, Math.max(-maxX, pan.x));
+  const y = Math.min(maxY, Math.max(-maxY, pan.y));
+  return {
+    x: x === 0 ? 0 : x,
+    y: y === 0 ? 0 : y,
+  };
+}
+
+/**
+ * Session FIFO of live `blob:` URLs. Native browser actions such as
+ * "Open image in new tab" keep pointing at these URLs after the lightbox
+ * closes or switches modes, so only the oldest entry is revoked once the
+ * ring buffer grows past its bound.
+ */
+const retainedBlobUrls: string[] = [];
+
+export function retainBlobUrl(url: string): void {
+  if (!url.startsWith('blob:')) return;
+  const existingIndex = retainedBlobUrls.indexOf(url);
+  if (existingIndex >= 0) retainedBlobUrls.splice(existingIndex, 1);
+  retainedBlobUrls.push(url);
+  while (retainedBlobUrls.length > MAX_RETAINED_BLOB_URLS) {
+    const oldest = retainedBlobUrls.shift();
+    if (oldest) URL.revokeObjectURL(oldest);
+  }
 }
 
 const SCALING_OPTIONS: ReadonlyArray<{
@@ -343,8 +410,7 @@ function downloadBlob(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(objectUrl), DOWNLOAD_URL_REVOKE_MS);
 }
 
-function openBlobInNewTab(blob: Blob): void {
-  const objectUrl = URL.createObjectURL(blob);
+function openUrlInNewTab(objectUrl: string): void {
   const anchor = document.createElement('a');
   anchor.href = objectUrl;
   anchor.target = '_blank';
@@ -353,9 +419,6 @@ function openBlobInNewTab(blob: Blob): void {
   document.body.append(anchor);
   anchor.click();
   anchor.remove();
-  // Keep the URL alive long enough for the new tab to finish loading even if
-  // the lightbox closes immediately.
-  window.setTimeout(() => URL.revokeObjectURL(objectUrl), OPEN_TAB_URL_REVOKE_MS);
 }
 
 /** Visible, enabled controls inside the lightbox card, in tab order. */
@@ -380,6 +443,7 @@ export function ImageLightbox({
   const [asset, setAsset] = useState<LoadedAsset | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [upscaleResult, setUpscaleResult] = useState<UpscaleResult>('idle');
+  const [upscaledAsset, setUpscaledAsset] = useState<UpscaledAsset | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const [staleChunk, setStaleChunk] = useState(false);
   const [view, setView] = useState<{ width: number; height: number }>({
@@ -388,11 +452,14 @@ export function ImageLightbox({
   });
   const [feedback, setFeedback] = useState<FeedbackKind | null>(null);
   const [busyAction, setBusyAction] = useState<ExportAction | null>(null);
+  const [pan, setPan] = useState<PanOffset>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const [spaceHeld, setSpaceHeld] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
-  const closeButtonRef = useRef<HTMLButtonElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<DragState | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
 
   const dpr = readDevicePixelRatio();
@@ -401,7 +468,8 @@ export function ImageLightbox({
     // Remember the trigger so closing the viewer can hand focus back to it.
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const frame = window.requestAnimationFrame(() => closeButtonRef.current?.focus());
+    // Focus the dialog shell itself, not the Close button: users should be able
+    // to hold Space immediately to pan without accidentally activating Close.
     dialogRef.current?.focus({ preventScroll: true });
 
     const handleFocusTrap = (event: KeyboardEvent): void => {
@@ -439,7 +507,6 @@ export function ImageLightbox({
     document.addEventListener('keydown', handleFocusTrap, true);
 
     return () => {
-      window.cancelAnimationFrame(frame);
       document.removeEventListener('keydown', handleFocusTrap, true);
       if (previouslyFocused?.isConnected) {
         previouslyFocused.focus({ preventScroll: true });
@@ -468,6 +535,8 @@ export function ImageLightbox({
 
   useEffect(() => {
     setZoom('fit');
+    setPan({ x: 0, y: 0 });
+    setUpscaledAsset(null);
     setFeedback(null);
     if (feedbackTimerRef.current !== null) {
       window.clearTimeout(feedbackTimerRef.current);
@@ -568,9 +637,116 @@ export function ImageLightbox({
     };
   }, [asset, view.width, view.height, zoom, mode, exactDevicePixels, dpr]);
 
+  const clampedPan = useMemo(
+    () => clampPanOffset(pan, display, view),
+    [pan, display, view],
+  );
+  const maxPanX = Math.max(0, (display.width - view.width) / 2);
+  const maxPanY = Math.max(0, (display.height - view.height) / 2);
+  const canPan = maxPanX > 0.5 || maxPanY > 0.5;
+  const isPanned = Math.abs(clampedPan.x) > 0.5 || Math.abs(clampedPan.y) > 0.5;
+
+  // Keep the stored offset inside the legal range as zoom, viewport and asset
+  // dimensions change (for example when Fit shrinks an oversized image).
+  useLayoutEffect(() => {
+    setPan((current) => {
+      const next = clampPanOffset(current, display, view);
+      return next.x === current.x && next.y === current.y ? current : next;
+    });
+  }, [display.width, display.height, view.width, view.height]);
+
+  // Space + drag panning: only while the dialog shell (or the stage itself)
+  // owns focus. Toolbar/footer controls keep their native Space activation.
+  useEffect(() => {
+    const isInteractiveTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return true;
+      if (target.isContentEditable) return true;
+      const tag = target.tagName;
+      return (
+        tag === 'BUTTON' ||
+        tag === 'INPUT' ||
+        tag === 'SELECT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'A'
+      );
+    };
+
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.code !== 'Space' || event.defaultPrevented) return;
+      const dialog = dialogRef.current;
+      const active = document.activeElement;
+      if (!dialog || (active !== dialog && active !== stageRef.current)) return;
+      if (isInteractiveTarget(event.target)) return;
+      event.preventDefault();
+      setSpaceHeld(true);
+    };
+
+    const handleKeyUp = (event: KeyboardEvent): void => {
+      if (event.code !== 'Space') return;
+      setSpaceHeld(false);
+    };
+
+    const handleBlur = (): void => {
+      setSpaceHeld(false);
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('keyup', handleKeyUp);
+    window.addEventListener('blur', handleBlur);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('keyup', handleKeyUp);
+      window.removeEventListener('blur', handleBlur);
+    };
+  }, []);
+
+  // Quick reset shortcuts, never hijacking text fields or browser chords.
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key !== '0' && event.key !== 'r' && event.key !== 'R') return;
+      if (event.target instanceof HTMLElement) {
+        if (event.target.isContentEditable) return;
+        const tag = event.target.tagName;
+        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      }
+      event.preventDefault();
+      setZoom('fit');
+      setPan({ x: 0, y: 0 });
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, []);
+
+  // Non-passive wheel listener so preventDefault() reliably claims trackpad
+  // and mouse-wheel deltas for panning instead of scrolling the page.
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+
+    const handleWheel = (event: WheelEvent): void => {
+      if (!canPan) return;
+      if (event.ctrlKey || event.metaKey) return;
+      event.preventDefault();
+      const deltaX = event.deltaX;
+      const deltaY = event.deltaY;
+      setPan((current) =>
+        clampPanOffset(
+          { x: current.x - deltaX, y: current.y - deltaY },
+          display,
+          view,
+        ),
+      );
+    };
+
+    stage.addEventListener('wheel', handleWheel, { passive: false });
+    return () => stage.removeEventListener('wheel', handleWheel);
+  }, [canPan, display, view]);
+
   useEffect(() => {
     if (!asset) return;
-    if (!isCanvasMode(mode)) {
+    if (mode === 'original') {
       setUpscaleResult('idle');
       return;
     }
@@ -596,6 +772,53 @@ export function ImageLightbox({
       return;
     }
 
+    let cancelled = false;
+
+    if (mode === 'nearest') {
+      // Pixelated mode also becomes a genuine PNG <img> whenever it actually
+      // scales up, so the native image context menu saves the pixelated output.
+      setUpscaleResult('loading');
+      void (async () => {
+        try {
+          const offscreen = document.createElement('canvas');
+          offscreen.width = targetWidth;
+          offscreen.height = targetHeight;
+          const context = offscreen.getContext('2d');
+          if (!context) {
+            if (!cancelled) setUpscaleResult('render-fallback');
+            return;
+          }
+
+          context.imageSmoothingEnabled = false;
+          context.clearRect(0, 0, targetWidth, targetHeight);
+          context.drawImage(asset.image, 0, 0, targetWidth, targetHeight);
+          const blob = await canvasToPngBlob(offscreen);
+          if (cancelled) return;
+          const objectUrl = URL.createObjectURL(blob);
+          if (cancelled) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          retainBlobUrl(objectUrl);
+          setUpscaledAsset({
+            url: objectUrl,
+            blob,
+            width: targetWidth,
+            height: targetHeight,
+            mode,
+            sourceUrl: url,
+          });
+          setUpscaleResult('ready-nearest');
+        } catch {
+          if (!cancelled) setUpscaleResult('render-fallback');
+        }
+      })();
+
+      return () => {
+        cancelled = true;
+      };
+    }
+
     if (
       asset.width > MAX_CANVAS_SOURCE_DIMENSION ||
       asset.height > MAX_CANVAS_SOURCE_DIMENSION
@@ -612,11 +835,7 @@ export function ImageLightbox({
       return;
     }
 
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-
     setUpscaleResult('loading');
-    let cancelled = false;
     const loadModules: Promise<
       readonly [UpscaleModule, Anime4kModule | null, PerkVectorModule | null]
     > =
@@ -631,26 +850,20 @@ export function ImageLightbox({
           : loadUpscaleModule().then((upscaleModule) => [upscaleModule, null, null] as const);
 
     void loadModules
-      .then(([upscaleModule, anime4kModule, perkVectorModule]) => {
+      .then(async ([upscaleModule, anime4kModule, perkVectorModule]) => {
         if (cancelled) return;
-        const outContext = canvas.getContext('2d');
+        // Canvas modes render into an offscreen canvas and publish a PNG blob
+        // URL; the visible element is always a real <img>.
+        const offscreen = document.createElement('canvas');
+        offscreen.width = targetWidth;
+        offscreen.height = targetHeight;
+        const outContext = offscreen.getContext('2d');
         if (!outContext) {
           setUpscaleResult('render-fallback');
           return;
         }
 
         try {
-          canvas.width = targetWidth;
-          canvas.height = targetHeight;
-
-          if (targetWidth === asset.width && targetHeight === asset.height) {
-            outContext.imageSmoothingEnabled = false;
-            outContext.clearRect(0, 0, targetWidth, targetHeight);
-            outContext.drawImage(asset.image, 0, 0);
-            setUpscaleResult('native');
-            return;
-          }
-
           const sourceCanvas = document.createElement('canvas');
           sourceCanvas.width = asset.width;
           sourceCanvas.height = asset.height;
@@ -670,7 +883,7 @@ export function ImageLightbox({
           };
 
           let resampled: RgbaImage;
-          let result: UpscaleResult;
+          let result: UpscaleResult = 'render-fallback';
           if (mode === 'anime4k') {
             // WebGL2 CNN, falling back to the CPU EASU 2x cascade without WebGL2.
             const gpuResult = anime4kModule?.upscaleAnime4k(source, targetWidth, targetHeight);
@@ -703,8 +916,26 @@ export function ImageLightbox({
             0,
             0,
           );
+
+          const blob = await canvasToPngBlob(offscreen);
+          if (cancelled) return;
+          const objectUrl = URL.createObjectURL(blob);
+          if (cancelled) {
+            URL.revokeObjectURL(objectUrl);
+            return;
+          }
+          retainBlobUrl(objectUrl);
+          setUpscaledAsset({
+            url: objectUrl,
+            blob,
+            width: targetWidth,
+            height: targetHeight,
+            mode,
+            sourceUrl: url,
+          });
           setUpscaleResult(result);
         } catch (error) {
+          if (cancelled) return;
           // A late CORS failure can happen even after the image element loaded.
           setUpscaleResult(
             error instanceof DOMException && error.name === 'SecurityError'
@@ -732,17 +963,33 @@ export function ImageLightbox({
         ? styles.stageLight
         : styles.stageChecker;
 
+  const showingUpscaled =
+    upscaledAsset !== null &&
+    upscaledAsset.sourceUrl === url &&
+    upscaledAsset.mode === mode &&
+    (upscaleResult === 'loading' ||
+      (mode === 'nearest'
+        ? upscaleResult === 'ready-nearest'
+        : isCanvasMode(mode) && isReadyResult(upscaleResult)));
+
+  const imageSrc = showingUpscaled ? upscaledAsset.url : url;
+
   const imageStyle: CSSProperties = {
     width: display.width,
     height: display.height,
-    imageRendering:
-      mode === 'nearest' ? 'pixelated' : 'auto',
+    imageRendering: mode === 'nearest' ? 'pixelated' : 'auto',
+    transform: `translate3d(${clampedPan.x}px, ${clampedPan.y}px, 0)`,
+    willChange: isDragging ? 'transform' : undefined,
   };
 
-  const canvasStyle: CSSProperties = {
-    width: display.width,
-    height: display.height,
-  };
+  const stageClassName = [
+    styles.stage,
+    stageClass,
+    canPan || spaceHeld ? styles.stagePannable : '',
+    isDragging ? styles.stageDragging : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   const scaleLabel =
     zoom === 'fit'
@@ -760,21 +1007,23 @@ export function ImageLightbox({
             ? 'Smooth fallback (full-color art)'
             : upscaleResult === 'ready-smooth'
               ? 'Smooth'
-              : upscaleResult === 'native'
-                ? 'Shown at native resolution'
-                : upscaleResult === 'cors'
-                  ? 'Upscaling blocked by CORS'
-                  : upscaleResult === 'engine-load'
-                    ? 'Failed to load upscaler'
-                    : upscaleResult === 'source-limit'
-                      ? 'Upscaling unavailable for this image size'
-                      : upscaleResult === 'auto-skipped'
-                        ? 'Automatic upscaling skipped'
-                        : upscaleResult === 'render-fallback'
-                          ? 'Upscaling unavailable — showing original'
-                          : upscaleResult === 'loading'
-                            ? 'Upscaling…'
-                            : '';
+              : upscaleResult === 'ready-nearest'
+                ? 'Pixelated'
+                : upscaleResult === 'native'
+                  ? 'Shown at native resolution'
+                  : upscaleResult === 'cors'
+                    ? 'Upscaling blocked by CORS'
+                    : upscaleResult === 'engine-load'
+                      ? 'Failed to load upscaler'
+                      : upscaleResult === 'source-limit'
+                        ? 'Upscaling unavailable for this image size'
+                        : upscaleResult === 'auto-skipped'
+                          ? 'Automatic upscaling skipped'
+                          : upscaleResult === 'render-fallback'
+                            ? 'Upscaling unavailable — showing original'
+                            : upscaleResult === 'loading'
+                              ? 'Upscaling…'
+                              : '';
 
   const showFeedback = (kind: FeedbackKind): void => {
     if (feedbackTimerRef.current !== null) {
@@ -787,23 +1036,34 @@ export function ImageLightbox({
     }, FEEDBACK_MS);
   };
 
+  const matchingUpscaledAsset = (): UpscaledAsset | null => {
+    if (
+      !upscaledAsset ||
+      upscaledAsset.sourceUrl !== url ||
+      upscaledAsset.mode !== mode
+    ) {
+      return null;
+    }
+    if (mode === 'nearest') {
+      return upscaleResult === 'ready-nearest' || upscaleResult === 'loading'
+        ? upscaledAsset
+        : null;
+    }
+    return isCanvasMode(mode) && isReadyResult(upscaleResult) ? upscaledAsset : null;
+  };
+
   const createPngExport = async (): Promise<PngExport> => {
     if (!asset) {
       throw new Error('The image has not loaded yet.');
     }
 
-    const canvas = canvasRef.current;
-    if (
-      isCanvasMode(mode) &&
-      isReadyResult(upscaleResult) &&
-      canvas &&
-      canvas.width > 0 &&
-      canvas.height > 0
-    ) {
-      const blob = await canvasToPngBlob(canvas);
+    // Reuse the already-encoded PNG that backs the visible <img> so copies,
+    // downloads and new tabs are instant and pixel-identical.
+    const cached = matchingUpscaledAsset();
+    if (cached) {
       return {
-        blob,
-        filename: buildExportFilename(path, mode, canvas.width, canvas.height),
+        blob: cached.blob,
+        filename: buildExportFilename(path, mode, cached.width, cached.height),
       };
     }
 
@@ -886,13 +1146,97 @@ export function ImageLightbox({
 
     setBusyAction('open');
     try {
+      const cached = matchingUpscaledAsset();
+      if (cached) {
+        // Reuse the live session URL so the new tab keeps working after this
+        // lightbox closes or switches modes.
+        retainBlobUrl(cached.url);
+        openUrlInNewTab(cached.url);
+        return;
+      }
+
       const exported = await createPngExport();
-      openBlobInNewTab(exported.blob);
+      const objectUrl = URL.createObjectURL(exported.blob);
+      retainBlobUrl(objectUrl);
+      openUrlInNewTab(objectUrl);
     } catch {
       showFeedback('export-unavailable');
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const endDrag = (pointerId: number): void => {
+    if (dragRef.current?.pointerId !== pointerId) return;
+    dragRef.current = null;
+    setIsDragging(false);
+    const stage = stageRef.current;
+    try {
+      if (
+        stage &&
+        typeof stage.hasPointerCapture === 'function' &&
+        stage.hasPointerCapture(pointerId)
+      ) {
+        stage.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Pointer capture can be unavailable in some embedded webviews.
+    }
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    // Only the primary button pans. Never prevent or capture right-click so
+    // the native image context menu stays 100% intact.
+    if (event.button !== 0) return;
+    if (overlayRef.current?.contains(event.target as Node)) return;
+
+    const stage = event.currentTarget;
+    // Programmatically focus the stage so Space+drag keeps working after the
+    // user has previously interacted with the image itself.
+    stage.focus({ preventScroll: true });
+    if (!canPan && !spaceHeld) return;
+
+    event.preventDefault();
+    try {
+      stage.setPointerCapture(event.pointerId);
+    } catch {
+      // Pointer capture can be unavailable in some embedded webviews.
+    }
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: clampedPan.x,
+      originY: clampedPan.y,
+    };
+    setIsDragging(true);
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    event.preventDefault();
+    setPan(
+      clampPanOffset(
+        {
+          x: drag.originX + event.clientX - drag.startX,
+          y: drag.originY + event.clientY - drag.startY,
+        },
+        display,
+        view,
+      ),
+    );
+  };
+
+  const handlePointerEnd = (event: ReactPointerEvent<HTMLDivElement>): void => {
+    endDrag(event.pointerId);
+  };
+
+  const handleStageDoubleClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
+    if (overlayRef.current?.contains(event.target as Node)) return;
+    const wasPanned = isPanned;
+    setPan({ x: 0, y: 0 });
+    if (!wasPanned && zoom !== 'fit') setZoom('fit');
   };
 
   if (typeof document === 'undefined') {
@@ -920,7 +1264,6 @@ export function ImageLightbox({
             </span>
           </span>
           <button
-            ref={closeButtonRef}
             type="button"
             className={styles.iconButton}
             onClick={onClose}
@@ -964,7 +1307,10 @@ export function ImageLightbox({
                   className={`${styles.zoomBtn} ${
                     zoom === 'fit' ? styles.zoomBtnActive : ''
                   }`}
-                  onClick={() => setZoom('fit')}
+                  onClick={() => {
+                    setZoom('fit');
+                    setPan({ x: 0, y: 0 });
+                  }}
                   aria-pressed={zoom === 'fit'}
                   title="Fit image to the viewer"
                 >
@@ -1024,39 +1370,59 @@ export function ImageLightbox({
 
         <div
           ref={stageRef}
-          className={`${styles.stage} ${stageClass}`}
+          className={stageClassName}
           data-scaling={mode}
           data-backdrop={backdrop}
+          tabIndex={-1}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerEnd}
+          onPointerCancel={handlePointerEnd}
+          onDoubleClick={handleStageDoubleClick}
         >
           {loadError ? (
             <p className={styles.message}>This image could not be loaded.</p>
           ) : !asset ? (
             <p className={styles.message}>Loading image…</p>
           ) : (
-            <>
-              {isCanvasMode(mode) && (
-                <canvas
-                  ref={canvasRef}
-                  className={styles.canvas}
-                  style={{
-                    ...canvasStyle,
-                    display: isReadyResult(upscaleResult) ? 'block' : 'none',
-                  }}
-                  data-upscale-result={upscaleResult}
-                  aria-hidden="true"
-                />
+            <img
+              crossOrigin={!showingUpscaled && asset.corsSafe ? 'anonymous' : undefined}
+              src={imageSrc}
+              alt={exportFilenameBase(path)}
+              className={styles.image}
+              style={imageStyle}
+              draggable={false}
+              data-upscale-result={upscaleResult}
+              data-upscaled-image={showingUpscaled ? 'true' : undefined}
+            />
+          )}
+
+          {asset && !loadError && (isPanned || zoom !== 'fit') && (
+            <div ref={overlayRef} className={styles.stageControls}>
+              {isPanned && (
+                <button
+                  type="button"
+                  className={styles.stageControlBtn}
+                  onClick={() => setPan({ x: 0, y: 0 })}
+                  aria-label="Center image"
+                  title="Center image"
+                >
+                  Center
+                </button>
               )}
-              {(!isCanvasMode(mode) || !isReadyResult(upscaleResult)) && (
-                <img
-                  crossOrigin={asset.corsSafe ? 'anonymous' : undefined}
-                  src={url}
-                  alt=""
-                  className={styles.image}
-                  style={imageStyle}
-                  draggable={false}
-                />
-              )}
-            </>
+              <button
+                type="button"
+                className={styles.stageControlBtn}
+                onClick={() => {
+                  setZoom('fit');
+                  setPan({ x: 0, y: 0 });
+                }}
+                aria-label="Reset view to fit"
+                title="Fit image & reset pan (0)"
+              >
+                Fit
+              </button>
+            </div>
           )}
         </div>
 

@@ -164,14 +164,33 @@ $checker-size: 16px;
 }
 
 .stage {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
   flex: 1;
   min-height: 0;
   padding: 1rem;
-  overflow: auto;
+  overflow: hidden;
   overscroll-behavior: contain;
+  user-select: none;
+  -webkit-user-select: none;
+
+  // The stage is focusable only so Space+drag works; it is not a control, so
+  // it should not paint a focus ring around the whole image.
+  &:focus {
+    outline: none;
+  }
+}
+
+// Only claim touch gestures once the displayed image can actually pan.
+.stagePannable {
+  touch-action: none;
+  cursor: grab;
+}
+
+.stageDragging {
+  cursor: grabbing;
 }
 
 .stageDark {
@@ -190,12 +209,43 @@ $checker-size: 16px;
   background-size: $checker-size $checker-size;
 }
 
-.canvas,
 .image {
   display: block;
   flex-shrink: 0;
   max-width: none;
   max-height: none;
+  backface-visibility: hidden;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+// Compact floating view controls: no toolbar or mobile-row footprint, but a
+// solid var(--chrome) surface keeps them legible on all three stage backdrops
+// in both themes.
+.stageControls {
+  position: absolute;
+  right: 0.75rem;
+  bottom: 0.75rem;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.1875rem;
+  background: var(--chrome);
+  border: 1px solid var(--ctl-edge);
+  border-radius: 0.375rem;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.35);
+}
+
+.stageControlBtn {
+  @include ctl.button;
+  padding: 0 0.5rem;
+
+  @media (hover: hover) {
+    &:hover {
+      text-decoration: none;
+    }
+  }
 }
 
 .message {

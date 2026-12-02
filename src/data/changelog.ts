@@ -28,6 +28,28 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.02-2',
+    date: 'Dec 2, 2026',
+    title: 'Draggable Image Lightbox & native upscaled images',
+    summary: 'Added smooth drag, Space+drag, and wheel panning with Center/Fit reset controls in the Image Lightbox, and rendered upscaled outputs as real PNG images so browser right-click actions work directly.',
+    sections: [
+      {
+        heading: 'Image Lightbox panning & reset',
+        items: [
+          'Fixed oversized upscaled images getting irrecoverably cut off at the left and top edges of the viewer: you can now drag directly with your mouse or touch, hold Space + drag, or pan with the scroll wheel across every pixel from corner to corner.',
+          'Added a compact floating Center / Fit control in the stage corner whenever zoomed or panned (plus double-click and 0 / R shortcuts) to re-center or snap back to Fit without taking up extra toolbar space.',
+        ],
+      },
+      {
+        heading: 'Native right-click & new-tab support for upscaled images',
+        items: [
+          'Rendered Anime4K, Perk Vector, Smooth, and upscaled Pixelated outputs as real PNG images rather than raw canvases, so browser context menu actions (Open image in new tab, Save image as…, Copy image, Copy image address) work directly on the upscaled result.',
+          'Kept recently generated upscaled image tabs valid across the session even after closing the lightbox.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.02-1',
     date: 'Dec 2, 2026',
     title: 'Sticky expanded paths, natural image previews & stable References badge',

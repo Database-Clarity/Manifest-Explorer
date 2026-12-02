@@ -341,6 +341,10 @@
   line-height: 1.4;
 }
 
+.footerMobileTarget {
+  display: none;
+}
+
 .doneButton {
   @include ctl.primary-button;
   flex: 0 0 auto;
@@ -406,6 +410,14 @@
 }
 
 @include theme.mobile {
+  .footerDesktopTarget {
+    display: none;
+  }
+
+  .footerMobileTarget {
+    display: inline;
+  }
+
   .backdrop {
     padding: 0;
   }

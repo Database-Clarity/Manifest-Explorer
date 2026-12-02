@@ -61,6 +61,8 @@ import {
 import { SearchHistoryPopover } from './SearchHistoryPopover';
 import { consumeOutsidePress } from '../ui/Popover';
 import { Select } from '../ui/Select';
+import { useChangelogDocked } from './changelogDock';
+import dockStyles from './ChangelogDock.module.scss';
 import styles from './Header.module.scss';
 
 const LazyCollectorPopover = lazy(() =>
@@ -210,6 +212,7 @@ export const Header = memo(function Header({
   const idleTimerRef = useRef<ReturnType<typeof window.setTimeout> | null>(null);
   const [dropdownMaxHeight, setDropdownMaxHeight] = useState<number>();
   const brandRef = useRef<HTMLButtonElement>(null);
+  const changelogDocked = useChangelogDocked(brandRef);
   const filtersDesktopRef = useRef<HTMLButtonElement>(null);
   const collectorDesktopRef = useRef<HTMLButtonElement>(null);
   const settingsRef = useRef<HTMLButtonElement>(null);
@@ -856,13 +859,18 @@ export const Header = memo(function Header({
           <button
             ref={brandRef}
             type="button"
-            className={cx(styles.brand, isHistoryMobile && styles.brandHistory)}
+            className={cx(
+              styles.brand,
+              isHistoryMobile && styles.brandHistory,
+              changelogDocked && dockStyles.changelogDocked,
+            )}
             onClick={() =>
               isMobileViewport ? toggleMenu('brand', 'mobile') : handleBrandClick()
             }
             aria-label={isMobileViewport ? 'Navigation and links' : 'Manifest Explorer home'}
             aria-haspopup={isMobileViewport ? 'dialog' : undefined}
             aria-expanded={isMobileViewport ? brandOpen : undefined}
+            data-changelog-target={isMobileViewport && onOpenChangelog ? 'brand' : undefined}
             title="Manifest Explorer"
           >
             <span className={styles.brandMark}>

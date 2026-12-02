@@ -1,34 +1,29 @@
 /** @vitest-environment jsdom */
-import { act, type ReactNode } from 'react';
+import { act, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ChangelogDialog,
   computeDismissVector,
 } from '../ChangelogDialog';
+import { Header } from '../Header';
 import { StatusBar } from '../StatusBar';
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
-const originalMatchMedia = window.matchMedia;
+const originalHitTest = Object.getOwnPropertyDescriptor(document, 'elementsFromPoint');
 const roots: Root[] = [];
+const noop = (): void => {};
 
-function mockReducedMotion(matches: boolean): void {
-  Object.defineProperty(window, 'matchMedia', {
-    configurable: true,
-    writable: true,
-    value: (query: string) =>
-      ({
-        matches: query === '(prefers-reduced-motion: reduce)' && matches,
-        media: query,
-        onchange: null,
-        addEventListener: () => {},
-        removeEventListener: () => {},
-        addListener: () => {},
-        removeListener: () => {},
-        dispatchEvent: () => false,
-      }) as unknown as MediaQueryList,
-  });
+function mockMedia(reducedMotion = false): void {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    matches:
+      query === '(max-width: 700px)' ||
+      (query === '(prefers-reduced-motion: reduce)' && reducedMotion),
+    media: query,
+    addEventListener: noop,
+    removeEventListener: noop,
+  }));
 }
 
 function rect(left: number, top: number, width: number, height: number): DOMRect {
@@ -45,10 +40,14 @@ function rect(left: number, top: number, width: number, height: number): DOMRect
   } as DOMRect;
 }
 
+function mockRect(element: HTMLElement, bounds: DOMRect): void {
+  vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(bounds);
+}
+
 function mountDialog(onClose: () => void): {
-  host: HTMLDivElement;
   dialog: HTMLDivElement;
-  target: HTMLButtonElement;
+  statusbar: HTMLButtonElement;
+  brand: HTMLButtonElement;
 } {
   const host = document.createElement('div');
   document.body.append(host);
@@ -56,49 +55,62 @@ function mountDialog(onClose: () => void): {
   roots.push(root);
   act(() =>
     root.render(
-      (
-        <>
-          <StatusBar
-            onCheckUpdates={() => {}}
-            onOpenHelp={() => {}}
-            appUpdateAvailable={false}
-            onReloadApp={() => {}}
-            onOpenChangelog={() => {}}
-          />
-          <ChangelogDialog
-            open
-            onClose={onClose}
-            entries={[]}
-            expandedVersions={[]}
-            unseenVersions={[]}
-          />
-        </>
-      ) as ReactNode,
+      <>
+        <Header
+          searchInputRef={createRef<HTMLTextAreaElement>()}
+          onCheckUpdates={noop}
+          onClearCache={noop}
+          onLoadAllTables={noop}
+          onOpenHelp={noop}
+          onOpenChangelog={noop}
+          onLocaleChange={noop}
+          onSelectTable={noop}
+          diffCount={0}
+          diffTabOpen={false}
+          onOpenDiff={noop}
+        />
+        <StatusBar
+          onCheckUpdates={noop}
+          onOpenHelp={noop}
+          appUpdateAvailable={false}
+          onReloadApp={noop}
+          onOpenChangelog={noop}
+        />
+        <ChangelogDialog
+          open
+          onClose={onClose}
+          entries={[]}
+          expandedVersions={[]}
+          unseenVersions={[]}
+        />
+      </>,
     ),
   );
 
   const dialog = document.querySelector<HTMLDivElement>('[role="dialog"]');
-  const target = host.querySelector<HTMLButtonElement>(
-    '[data-changelog-target="true"]',
-  );
-  if (!dialog || !target) {
-    throw new Error('Changelog dialog or status-bar target did not render');
+  const statusbar = host.querySelector<HTMLButtonElement>('[data-changelog-target="statusbar"]');
+  const brand = host.querySelector<HTMLButtonElement>('[data-changelog-target="brand"]');
+  if (!dialog || !statusbar || !brand) {
+    throw new Error('Changelog dialog or its targets did not render');
   }
 
-  Object.defineProperty(dialog, 'getBoundingClientRect', {
-    configurable: true,
-    value: () => rect(100, 100, 600, 500),
-  });
-  Object.defineProperty(target, 'getBoundingClientRect', {
-    configurable: true,
-    value: () => rect(920, 710, 40, 20),
-  });
+  mockRect(dialog, rect(100, 100, 600, 500));
+  mockRect(statusbar, rect(920, 710, 40, 20));
+  mockRect(brand, rect(12, 4, 56, 44));
 
-  return { host, dialog, target };
+  return { dialog, statusbar, brand };
 }
 
 function clickButton(button: HTMLButtonElement): void {
   act(() => button.click());
+}
+
+function clickGotIt(dialog: HTMLDivElement): void {
+  const button = Array.from(dialog.querySelectorAll('button')).find(
+    (candidate) => candidate.textContent?.trim() === 'Got it',
+  );
+  if (!button) throw new Error('Got it button did not render');
+  clickButton(button);
 }
 
 function finishTargetDismissal(dialog: HTMLDivElement): void {
@@ -115,7 +127,7 @@ function finishTargetDismissal(dialog: HTMLDivElement): void {
 
 beforeEach(() => {
   vi.useFakeTimers();
-  mockReducedMotion(false);
+  mockMedia();
 });
 
 afterEach(() => {
@@ -123,11 +135,13 @@ afterEach(() => {
     for (const root of roots.splice(0)) root.unmount();
   });
   document.body.replaceChildren();
-  Object.defineProperty(window, 'matchMedia', {
-    configurable: true,
-    writable: true,
-    value: originalMatchMedia,
-  });
+  if (originalHitTest) {
+    Object.defineProperty(document, 'elementsFromPoint', originalHitTest);
+  } else {
+    Reflect.deleteProperty(document, 'elementsFromPoint');
+  }
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.useRealTimers();
 });
 
@@ -149,21 +163,15 @@ describe('computeDismissVector', () => {
 
 describe('ChangelogDialog dismiss animation', () => {
   it.each([
-    ['Got it', (_root: Root, dialog: HTMLDivElement) => {
-      const button = Array.from(dialog.querySelectorAll('button')).find(
-        (candidate) => candidate.textContent?.trim() === 'Got it',
-      );
-      if (!button) throw new Error('Got it button did not render');
-      clickButton(button);
-    }],
-    ['Close button', (_root: Root, dialog: HTMLDivElement) => {
+    ['Got it', clickGotIt],
+    ['Close button', (dialog: HTMLDivElement) => {
       const button = dialog.querySelector<HTMLButtonElement>(
         'button[aria-label="Close changelog"]',
       );
       if (!button) throw new Error('Close button did not render');
       clickButton(button);
     }],
-    ['Escape', (_root: Root) => {
+    ['Escape', () => {
       act(() => {
         document.dispatchEvent(
           new KeyboardEvent('keydown', {
@@ -174,19 +182,18 @@ describe('ChangelogDialog dismiss animation', () => {
         );
       });
     }],
-    ['backdrop click', (_root: Root, dialog: HTMLDivElement) => {
+    ['backdrop click', (dialog: HTMLDivElement) => {
       const backdrop = dialog.parentElement;
       if (!backdrop) throw new Error('Dialog backdrop did not render');
       act(() => {
         backdrop.dispatchEvent(new Event('pointerdown', { bubbles: true }));
       });
     }],
-  ])('flies to the status bar and closes once via %s', (_label, dismiss) => {
+  ])('prefers the visible status bar over the brand and closes once via %s', (_label, dismiss) => {
     const onClose = vi.fn();
-    const { dialog, target } = mountDialog(onClose);
-    const root = roots[roots.length - 1];
+    const { dialog, statusbar, brand } = mountDialog(onClose);
 
-    dismiss(root!, dialog);
+    dismiss(dialog);
 
     expect(dialog.style.getPropertyValue('--dismiss-x')).toBe('540px');
     expect(dialog.style.getPropertyValue('--dismiss-y')).toBe('370px');
@@ -199,20 +206,17 @@ describe('ChangelogDialog dismiss animation', () => {
 
     finishTargetDismissal(dialog);
 
-    expect(target.className).toContain('changelogDocked');
+    expect(statusbar.className).toContain('changelogDocked');
+    expect(brand.className).not.toContain('changelogDocked');
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('ignores repeated close requests during the flight', () => {
     const onClose = vi.fn();
     const { dialog } = mountDialog(onClose);
-    const gotIt = Array.from(dialog.querySelectorAll('button')).find(
-      (candidate) => candidate.textContent?.trim() === 'Got it',
-    );
-    if (!gotIt) throw new Error('Got it button did not render');
 
-    clickButton(gotIt);
-    clickButton(gotIt);
+    clickGotIt(dialog);
+    clickGotIt(dialog);
     act(() => {
       document.dispatchEvent(
         new KeyboardEvent('keydown', {
@@ -236,34 +240,63 @@ describe('ChangelogDialog dismiss animation', () => {
   });
 
   it('closes immediately when reduced motion is preferred', () => {
-    mockReducedMotion(true);
+    mockMedia(true);
     const onClose = vi.fn();
-    const { dialog } = mountDialog(onClose);
-    const button = Array.from(dialog.querySelectorAll('button')).find(
-      (candidate) => candidate.textContent?.trim() === 'Got it',
-    );
-    if (!button) throw new Error('Got it button did not render');
+    const { dialog, statusbar, brand } = mountDialog(onClose);
 
-    clickButton(button);
+    clickGotIt(dialog);
 
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(dialog.className).not.toContain('closingToTarget');
     expect(dialog.style.getPropertyValue('--dismiss-x')).toBe('');
+    expect(statusbar.className).not.toContain('changelogDocked');
+    expect(brand.className).not.toContain('changelogDocked');
   });
 
-  it('uses the local fade fallback when the status-bar target is hidden', () => {
+  it('flies up and left to the brand and pulses only that button when the status bar is hidden', () => {
     const onClose = vi.fn();
-    const { dialog, target } = mountDialog(onClose);
-    Object.defineProperty(target, 'getBoundingClientRect', {
-      configurable: true,
-      value: () => rect(0, 0, 0, 0),
-    });
-    const button = Array.from(dialog.querySelectorAll('button')).find(
-      (candidate) => candidate.textContent?.trim() === 'Got it',
-    );
-    if (!button) throw new Error('Got it button did not render');
+    const { dialog, statusbar, brand } = mountDialog(onClose);
+    mockRect(dialog, rect(0, 0, 390, 844));
+    mockRect(statusbar, rect(0, 0, 0, 0));
 
-    clickButton(button);
+    clickGotIt(dialog);
+
+    expect(dialog.className).toContain('closingToTarget');
+    expect(dialog.style.getPropertyValue('--dismiss-x')).toBe('-155px');
+    expect(dialog.style.getPropertyValue('--dismiss-y')).toBe('-396px');
+    expect(Number(dialog.style.getPropertyValue('--dismiss-scale'))).toBeCloseTo(56 / 390);
+    const midY = parseFloat(dialog.style.getPropertyValue('--dismiss-mid-y'));
+    const midScale = Number(dialog.style.getPropertyValue('--dismiss-mid-scale'));
+    expect(midY + 844 * (1 - midScale) / 2).toBeCloseTo(0);
+    expect(brand.className).not.toContain('changelogDocked');
+
+    finishTargetDismissal(dialog);
+
+    expect(brand.className).toContain('changelogDocked');
+    expect(statusbar.className).not.toContain('changelogDocked');
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['hidden', (brand: HTMLElement) => {
+      brand.style.visibility = 'hidden';
+    }],
+    ['offscreen', (brand: HTMLElement) => mockRect(brand, rect(-100, 4, 56, 44))],
+    ['covered', (brand: HTMLElement, dialog: HTMLElement) => {
+      const inspector = document.createElement('div');
+      document.body.append(inspector);
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: () => [dialog, dialog.parentElement, inspector, brand],
+      });
+    }],
+  ])('uses the local fallback when the status bar is hidden and the brand is %s', (_label, hideBrand) => {
+    const onClose = vi.fn();
+    const { dialog, statusbar, brand } = mountDialog(onClose);
+    mockRect(statusbar, rect(0, 0, 0, 0));
+    hideBrand(brand, dialog);
+
+    clickGotIt(dialog);
 
     expect(dialog.className).toContain('closingFallback');
     expect(dialog.style.getPropertyValue('--dismiss-x')).toBe('');
@@ -276,6 +309,7 @@ describe('ChangelogDialog dismiss animation', () => {
     });
 
     expect(onClose).toHaveBeenCalledTimes(1);
-    expect(target.className).not.toContain('changelogDocked');
+    expect(statusbar.className).not.toContain('changelogDocked');
+    expect(brand.className).not.toContain('changelogDocked');
   });
 });

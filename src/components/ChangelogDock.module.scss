@@ -1,0 +1,39 @@
+.changelogDocked {
+  transform-origin: center;
+  animation: changelog-docked-pulse 480ms cubic-bezier(0.2, 0.72, 0.25, 1) both;
+}
+
+.changelogDocked[data-changelog-target='brand'] {
+  --changelog-docked-initial-edge: 55%;
+}
+
+@keyframes changelog-docked-pulse {
+  0%, 100% {
+    transform: scale(1);
+    background-color: transparent;
+    border-color: transparent;
+    box-shadow: 0 0 0 0 transparent;
+  }
+
+  0% {
+    border-color: color-mix(
+      in srgb,
+      var(--accent-ink) var(--changelog-docked-initial-edge, 0%),
+      transparent
+    );
+  }
+
+  35% {
+    transform: scale(1.06);
+    color: var(--text);
+    background-color: color-mix(in srgb, var(--accent-ink) 26%, var(--chrome));
+    border-color: var(--accent-ink);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-ink) 28%, transparent);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .changelogDocked {
+    animation: none;
+  }
+}

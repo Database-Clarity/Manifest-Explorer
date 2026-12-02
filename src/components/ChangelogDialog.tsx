@@ -16,6 +16,7 @@ import {
   KofiIcon,
   ManifestMark,
 } from '../ui/Icons';
+import { CHANGELOG_DOCKED_EVENT } from './changelogDock';
 import styles from './ChangelogDialog.module.scss';
 
 export interface ChangelogDialogProps {
@@ -51,10 +52,46 @@ export function computeDismissVector(
   };
 }
 
+const DISMISS_TARGET_PRIORITY = ['statusbar', 'brand'];
 const FOCUSABLE_SELECTOR =
   'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
 
 type ClosingMode = 'target' | 'fallback' | null;
+
+function findDismissTarget(backdrop: HTMLElement | null): {
+  element: HTMLElement;
+  rect: DOMRect;
+} | undefined {
+  for (const name of DISMISS_TARGET_PRIORITY) {
+    const candidates = document.querySelectorAll<HTMLElement>(`[data-changelog-target="${name}"]`);
+    for (const element of candidates) {
+      const rect = element.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      if (
+        rect.width <= 0 ||
+        rect.height <= 0 ||
+        x < 0 ||
+        x >= window.innerWidth ||
+        y < 0 ||
+        y >= window.innerHeight
+      ) {
+        continue;
+      }
+
+      const { display, visibility } = window.getComputedStyle(element);
+      if (display === 'none' || visibility === 'hidden' || visibility === 'collapse') continue;
+
+      // Ignore the changelog itself when checking for an occluding surface.
+      if (document.elementsFromPoint) {
+        const hit = document.elementsFromPoint(x, y).find((node) => !backdrop?.contains(node));
+        if (!hit || !element.contains(hit)) continue;
+      }
+
+      return { element, rect };
+    }
+  }
+}
 
 export function ChangelogDialog({
   open,
@@ -71,8 +108,7 @@ export function ChangelogDialog({
   const pulseTimerRef = useRef<number | null>(null);
   const closeStartedRef = useRef(false);
   const closeCompletedRef = useRef(false);
-  const dockPulseSentRef = useRef(false);
-  const closingModeRef = useRef<ClosingMode>(null);
+  const dismissTargetRef = useRef<HTMLElement | null>(null);
   const [closingMode, setClosingMode] = useState<ClosingMode>(null);
   const titleId = useId();
 
@@ -90,18 +126,17 @@ export function ChangelogDialog({
   }
 
   function dispatchDockedPulse(): void {
-    if (dockPulseSentRef.current) return;
-    dockPulseSentRef.current = true;
-    window.dispatchEvent(new Event('manifest-explorer:changelog-docked'));
+    const target = dismissTargetRef.current;
+    if (!target) return;
+    dismissTargetRef.current = null;
+    window.dispatchEvent(new CustomEvent(CHANGELOG_DOCKED_EVENT, { detail: target }));
   }
 
   function finishClose(): void {
     if (closeCompletedRef.current) return;
     closeCompletedRef.current = true;
     clearDismissTimers();
-    if (closingModeRef.current === 'target') {
-      dispatchDockedPulse();
-    }
+    dispatchDockedPulse();
     onCloseRef.current();
   }
 
@@ -117,41 +152,35 @@ export function ChangelogDialog({
     }
 
     const dialog = dialogRef.current;
-    const target = document.querySelector<HTMLElement>(
-      '[data-changelog-target="true"]',
-    );
     const dialogRect = dialog?.getBoundingClientRect();
-    const targetRect = target?.getBoundingClientRect();
+    const target = findDismissTarget(dialog?.parentElement ?? null);
 
     if (
       dialog &&
       dialogRect &&
-      targetRect &&
       dialogRect.width > 0 &&
       dialogRect.height > 0 &&
-      targetRect.width > 0 &&
-      targetRect.height > 0
+      target
     ) {
-      const vector = computeDismissVector(dialogRect, targetRect);
+      const vector = computeDismissVector(dialogRect, target.rect);
+      const midProgress = 0.72;
+      const midScale = 1 + (vector.scale - 1) * midProgress;
+      // Keep the dialog header in view during the first part of upward flights.
+      const midTopBeforeTranslation = dialogRect.top + dialogRect.height * (1 - midScale) / 2;
+      const midY = Math.max(vector.dy * midProgress, -midTopBeforeTranslation);
       dialog.style.setProperty('--dismiss-x', `${vector.dx}px`);
       dialog.style.setProperty('--dismiss-y', `${vector.dy}px`);
       dialog.style.setProperty('--dismiss-scale', String(vector.scale));
-      dialog.style.setProperty('--dismiss-mid-x', `${vector.dx * 0.72}px`);
-      dialog.style.setProperty('--dismiss-mid-y', `${vector.dy * 0.72}px`);
-      dialog.style.setProperty(
-        '--dismiss-mid-scale',
-        String(1 + (vector.scale - 1) * 0.72),
-      );
-      closingModeRef.current = 'target';
+      dialog.style.setProperty('--dismiss-mid-x', `${vector.dx * midProgress}px`);
+      dialog.style.setProperty('--dismiss-mid-y', `${midY}px`);
+      dialog.style.setProperty('--dismiss-mid-scale', String(midScale));
+      dismissTargetRef.current = target.element;
       setClosingMode('target');
       pulseTimerRef.current = window.setTimeout(dispatchDockedPulse, 240);
       closeTimerRef.current = window.setTimeout(finishClose, 360);
       return;
     }
 
-    // On small layouts the status-bar actions are hidden. Fade the dialog
-    // locally rather than flying toward the hidden target's (0, 0) rectangle.
-    closingModeRef.current = 'fallback';
     setClosingMode('fallback');
     closeTimerRef.current = window.setTimeout(finishClose, 220);
   }
@@ -169,8 +198,7 @@ export function ChangelogDialog({
 
     closeStartedRef.current = false;
     closeCompletedRef.current = false;
-    dockPulseSentRef.current = false;
-    closingModeRef.current = null;
+    dismissTargetRef.current = null;
     setClosingMode(null);
 
     const previouslyFocused =
@@ -341,7 +369,9 @@ export function ChangelogDialog({
 
         <div className={styles.footer}>
           <p className={styles.footerNote}>
-            Reopen anytime from What’s new in the bottom bar or Settings.
+            Reopen from What’s new in{' '}
+            <span className={styles.footerDesktopTarget}>the bottom bar.</span>
+            <span className={styles.footerMobileTarget}>the Brand Menu.</span>
           </p>
           <button type="button" className={styles.doneButton} onClick={requestClose}>
             Got it

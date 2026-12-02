@@ -28,6 +28,21 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.02-7',
+    date: 'Dec 2, 2026',
+    title: 'Mobile changelog dismiss animation',
+    summary: 'Dismissing What’s new on mobile now flies smoothly into the top-left Brand Menu button with a landing highlight.',
+    sections: [
+      {
+        heading: 'What’s new on mobile',
+        items: [
+          'Dismissing What’s new on phones and narrow screens now animates up-and-left into the top-left Brand Menu button—where What’s new lives on mobile—with an emerald landing pulse in both dark and light themes.',
+          'Updated the What’s new footer hint to reference the Brand Menu on mobile while keeping desktop docking into the bottom status bar across every viewport width.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.02-6',
     date: 'Dec 2, 2026',
     title: 'Daily-use UX, dismissal & mobile polish',

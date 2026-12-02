@@ -131,37 +131,6 @@
   font-size: 0.6875rem;
 }
 
-.changelogDocked {
-  transform-origin: center;
-  animation: changelog-docked-pulse 480ms cubic-bezier(0.2, 0.72, 0.25, 1) both;
-}
-
-@keyframes changelog-docked-pulse {
-  0% {
-    transform: scale(1);
-    color: var(--text2);
-    background: transparent;
-    border-color: transparent;
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-ink) 0%, transparent);
-  }
-
-  35% {
-    transform: scale(1.06);
-    color: var(--text);
-    background: color-mix(in srgb, var(--accent-ink) 26%, var(--chrome));
-    border-color: var(--accent-ink);
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-ink) 28%, transparent);
-  }
-
-  100% {
-    transform: scale(1);
-    color: var(--text2);
-    background: transparent;
-    border-color: transparent;
-    box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent-ink) 0%, transparent);
-  }
-}
-
 .actionDivider {
   flex-shrink: 0;
   width: 1px;
@@ -216,12 +185,6 @@
       background: color-mix(in srgb, var(--warn) 16%, var(--hover));
       border-color: color-mix(in srgb, var(--warn) 35%, var(--ghost-edge));
     }
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .changelogDocked {
-    animation: none;
   }
 }
 

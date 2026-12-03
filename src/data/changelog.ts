@@ -28,6 +28,21 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.03-2',
+    date: 'Dec 3, 2026',
+    title: 'Smoother Perk Vector edges & caps',
+    summary: 'Smoothed per-texel edge roughness and restored clean bar-cap corners in Perk Vector upscaling at Fit zoom while keeping every halo and crumb fix intact.',
+    sections: [
+      {
+        heading: 'Perk Vector polish',
+        items: [
+          'Replaced index-space contour offset smoothing with an arc-length kernel (1.4 px) so short caps and casing rims (such as Bait and Switch’s middle round) stay flat and clean without saddle cutouts.',
+          'Kept per-texel edge fitting gated to integer scales so fractional Lightbox Fit renders keep silky-smooth curves and straight edges without staircase roughness.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.03-1',
     date: 'Dec 3, 2026',
     title: 'Cleaner Perk Vector edges & vertices',

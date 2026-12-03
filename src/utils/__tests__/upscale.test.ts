@@ -1959,6 +1959,65 @@ describe.each([358, 575, 576, 577, 651, 652, 653])('perk vector at %i destinatio
   });
 });
 
+// Fit zoom lands on 6.79 destination pixels per native texel. The per-texel
+// fitted-edge pass used to run at that scale and paint its block result over
+// the smooth vector edge, which left one-pixel saddles and square steps on
+// edges that are solid in the 96x96 artwork.
+describe('perk vector at a fractional Fit scale', () => {
+  const size = 652;
+
+  it('keeps the Bait and Switch middle round and strap rims free of cutouts', async () => {
+    const { alpha, scale } = await renderPerkFixture('bait-and-switch', size);
+    // Sample the destination row that begins inside each source texel edge.
+    // Both rows are fully covered in the native 96x96 mask.
+    const coverage = (x: number, edge: number) =>
+      alpha(Math.round(x * scale), Math.floor(edge * scale));
+    for (let x = 19; x <= 27; x += 1) expect(coverage(x, 54.8)).toBeGreaterThan(0.6);
+    for (let x = 22; x <= 28; x += 1) expect(coverage(x, 58.05)).toBeGreaterThan(0.6);
+  });
+
+  it('keeps the Bait and Switch ring and middle round edges smooth', async () => {
+    const { alpha, scale } = await renderPerkFixture('bait-and-switch', size);
+    const crossing = (fixed: number, from: number, to: number, horizontal: boolean) => {
+      const at = (p: number) => horizontal ? alpha(p, fixed) : alpha(fixed, p);
+      const first = Math.round(from * scale), last = Math.round(to * scale);
+      const step = Math.sign(last - first);
+      let previous = at(first);
+      for (let p = first + step; p !== last + step; p += step) {
+        const value = at(p);
+        if (previous < 0.5 && value >= 0.5) {
+          return (p - step + step * (0.5 - previous) / (value - previous)) / scale;
+        }
+        previous = value;
+      }
+      return undefined;
+    };
+    // The right flank of the vertical ring runs monotonically from the apex
+    // into the side of the casing, with no pixel-scale backtracking.
+    let previous: number | undefined;
+    for (let y = 20; y <= 30; y += 1) {
+      const x = crossing(Math.round((y + 0.5) * scale), 44, 54, true);
+      expect(x).toBeDefined();
+      if (previous !== undefined) {
+        expect(x! - previous).toBeGreaterThanOrEqual(-0.05);
+        expect(x! - previous).toBeLessThan(1);
+      }
+      previous = x;
+    }
+    // The top and bottom edges of the middle round stay level across the
+    // straight section between their rounded caps.
+    for (const [from, to] of [[40, 44], [57, 53]] as const) {
+      const edge: number[] = [];
+      for (let x = 18; x <= 28; x += 1) {
+        const y = crossing(Math.round((x + 0.5) * scale), from, to, false);
+        expect(y).toBeDefined();
+        edge.push(y!);
+      }
+      expect(Math.max(...edge) - Math.min(...edge)).toBeLessThan(0.15);
+    }
+  });
+});
+
 describe.each([358, 576, 652])('perk vector control features at %i pixels', size => {
   it.each([
     ['incandescent', 31, 50, 5, 5, 0.045],

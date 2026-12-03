@@ -894,10 +894,35 @@ function matchContourAreas(paths: Point[][], field: Float64Array, width: number,
         if (Math.abs(contrast) > 0.55) shifts[i] = Math.sign(contrast) * bilinear(residual, p.x, p.y);
         return normal;
       });
+      // Smooth the boundary offset over a fixed distance along the outline.
+      // The fitted samples are unevenly spaced (dense on flat spans, sparse on
+      // curves), so an index-space kernel cannot suppress a one-texel wave.
+      const arc = new Float64Array(n + 1);
+      for (let i = 0; i < n; i += 1) {
+        const q = points[(i + 1) % n]!;
+        arc[i + 1] = arc[i]! + Math.hypot(q.x - points[i]!.x, q.y - points[i]!.y);
+      }
+      const perimeter = arc[n]!;
+      // Contours live in source pixels, so this radius is 1.4 native px.
+      // Stay just below the sample spacing at thin T-junctions: a wider kernel
+      // reaches across a squared junction and leaves a faint one-texel nub.
+      const radius = 1.4;
+      const smoothed = new Float64Array(n);
+      for (let i = 0; i < n; i += 1) {
+        let sum = 0, weight = 0;
+        for (let j = 0; j < n; j += 1) {
+          let distance = Math.abs(arc[j]! - arc[i]!);
+          distance = Math.min(distance, perimeter - distance);
+          if (distance >= radius) continue;
+          const share = 1 - distance / radius;
+          sum += shifts[j]! * share;
+          weight += share;
+        }
+        smoothed[i] = sum / weight;
+      }
       const next = points.map((p, i) => {
         const a = (i + n - 1) % n, b = (i + 1) % n;
-        const motion = (shifts[a]! + 2 * shifts[i]! + shifts[b]!) / 4;
-        const d = Math.max(-0.15, Math.min(0.15, motion));
+        const d = Math.max(-0.15, Math.min(0.15, smoothed[i]!));
         if (dot(normals[a]!, normals[b]!) < 0.6) return p;
         return offset(p, normals[i]!, d);
       });
@@ -1606,7 +1631,7 @@ function restoreFittedEdges(
   mask: Float32Array, width: number, height: number, soft: Float32Array | undefined,
 ): void {
   const sx = width / sourceWidth, sy = height / sourceHeight;
-  if (Math.min(sx, sy) < 2) return;
+  if (!Number.isInteger(sx) || !Number.isInteger(sy) || Math.min(sx, sy) < 2) return;
   const rows = texelFootprints(sourceHeight, height), columns = texelFootprints(sourceWidth, width);
   const intercepts = new Float64Array(5);
   const directions = [[1, 0], [sourceWidth, 0], [sourceWidth, 1], [sourceWidth, -1]] as const;

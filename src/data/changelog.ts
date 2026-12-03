@@ -28,6 +28,21 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.03-1',
+    date: 'Dec 3, 2026',
+    title: 'Cleaner Perk Vector edges & vertices',
+    summary: 'Eliminated soft edge halos, pixelated tangent dots, and blurry thin-stroke crumbs in Perk Vector upscaling across both Fit and integer zoom scales.',
+    sections: [
+      {
+        heading: 'Perk Vector upscaling',
+        items: [
+          'Generalized Perk Vector’s geometry refinement, diffuse-band repair, and fringe cleanup to fractional scales (including default Lightbox Fit zoom) so corners, serrated teeth, notches, and tips stay razor-sharp instead of showing soft grey halos.',
+          'Cleaned up acute circle-to-straight tangent wedges (such as Rampage), thin tapered strokes and fins (such as Bait and Switch), and sharp tips near adjacent curves (such as Kinetic Tremors) to remove detached grey pixel crumbs and stair-stepped blur.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.02-8',
     date: 'Dec 2, 2026',
     title: 'Collapse/expand all for grouped results',

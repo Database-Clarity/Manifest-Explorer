@@ -819,12 +819,15 @@ function preserveTopology(loops: Point[][], tolerance: number): Point[][] {
     for (const span of spans) flatten(span, tolerance, points);
     return points;
   });
-  const raw = loops.map((loop) => [...loop, loop[0]!]);
+  return nonintersectingPaths(fitted, loops.map(loop => [...loop, loop[0]!]));
+}
+
+function nonintersectingPaths(fitted: Point[][], raw: Point[][]): Point[][] {
   const reverted = new Set<number>();
   for (;;) {
     const grid = new Map<string, Segment[]>();
     const collisions = new Set<number>();
-    for (let i = 0; i < loops.length; i += 1) {
+    for (let i = 0; i < fitted.length; i += 1) {
       const points = reverted.has(i) ? raw[i]! : fitted[i]!;
       for (let j = 1; j < points.length; j += 1) {
         const a = points[j - 1]!, b = points[j]!;
@@ -855,6 +858,56 @@ function preserveTopology(loops: Point[][], tolerance: number): Point[][] {
     for (const loop of collisions) reverted.add(loop);
   }
 }
+
+/** Move the fitted curve, rather than painting its native-area residual as
+ * opacity. Nearby curve samples share the displacement, including across
+ * native texel boundaries. Sharp turns retain their original vertices. */
+function matchContourAreas(paths: Point[][], field: Float64Array, width: number, height: number) {
+  const edges = paths.map(path => {
+    const points: Point[] = [];
+    for (let i = 1; i < path.length; i++) {
+      const a = path[i - 1]!, b = path[i]!;
+      const steps = Math.max(1, Math.ceil(Math.hypot(a.x - b.x, a.y - b.y)));
+      for (let j = 0; j < steps; j++) points.push(mix(a, b, j / steps));
+    }
+    return points;
+  });
+  const bilinear = (values: Float64Array | Float32Array, x: number, y: number) => {
+    const px = Math.max(0, Math.min(width - 1, x - 0.5)), py = Math.max(0, Math.min(height - 1, y - 0.5));
+    const i = Math.floor(px), j = Math.floor(py);
+    const p = j * width + i, q = Math.min(height - 1, j + 1) * width + i, step = Number(i < width - 1);
+    const fx = px - i, fy = py - j;
+    return (values[p]! * (1 - fx) + values[p + step]! * fx) * (1 - fy)
+      + (values[q]! * (1 - fx) + values[q + step]! * fx) * fy;
+  };
+  let fitted = paths;
+  for (let pass = 0; pass < 3; pass++) {
+    const native = rasterize(fitted, 1, 1, width, height);
+    const residual = Float32Array.from(field, (value, p) => value - native[p]!);
+    fitted = edges.map(points => {
+      const n = points.length, shifts = new Float64Array(n);
+      const normals = points.map((p, i) => {
+        const a = points[(i + n - 1) % n]!, b = points[(i + 1) % n]!;
+        const tangent = unit(difference(b, a)), normal = { x: -tangent.y, y: tangent.x };
+        const contrast = bilinear(field, p.x - normal.x * 0.9, p.y - normal.y * 0.9)
+          - bilinear(field, p.x + normal.x * 0.9, p.y + normal.y * 0.9);
+        if (Math.abs(contrast) > 0.55) shifts[i] = Math.sign(contrast) * bilinear(residual, p.x, p.y);
+        return normal;
+      });
+      const next = points.map((p, i) => {
+        const a = (i + n - 1) % n, b = (i + 1) % n;
+        const motion = (shifts[a]! + 2 * shifts[i]! + shifts[b]!) / 4;
+        const d = Math.max(-0.15, Math.min(0.15, motion));
+        if (dot(normals[a]!, normals[b]!) < 0.6) return p;
+        return offset(p, normals[i]!, d);
+      });
+      for (let i = 0; i < n; i++) points[i] = next[i]!;
+      return [...next, next[0]!];
+    });
+  }
+  return nonintersectingPaths(fitted, paths);
+}
+
 
 /** Even-odd scanlines with exact horizontal span coverage at each subrow. */
 function rasterize(paths: Point[][], sx: number, sy: number, width: number, height: number): Float32Array {
@@ -1030,7 +1083,6 @@ function restoreDetail(
           narrowBand = true;
           // Only override the sampled contour near a ridge or valley whose
           // contrast was reduced by the native-resolution round trip.
-          narrow[p] = clamp01((Math.abs(error) - 0.08) / 0.25);
           break;
         }
       }
@@ -1044,8 +1096,25 @@ function restoreDetail(
         ? clamp01((Math.abs(error) - 0.06) / 0.20) : 1;
       const weight = localPeak || localValley ? 1 : sampledTexture ? textureWeight
         : narrowBand ? clamp01(Math.abs(error) * 3) : clamp01((Math.abs(error) - 0.12) / 0.15);
+      // A residual on a two-phase silhouette describes the position of its
+      // boundary. Interpolating it paints a source-pixel-wide opacity halo.
+      // Midtone interiors and isolated accents do carry opacity information.
+      if (!opaque && !textured) {
+        let low = value, high = value;
+        // The interpolation stencil reaches past the immediate neighbors.
+        // Classify its full support before spreading any opacity weights.
+        for (let j = Math.max(0, y - 2); j <= Math.min(sourceHeight - 1, y + 2); j++) {
+          for (let i = Math.max(0, x - 2); i <= Math.min(sourceWidth - 1, x + 2); i++) {
+            const a = field[j * sourceWidth + i]!;
+            low = Math.min(low, a);
+            high = Math.max(high, a);
+          }
+        }
+        if (low <= 0.1 && high >= 0.9) continue;
+      }
       const feature = useSample || narrowBand;
       if (!fractional) continue;
+      if (narrowBand) narrow[p] = clamp01((Math.abs(error) - 0.08) / 0.25);
       for (let dy = Math.max(-1, -y); dy <= Math.min(1, sourceHeight - 1 - y); dy += 1) {
         for (let dx = Math.max(-1, -x); dx <= Math.min(1, sourceWidth - 1 - x); dx += 1) {
           const q = p + dy * sourceWidth + dx;
@@ -1056,11 +1125,12 @@ function restoreDetail(
       hasDetail = true;
     }
   }
-  if (!hasDetail) return;
-
   const sx = width / sourceWidth, sy = height / sourceHeight;
-  const compareArea = !opaque && Number.isInteger(sx) && Number.isInteger(sy) && Math.min(sx, sy) >= 3;
+  const compareArea = !opaque && Math.min(sx, sy) >= 1.5;
   const vector = compareArea ? mask.slice() : undefined;
+  // Later narrow-run repairs can introduce diffuse coverage even when this
+  // glyph has no optical detail. Keep the original geometric reference.
+  if (!hasDetail) return vector ? { vector, detailed: vector } : undefined;
   const directions = diagonalCoherence(field, sourceWidth, sourceHeight);
   for (let y = 0; y < height; y += 1) {
     const py = Math.max(0, (y + 0.5) * sourceHeight / height - 0.5);
@@ -1148,22 +1218,53 @@ function restoreDetail(
   return vector ? { vector, detailed: mask.slice() } : undefined;
 }
 
+/** A native texel in destination-pixel coordinates. Shared pixels contribute
+ * their intersection area to measurements. Pixel centres own discrete edits. */
+function texelFootprints(sourceSize: number, targetSize: number) {
+  return Array.from({ length: sourceSize }, (_, cell) => {
+    const left = cell * targetSize / sourceSize, right = (cell + 1) * targetSize / sourceSize;
+    return {
+      left, right, first: Math.floor(left), end: Math.ceil(right),
+      beginCenter: Math.ceil(left - 0.5), endCenter: Math.ceil(right - 0.5),
+    };
+  });
+}
+type TexelFootprint = ReturnType<typeof texelFootprints>[number];
+
+function pixelOverlap(span: TexelFootprint, pixel: number): number {
+  return Math.min(span.right, pixel + 1) - Math.max(span.left, pixel);
+}
+
+function measuredCoverage(mask: Float32Array, width: number, row: TexelFootprint, column: TexelFootprint): number {
+  let sum = 0;
+  for (let y = row.first; y < row.end; y++) {
+    let slice = 0;
+    for (let x = column.first; x < column.end; x++) slice += mask[y * width + x]! * pixelOverlap(column, x);
+    sum += slice * pixelOverlap(row, y);
+  }
+  return sum / ((row.right - row.left) * (column.right - column.left));
+}
+
 /** Use only the amount of detail interpolation supported by the native pixel area. */
 function limitDetailToSourceArea(
   field: Float64Array, sourceWidth: number, sourceHeight: number, vector: Float32Array, detailed: Float32Array,
-  mask: Float32Array, width: number, sx: number, sy: number,
+  mask: Float32Array, width: number, height: number,
 ): void {
-  const block = sx * sy;
+  const columns = texelFootprints(sourceWidth, width), rows = texelFootprints(sourceHeight, height);
+  const block = width * height / field.length;
+  const corrections: { row: TexelFootprint; column: TexelFootprint; proportion: number }[] = [];
   for (let y = 0; y < sourceHeight; y += 1) {
     for (let x = 0; x < sourceWidth; x += 1) {
       const value = field[y * sourceWidth + x]!;
       if (value > 0.1 && value < 0.9) continue;
+      const row = rows[y]!, column = columns[x]!;
       let tracedArea = 0, restoredArea = 0, sameOutline = true, furtherFitted = false;
-      for (let j = y * sy; j < (y + 1) * sy; j += 1) {
-        for (let i = x * sx; i < (x + 1) * sx; i += 1) {
+      for (let j = row.first; j < row.end; j += 1) {
+        for (let i = column.first; i < column.end; i += 1) {
           const p = j * width + i;
-          tracedArea += vector[p]!;
-          restoredArea += mask[p]!;
+          const overlap = pixelOverlap(row, j) * pixelOverlap(column, i);
+          tracedArea += vector[p]! * overlap;
+          restoredArea += mask[p]! * overlap;
           if ((vector[p]! >= ISO) !== (mask[p]! >= ISO)) sameOutline = false;
           if (Math.abs(detailed[p]! - mask[p]!) > 0.006) furtherFitted = true;
         }
@@ -1173,11 +1274,16 @@ function limitDetailToSourceArea(
       const target = value * block;
       const proportion = clamp01((target - tracedArea) / change);
       if (proportion >= 1) continue;
-      for (let j = y * sy; j < (y + 1) * sy; j += 1) {
-        for (let i = x * sx; i < (x + 1) * sx; i += 1) {
-          const p = j * width + i;
-          mask[p] = vector[p]! + (mask[p]! - vector[p]!) * proportion;
-        }
+      corrections.push({ row, column, proportion });
+    }
+  }
+  // Fractional footprints share border pixels. Finish all measurements
+  // before changing a neighbor's contribution.
+  for (const { row, column, proportion } of corrections) {
+    for (let j = row.beginCenter; j < row.endCenter; j++) {
+      for (let i = column.beginCenter; i < column.endCenter; i++) {
+        const p = j * width + i;
+        mask[p] = vector[p]! + (mask[p]! - vector[p]!) * proportion;
       }
     }
   }
@@ -1247,7 +1353,7 @@ function matchAreaNearContours(
 /** Remove directional fitting bias in locally matching parts of near-symmetric art. */
 function preserveSymmetry(
   source: Float64Array, sourceWidth: number, sourceHeight: number,
-  mask: Float32Array | Float64Array, width: number, height: number,
+  mask: Float32Array | Float64Array, width: number, height: number, exactOnly = false,
 ): void {
   const flipX = (p: number, w: number) => p + w - 1 - 2 * (p % w);
   const flipY = (p: number, w: number, h: number) => p + (h - 1 - 2 * Math.floor(p / w)) * w;
@@ -1259,6 +1365,7 @@ function preserveSymmetry(
     for (let p = 0; p < source.length; p += 1) {
       const a = source[p]!, b = source[transform(p, sourceWidth, sourceHeight)] ?? 0;
       const difference = Math.abs(a - b);
+      if (exactOnly && difference > 0) return undefined;
       error += difference * difference;
       signal += Math.max(a, b);
       if (difference <= 0.08) continue;
@@ -1426,7 +1533,8 @@ function refineCoverage(
   mask: Float32Array, width: number, height: number,
 ): void {
   const sx = width / sourceWidth, sy = height / sourceHeight;
-  if (!Number.isInteger(sx) || !Number.isInteger(sy) || Math.min(sx, sy) < 2 || Math.max(sx, sy) > 6) return;
+  if (Math.min(sx, sy) < 1.5) return;
+  const columns = texelFootprints(sourceWidth, width), rows = texelFootprints(sourceHeight, height);
   const correction = new Float32Array(field.length);
   const confidence = new Float32Array(field.length);
   const areaPreserved = new Uint8Array(field.length);
@@ -1441,15 +1549,17 @@ function refineCoverage(
       const edge = Math.hypot(b - a, d - c);
       if (low > 0.16 || high < 0.84 || edge < 0.58) continue;
       const strength = clamp01((edge - 0.48) / 0.47);
+      const row = rows[y]!, column = columns[x]!;
       let area = 0, capacity = 0, originalArea = 0, originalCapacity = 0;
-      for (let j = y * sy; j < (y + 1) * sy; j += 1) {
-        for (let i = x * sx; i < (x + 1) * sx; i += 1) {
+      for (let j = row.first; j < row.end; j += 1) {
+        for (let i = column.first; i < column.end; i += 1) {
           const value = mask[j * width + i]!;
           const tighter = clamp01(ISO + (value - ISO) * (1 + 0.62 * strength));
-          originalArea += value;
-          originalCapacity += 4 * value * (1 - value);
-          area += tighter;
-          capacity += 4 * tighter * (1 - tighter);
+          const overlap = pixelOverlap(row, j) * pixelOverlap(column, i);
+          originalArea += value * overlap;
+          originalCapacity += 4 * value * (1 - value) * overlap;
+          area += tighter * overlap;
+          capacity += 4 * tighter * (1 - tighter) * overlap;
         }
       }
       // A crisp edge that already integrates to the measured area needs no
@@ -1474,7 +1584,7 @@ function refineCoverage(
       const p = y * width + x;
       const value = mask[p]!;
       if (value <= 0 || value >= 1) continue;
-      if (areaPreserved[Math.floor(y / sy) * sourceWidth + Math.floor(x / sx)]) continue;
+      if (areaPreserved[Math.floor((y + 0.5) / sy) * sourceWidth + Math.floor((x + 0.5) / sx)]) continue;
       const px = Math.max(0, (x + 0.5) / sx - 0.5), x0 = Math.floor(px);
       const x1 = Math.min(sourceWidth - 1, x0 + 1), fx = px - x0;
       const a = y0 * sourceWidth + x0, b = y0 * sourceWidth + x1;
@@ -1496,7 +1606,8 @@ function restoreFittedEdges(
   mask: Float32Array, width: number, height: number, soft: Float32Array | undefined,
 ): void {
   const sx = width / sourceWidth, sy = height / sourceHeight;
-  if (!Number.isInteger(sx) || !Number.isInteger(sy) || Math.min(sx, sy) < 2) return;
+  if (Math.min(sx, sy) < 2) return;
+  const rows = texelFootprints(sourceHeight, height), columns = texelFootprints(sourceWidth, width);
   const intercepts = new Float64Array(5);
   const directions = [[1, 0], [sourceWidth, 0], [sourceWidth, 1], [sourceWidth, -1]] as const;
   const layouts = [2, 1].flatMap(span => directions.map(([normal, shear]) => ({ span, normal, shear })));
@@ -1592,22 +1703,20 @@ function restoreFittedEdges(
         const center = offset + bend * (alongStep * alongStep - 1) / 12;
         for (let v = 0; v <= 1; v += 1) {
           const tx = x + (acrossX ? v : 0), ty = y + (acrossX ? 0 : v);
-          let previousArea = 0;
-          for (let j = 0; j < sy; j += 1) {
-            for (let i = 0; i < sx; i += 1) previousArea += mask[(ty * sy + j) * width + tx * sx + i]!;
-          }
+          const row = rows[ty]!, column = columns[tx]!;
+          const previousArea = measuredCoverage(mask, width, row, column);
           const fittedArea = edgeArea(offset - v, 1, Math.abs(slope));
           const expected = field[p + v * normal]!;
           if (!noisy && Math.abs((descending ? fittedArea : 1 - fittedArea) - expected)
-            > Math.abs(previousArea / (sx * sy) - expected) + (straight && !short ? 1 / 255 : 0)) continue;
-          for (let j = 0; j < sy; j += 1) {
-            for (let i = 0; i < sx; i += 1) {
-              const dx = (i + 0.5) / sx - 0.5, dy = (j + 0.5) / sy - 0.5;
+            > Math.abs(previousArea - expected) + (straight && !short ? 1 / 255 : 0)) continue;
+          for (let j = row.beginCenter; j < row.endCenter; j += 1) {
+            for (let i = column.beginCenter; i < column.endCenter; i += 1) {
+              const dx = (i + 0.5) / sx - (tx + 0.5), dy = (j + 0.5) / sy - (ty + 0.5);
               const u = acrossX ? dy : dx;
               const distance = center + slope * u + bend * u * u - v - (acrossX ? dx : dy);
               const tilt = Math.abs(slope + 2 * bend * u) * alongStep;
               const coverage = edgeArea(distance, Math.max(acrossStep, tilt), Math.min(acrossStep, tilt));
-              mask[(ty * sy + j) * width + tx * sx + i] = descending ? coverage : 1 - coverage;
+              mask[j * width + i] = descending ? coverage : 1 - coverage;
             }
           }
           if (soft) soft[p + v * normal] = 0;
@@ -1716,7 +1825,8 @@ function restoreAngledCorners(
   mask: Float32Array, width: number, height: number, soft: Float32Array | undefined,
 ): void {
   const sx = width / sourceWidth, sy = height / sourceHeight;
-  if (!Number.isInteger(sx) || !Number.isInteger(sy) || Math.min(sx, sy) < 3) return;
+  if (Math.min(sx, sy) < 3) return;
+  const rows = texelFootprints(sourceHeight, height), columns = texelFootprints(sourceWidth, width);
   const first = new Float64Array(14), clipped = new Float64Array(14);
   for (const loop of loops) {
     const perimeter = loop.reduce((total, p, i) => {
@@ -1809,11 +1919,8 @@ function restoreAngledCorners(
       let priorError = 0;
       for (let y = top; y < top + 3; y += 1) {
         for (let x = left; x < left + 3; x += 1) {
-          let current = 0;
-          for (let j = 0; j < sy; j += 1) {
-            for (let i = 0; i < sx; i += 1) current += mask[(y * sy + j) * width + x * sx + i]!;
-          }
-          const error = Math.abs(current / (sx * sy) - field[y * sourceWidth + x]!);
+          const current = measuredCoverage(mask, width, rows[y]!, columns[x]!);
+          const error = Math.abs(current - field[y * sourceWidth + x]!);
           prior[(y - top) * 3 + x - left] = error;
           priorError += error ** 2;
         }
@@ -1836,12 +1943,12 @@ function restoreAngledCorners(
           const expected = field[y * sourceWidth + x]!;
           const coverage = area(x, y, 1, 1);
           if (Math.abs((dark ? 1 - coverage : coverage) - expected) > prior[(y - top) * 3 + x - left]! + 0.006) continue;
-          for (let j = 0; j < sy; j += 1) {
-            for (let i = 0; i < sx; i += 1) {
-              const alpha = area(x + i / sx, y + j / sy, 1 / sx, 1 / sy);
+          for (let j = rows[y]!.beginCenter; j < rows[y]!.endCenter; j += 1) {
+            for (let i = columns[x]!.beginCenter; i < columns[x]!.endCenter; i += 1) {
+              const alpha = area(i / sx, j / sy, 1 / sx, 1 / sy);
               for (const [flipX, flipY] of matched) {
-                const tx = flipX ? width - 1 - (x * sx + i) : x * sx + i;
-                const ty = flipY ? height - 1 - (y * sy + j) : y * sy + j;
+                const tx = flipX ? width - 1 - i : i;
+                const ty = flipY ? height - 1 - j : j;
                 mask[ty * width + tx] = dark ? 1 - alpha : alpha;
               }
             }
@@ -2374,17 +2481,19 @@ function restoreCircularFeatures(
 
 /** Fit repeated round details without sampling neighboring marks in their bounding boxes. */
 function restoreCrowdedCircles(
-  loops: Point[][], field: Float64Array, sourceWidth: number, sourceHeight: number,
+  loops: Point[][], paths: Point[][], field: Float64Array, sourceWidth: number, sourceHeight: number,
   mask: Float32Array, width: number, height: number, soft: Float32Array | undefined,
 ): void {
   const sx = width / sourceWidth, sy = height / sourceHeight;
-  if (!Number.isInteger(sx) || !Number.isInteger(sy) || Math.min(sx, sy) < 3) return;
+  if (Math.min(sx, sy) < 2) return;
   const shapes = loops.flatMap(loop => {
     const bounds = featureBounds(loop, sourceWidth, sourceHeight);
     return bounds && Math.min(bounds.spanX, bounds.spanY) >= 1.45 && Math.max(bounds.spanX, bounds.spanY) < 6
       && Math.abs(bounds.spanX - bounds.spanY) <= 0.65 ? [bounds] : [];
   });
   if (shapes.length < 3) return;
+  const native = rasterize(paths, 1, 1, sourceWidth, sourceHeight);
+  const rows = texelFootprints(sourceHeight, height), columns = texelFootprints(sourceWidth, width);
   for (const shape of shapes) {
     const { x0, x1, y0, y1, centerX, centerY, middleX, middleY, spanX, spanY } = shape;
     const seed = (spanX + spanY) / 4;
@@ -2414,11 +2523,7 @@ function restoreCrowdedCircles(
     if (observations.length < 12) continue;
     let before = 0;
     for (const { x, y, sample } of observations) {
-      let sum = 0;
-      for (let j = 0; j < sy; j += 1) {
-        for (let i = 0; i < sx; i += 1) sum += mask[(y * sy + j) * width + x * sx + i]!;
-      }
-      const area = sum / (sx * sy);
+      const area = native[y * sourceWidth + x]!;
       before += ((dark ? 1 - area : area) - sample) ** 2;
     }
     const measure = () => observations.reduce((sum, { x, y, sample }) => sum + (coverage(x, y, 1, 1) - sample) ** 2, 0);
@@ -2438,19 +2543,21 @@ function restoreCrowdedCircles(
         model[i] = best;
       }
     }
-    if (error / observations.length > 0.075 ** 2 || error + 0.00025 * observations.length >= before
+    // Both models compete at native resolution. Repeated circles matching
+    // the samples to quantization accuracy also resolve sub-texel position.
+    if (error / observations.length > 0.075 ** 2 || (error > observations.length * 0.0001 && error + 0.00025 * observations.length >= before)
       || observations.some(({ x, y, sample }) => Math.abs(coverage(x, y, 1, 1) - sample) > 0.24)) continue;
     for (const { x, y, foreign } of sites) {
-      for (let j = 0; j < sy; j += 1) {
-        for (let i = 0; i < sx; i += 1) {
-          const px = x + i / sx, py = y + j / sy;
+      for (let j = rows[y]!.beginCenter; j < rows[y]!.endCenter; j += 1) {
+        for (let i = columns[x]!.beginCenter; i < columns[x]!.endCenter; i += 1) {
+          const px = i / sx, py = j / sy;
           if (foreign) {
             const mx = px + 0.5 / sx, my = py + 0.5 / sy;
             const distance = (mx - model[0]!) ** 2 + (my - model[1]!) ** 2;
             if (neighbors.some(other => (mx - other.centerX) ** 2 + (my - other.centerY) ** 2 < distance)) continue;
           }
           const alpha = coverage(px, py, 1 / sx, 1 / sy);
-          mask[(y * sy + j) * width + x * sx + i] = dark ? 1 - alpha : alpha;
+          mask[j * width + i] = dark ? 1 - alpha : alpha;
         }
       }
       if (soft && !foreign) soft[y * sourceWidth + x] = 0;
@@ -3886,7 +3993,8 @@ function restoreTaperedTips(
   mask: Float32Array, width: number, height: number, soft: Float32Array | undefined,
 ): void {
   const sx = width / sourceWidth, sy = height / sourceHeight;
-  if (!Number.isInteger(sx) || !Number.isInteger(sy) || Math.min(sx, sy) < 2) return;
+  if (Math.min(sx, sy) < 2) return;
+  const rows = texelFootprints(sourceHeight, height), columns = texelFootprints(sourceWidth, width);
   const directions = [[true, 1, 0], [true, -1, 0], [false, 1, 0], [false, -1, 0],
     [false, 1, 1], [false, -1, 1], [false, 1, -1], [false, -1, -1],
     [true, 1, 1], [true, -1, 1], [true, 1, -1], [true, -1, -1]] as const;
@@ -3994,11 +4102,8 @@ function restoreTaperedTips(
             const q = row + v * normal;
             const tx = q % sourceWidth, ty = Math.floor(q / sourceWidth);
             const expected = phase(q);
-            let area = 0;
-            for (let j = 0; j < sy; j += 1) {
-              for (let i = 0; i < sx; i += 1) area += mask[(ty * sy + j) * width + tx * sx + i]!;
-            }
-            const previous = dark ? 1 - area / (sx * sy) : area / (sx * sy);
+            const area = measuredCoverage(mask, width, rows[ty]!, columns[tx]!);
+            const previous = dark ? 1 - area : area;
             const offset = v + shear * u - 0.5;
             const predicted = taperCoverage(left, offset, left + 1, offset + 1, tip, apex, slope, rate, tipWidth);
             errors.push(Math.abs(predicted - expected) - Math.abs(previous - expected));
@@ -4009,13 +4114,14 @@ function restoreTaperedTips(
             if (!u && errors[v + 1]! > 1 / 255) continue;
             const q = row + v * normal;
             const tx = q % sourceWidth, ty = Math.floor(q / sourceWidth);
-            for (let j = 0; j < sy; j += 1) {
-              for (let i = 0; i < sx; i += 1) {
-                const a = acrossX ? j : i, b = acrossX ? i : j;
-                const along = left + (inward > 0 ? a * du : 1 - (a + 1) * du);
-                const offset = v + shear * u + b * dv - 0.5;
+            for (let j = rows[ty]!.beginCenter; j < rows[ty]!.endCenter; j += 1) {
+              for (let i = columns[tx]!.beginCenter; i < columns[tx]!.endCenter; i += 1) {
+                const dx = i / sx - tx, dy = j / sy - ty;
+                const a = acrossX ? dy : dx, b = acrossX ? dx : dy;
+                const along = left + (inward > 0 ? a : 1 - a - du);
+                const offset = v + shear * u + b - 0.5;
                 const alpha = taperCoverage(along, offset, along + du, offset + dv, tip, apex, slope, rate, tipWidth);
-                mask[(ty * sy + j) * width + tx * sx + i] = dark ? 1 - alpha : alpha;
+                mask[j * width + i] = dark ? 1 - alpha : alpha;
               }
             }
             if (soft) soft[q] = 0;
@@ -4447,9 +4553,10 @@ function concentrateEdgeCoverage(
   data: Uint8ClampedArray, width: number, height: number,
 ): void {
   const sx = width / sourceWidth, sy = height / sourceHeight;
-  if (!Number.isInteger(sx) || !Number.isInteger(sy) || Math.min(sx, sy) < 3 || Math.max(sx, sy) > 6) return;
+  if (Math.min(sx, sy) < 2) return;
+  const rows = texelFootprints(sourceHeight, height), columns = texelFootprints(sourceWidth, width);
   const fringe: number[] = [], edge: number[] = [];
-  const radius = Math.min(sx, sy);
+  const radius = Math.ceil(Math.min(sx, sy));
   for (let y = 1; y < sourceHeight - 1; y += 1) {
     for (let x = 1; x < sourceWidth - 1; x += 1) {
       const p = y * sourceWidth + x;
@@ -4476,11 +4583,15 @@ function concentrateEdgeCoverage(
         };
         fringe.length = edge.length = 0;
         let moved = 0, capacity = 0, area = 0;
-        for (let j = y * sy; j < (y + 1) * sy; j += 1) {
-          for (let i = x * sx; i < (x + 1) * sx; i += 1) {
+        const row = rows[y]!, column = columns[x]!;
+        for (let j = row.first; j < row.end; j += 1) {
+          for (let i = column.first; i < column.end; i += 1) {
             const alpha = 4 * (j * width + i) + 3;
             const residue = phase(data[alpha]!);
-            area += residue;
+            area += residue * pixelOverlap(row, j) * pixelOverlap(column, i);
+            // Only transfer between fully owned pixels. The fractional rim
+            // contributes to the area budget of both adjacent native cells.
+            if (j < row.left || j + 1 > row.right || i < column.left || i + 1 > column.right) continue;
             if (!residue || residue >= 127) continue;
             if (hasCore(i, j, 1, 128)) {
               edge.push(alpha);
@@ -4567,11 +4678,9 @@ function trimDisconnectedFringe(
   data: Uint8ClampedArray, width: number, height: number,
 ): void {
   const sx = width / sourceWidth, sy = height / sourceHeight;
-  if (!Number.isInteger(sx) || !Number.isInteger(sy) || Math.min(sx, sy) < 3) return;
+  if (Math.min(sx, sy) < 3) return;
   const blockArea = sx * sy;
-  const sourceIndex = (p: number) => Math.floor(Math.floor(p / width) / sy) * sourceWidth
-    + Math.floor((p % width) / sx);
-  let totals: Uint32Array | undefined;
+  const rows = texelFootprints(sourceHeight, height), columns = texelFootprints(sourceWidth, width);
   const visited = new Uint8Array(width * height);
   const queue = new Int32Array(width * height);
   for (let start = 0; start < visited.length; start += 1) {
@@ -4590,7 +4699,7 @@ function trimDisconnectedFringe(
         for (let k = Math.max(0, x - 1); k <= Math.min(width - 1, x + 1); k += 1) {
           const q = j * width + k, coverage = residue(q);
           if (coverage >= 116) attached = true;
-          if (coverage < 9 || coverage >= 116 || visited[q]) continue;
+          if (!coverage || coverage >= 116 || visited[q]) continue;
           visited[q] = 1;
           queue[size++] = q;
         }
@@ -4599,25 +4708,31 @@ function trimDisconnectedFringe(
     if (attached || size > blockArea * 1.25) continue;
     const removed = new Map<number, number>();
     for (let i = 0; i < size; i += 1) {
-      const p = queue[i]!, q = sourceIndex(p);
-      removed.set(q, (removed.get(q) ?? 0) + residue(p));
+      const p = queue[i]!, x = p % width, y = Math.floor(p / width);
+      for (let j = Math.floor(y / sy); j < Math.min(sourceHeight, Math.ceil((y + 1) / sy)); j++) {
+        for (let k = Math.floor(x / sx); k < Math.min(sourceWidth, Math.ceil((x + 1) / sx)); k++) {
+          const q = j * sourceWidth + k;
+          const overlap = pixelOverlap(rows[j]!, y) * pixelOverlap(columns[k]!, x);
+          if (overlap > 0) removed.set(q, (removed.get(q) ?? 0) + residue(p) * overlap);
+        }
+      }
     }
     if (removed.size > 4) continue;
-    if (!totals) {
-      totals = new Uint32Array(source.length);
-      for (let p = 0; p < visited.length; p += 1) totals[sourceIndex(p)]! += data[4 * p + 3]!;
-    }
     let improves = true;
     for (const [p, amount] of removed) {
       const expected = (dark ? 1 - source[p]! : source[p]!) * blockArea * 255;
-      const actual = dark ? blockArea * 255 - totals[p]! : totals[p]!;
+      const row = rows[Math.floor(p / sourceWidth)]!, column = columns[p % sourceWidth]!;
+      let actual = 0;
+      for (let j = row.first; j < row.end; j++) for (let k = column.first; k < column.end; k++) {
+        const a = data[4 * (j * width + k) + 3]!;
+        actual += (dark ? 255 - a : a) * pixelOverlap(row, j) * pixelOverlap(column, k);
+      }
       if (Math.abs(actual - amount - expected) >= Math.abs(actual - expected)) {
         improves = false;
         break;
       }
     }
     if (!improves) continue;
-    for (const [p, amount] of removed) totals[p]! += (dark ? 1 : -1) * amount;
     for (let i = 0; i < size; i += 1) {
       const p = 4 * queue[i]!;
       if (dark) data[p + 3] = 255;
@@ -4675,6 +4790,710 @@ function repairIsolatedEdgeSpecks(
     }
   }
 }
+
+function simplifyOutline(loop: Point[], tolerance: number): Point[] {
+  let anchor = 0;
+  for (let i = 1; i < loop.length; i++) {
+    if (loop[i]!.x < loop[anchor]!.x || (loop[i]!.x === loop[anchor]!.x && loop[i]!.y < loop[anchor]!.y)) anchor = i;
+  }
+  const points: Point[] = [];
+  const split = (lo: number, hi: number) => {
+    const a = loop[lo % loop.length]!, b = loop[hi % loop.length]!;
+    const dx = b.x - a.x, dy = b.y - a.y, squared = dx * dx + dy * dy;
+    let far = lo, error = tolerance * tolerance;
+    for (let i = lo + 1; i < hi; i++) {
+      const p = loop[i % loop.length]!;
+      const t = squared ? clamp01(((p.x - a.x) * dx + (p.y - a.y) * dy) / squared) : 0;
+      const d = (p.x - a.x - t * dx) ** 2 + (p.y - a.y - t * dy) ** 2;
+      if (d > error) { far = i; error = d; }
+    }
+    if (far === lo) points.push(a);
+    else { split(lo, far); split(far, hi); }
+  };
+  split(anchor, anchor + loop.length);
+  return points;
+}
+
+/** A small forked stroke can split into several disconnected half-coverage
+ * contours. Fit its whole outline to the measured native pixel areas. */
+function restoreForkedStrokes(
+  field: Float64Array, sw: number, sh: number, mask: Float32Array, width: number, height: number,
+  soft: Float32Array | undefined,
+): void {
+  const support = Float64Array.from(field, a => a + ISO - 0.075);
+  const sx = width / sw, sy = height / sh;
+  for (const loop of traceContours(support, sw, sh, false).loops) {
+    const bounds = featureBounds(loop, sw, sh);
+    if (!bounds) continue;
+    const { x0: left, x1: right, y0: top, y1: bottom } = bounds;
+    const w = right - left, h = bottom - top;
+    if (Math.min(w, h) < 3 || Math.max(w, h) < 8 || Math.max(w, h) > 5 * Math.min(w, h)
+      || Math.max(w, h) < 2 * Math.min(w, h) || w * h > 512) continue;
+    // Two separated ridges must coexist over several consecutive sections.
+    // Include a texel of background so a different stroke cannot enter the fit.
+    const samples = new Float64Array(w * h);
+    const seed = loop[0]!;
+    let start = -1;
+    for (let j = Math.max(top, Math.floor(seed.y) - 1); j <= Math.min(top + h - 1, Math.floor(seed.y) + 1); j++) {
+      for (let i = Math.max(left, Math.floor(seed.x) - 1); i <= Math.min(left + w - 1, Math.floor(seed.x) + 1); i++) {
+        if (field[j * sw + i]! > 0.075) start = (j - top) * w + i - left;
+      }
+    }
+    if (start < 0 || start >= samples.length) continue;
+    const queue = [start];
+    samples[start] = field[(top + Math.floor(start / w)) * sw + left + start % w]!;
+    for (let i = 0; i < queue.length; i++) {
+      const p = queue[i]!, x = p % w, y = Math.floor(p / w);
+      for (let j = Math.max(0, y - 1); j <= Math.min(h - 1, y + 1); j++) {
+        for (let k = Math.max(0, x - 1); k <= Math.min(w - 1, x + 1); k++) {
+          const q = j * w + k, value = field[(top + j) * sw + left + k]!;
+          if (value < 0.008 || samples[q]) continue;
+          samples[q] = value;
+          queue.push(q);
+        }
+      }
+    }
+    const horizontal = w >= h;
+    let fork = 0, longest = 0, isolated = true;
+    for (let u = 0; u < (horizontal ? w : h); u++) {
+      let runs = 0, ink = false;
+      for (let v = 0; v < (horizontal ? h : w); v++) {
+        const x = left + (horizontal ? u : v), y = top + (horizontal ? v : u);
+        const a = samples[(y - top) * w + x - left]!;
+        if (a > 0.06 && !ink) runs++;
+        ink = a > 0.06;
+        if ((u === 0 || v === 0 || x === right - 1 || y === bottom - 1) && a > 0.12) isolated = false;
+      }
+      fork = runs >= 2 ? fork + 1 : 0;
+      longest = Math.max(longest, fork);
+    }
+    if (!isolated || longest < 3) continue;
+    const points = simplifyOutline(loop, 1.25);
+    if (points.length < 4 || points.length > 10) continue;
+    // At an acute tip a long subpixel extension changes integrated area very
+    // little. Constrain its vertex to the support of the measured component.
+    const constrainTip = (point: Point) => {
+      let nearest = Infinity, px = point.x, py = point.y;
+      for (const cell of queue) {
+        const x = left + cell % w, y = top + Math.floor(cell / w);
+        const cx = Math.max(x, Math.min(x + 1, point.x)), cy = Math.max(y, Math.min(y + 1, point.y));
+        const d = (cx - point.x) ** 2 + (cy - point.y) ** 2;
+        if (d < nearest) { nearest = d; px = cx; py = cy; }
+        if (!d) return;
+      }
+      point.x = px; point.y = py;
+    };
+    // Green's theorem: an oriented edge contributes its signed horizontal
+    // span, integrated over the portion of the scanline inside the pixel.
+    const buffer = new Float64Array(w * h);
+    const integral = (x: number) => x <= 0 ? 0 : x >= 1 ? x - 0.5 : x * x / 2;
+    const measure = () => {
+      buffer.fill(0);
+      for (let i = 0; i < points.length; i++) {
+        const a = points[i]!, b = points[(i + 1) % points.length]!;
+        if (Math.abs(b.y - a.y) < 1e-8) continue;
+        const slope = (b.x - a.x) / (b.y - a.y), sign = Math.sign(b.y - a.y);
+        for (let y = Math.max(top, Math.floor(Math.min(a.y, b.y))); y < Math.min(bottom, Math.ceil(Math.max(a.y, b.y))); y++) {
+          const y0 = Math.max(y, Math.min(a.y, b.y)), y1 = Math.min(y + 1, Math.max(a.y, b.y));
+          const x0 = a.x + (y0 - a.y) * slope, x1 = a.x + (y1 - a.y) * slope;
+          for (let x = left; x < Math.min(right, Math.ceil(Math.max(x0, x1))); x++) {
+            const span = Math.abs(x1 - x0) < 1e-8 ? clamp01(x0 - x)
+              : (integral(x1 - x) - integral(x0 - x)) / (x1 - x0);
+            buffer[(y - top) * w + x - left]! += sign * (y1 - y0) * span;
+          }
+        }
+      }
+      let loss = 0;
+      for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+        loss += (Math.abs(buffer[y * w + x]!) - samples[y * w + x]!) ** 2;
+      }
+      return loss;
+    };
+    let loss = measure();
+    for (const step of [0.8, 0.4, 0.2, 0.1, 0.05, 0.025]) {
+      for (let iter = 0; iter < 7; iter++) {
+        const previous = loss;
+        for (let i = 0; i < points.length; i++) {
+          const point = points[i]!;
+          const along = unit(difference(points[(i + 1) % points.length]!, point));
+          const back = unit(difference(points[(i + points.length - 1) % points.length]!, point));
+          for (const direction of [{ x: 1, y: 0 }, { x: 0, y: 1 }, along, back]) {
+            const x = point.x, y = point.y;
+            let selectedX = x, selectedY = y;
+            for (const d of [-step, step]) {
+              point.x = x + d * direction.x;
+              point.y = y + d * direction.y;
+              if (dot(along, back) > 0.75) constrainTip(point);
+              const error = measure();
+              if (error < loss) { loss = error; selectedX = point.x; selectedY = point.y; }
+            }
+            point.x = selectedX;
+            point.y = selectedY;
+          }
+        }
+        if (loss === previous) break;
+      }
+    }
+    if (loss > 0.0025 * Math.max(w, h)) continue;
+    const x0 = Math.floor(left * sx), y0 = Math.floor(top * sy);
+    const x1 = Math.ceil(right * sx), y1 = Math.ceil(bottom * sy);
+    const path = points.map(p => ({ x: p.x - x0 / sx, y: p.y - y0 / sy }));
+    path.push(path[0]!);
+    const fitted = rasterize([path], sx, sy, x1 - x0, y1 - y0);
+    for (let y = top; y < bottom; y++) for (let x = left; x < right; x++) {
+      let other = false;
+      for (let j = Math.max(top, y - 1); j < Math.min(bottom, y + 2); j++) for (let i = Math.max(left, x - 1); i < Math.min(right, x + 2); i++) {
+        if (!samples[(j - top) * w + i - left] && field[j * sw + i]! > 0.04) other = true;
+      }
+      if (other && !samples[(y - top) * w + x - left]) continue;
+      for (let j = Math.ceil(y * sy - 0.5); j < Math.ceil((y + 1) * sy - 0.5); j++) {
+        const first = Math.ceil(x * sx - 0.5), end = Math.ceil((x + 1) * sx - 0.5);
+        const row = (j - y0) * (x1 - x0) - x0;
+        mask.set(fitted.subarray(row + first, row + end), j * width + first);
+      }
+      if (soft) soft[y * sw + x] = 0;
+    }
+  }
+}
+
+/** Estimate the line through a straight flank from its pixel integrals.
+ * A texel's fractional area locates the boundary along its unit normal. */
+function fitSampledFlank(field: Float64Array, w: number, h: number, vertex: Point, end: Point, inside: Point) {
+  let tangent = unit(difference(end, vertex));
+  const length = Math.min(10, Math.hypot(end.x - vertex.x, end.y - vertex.y) - 0.75);
+  if (length < 4) return;
+  let normal = { x: -tangent.y, y: tangent.x };
+  if (dot(normal, difference(inside, vertex)) < 0) normal = { x: -normal.x, y: -normal.y };
+  let origin = vertex;
+  const tip = offset(vertex, tangent, length);
+  const x0 = Math.max(1, Math.floor(Math.min(vertex.x, tip.x) - 2)), x1 = Math.min(w - 1, Math.ceil(Math.max(vertex.x, tip.x) + 2));
+  const y0 = Math.max(1, Math.floor(Math.min(vertex.y, tip.y) - 2)), y1 = Math.min(h - 1, Math.ceil(Math.max(vertex.y, tip.y) + 2));
+  for (let pass = 0; pass < 3; pass++) {
+    const major = Math.max(Math.abs(normal.x), Math.abs(normal.y)), minor = Math.min(Math.abs(normal.x), Math.abs(normal.y));
+    let count = 0, sum = 0, sumU = 0, sumUU = 0, sumUD = 0, sumDD = 0;
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const p = y * w + x, a = field[p]!;
+      if (a < 0.015 || a > 0.985) continue;
+      const dx = x + 0.5 - origin.x, dy = y + 0.5 - origin.y;
+      const u = dx * tangent.x + dy * tangent.y, d = dx * normal.x + dy * normal.y;
+      if (u < 1.6 || u > length || Math.abs(d) > 1.25) continue;
+      const gradient = normal.x * (field[p + 1]! - field[p - 1]!) + normal.y * (field[p + w]! - field[p - w]!);
+      if (gradient < 0.55) continue;
+      const tail = Math.min(a, 1 - a);
+      const measured = Math.sign(a - ISO) * ((major + minor) / 2 - (tail * 2 * major < minor
+        ? Math.sqrt(2 * major * minor * tail) : major * tail + minor / 2));
+      const error = d - measured;
+      if (pass && Math.abs(error) > 0.21) continue;
+      count++;
+      sum += error; sumU += u; sumUU += u * u; sumUD += u * error; sumDD += error * error;
+    }
+    const variance = sumUU - sumU * sumU / count;
+    if (count < 3 || variance < 1.5) return;
+    const slope = (sumUD - sumU * sum / count) / variance;
+    if (Math.abs(slope) > 0.24 || (pass === 2 && sumDD / count > 0.008)) return;
+    origin = offset(origin, normal, (sum - slope * sumU) / count);
+    tangent = unit(offset(tangent, normal, slope));
+    const rotated = { x: -tangent.y, y: tangent.x };
+    normal = dot(rotated, normal) > 0 ? rotated : { x: -rotated.x, y: -rotated.y };
+  }
+  return { center: origin, direction: tangent, normal, end: 0 };
+}
+
+/** A threshold contour can bridge two close shapes where both cover part of
+ * one source texel. Fit the two incoming flanks, subtract their native area,
+ * then trace the neighboring shape from the remaining coverage. */
+function restoreCrowdedVertices(
+  field: Float64Array, sw: number, sh: number, mask: Float32Array, width: number, height: number,
+  soft: Float32Array | undefined,
+): void {
+  const support = Float64Array.from(field, a => a + ISO - 0.68);
+  const sx = width / sw, sy = height / sh;
+  const rows = texelFootprints(sh, height), columns = texelFootprints(sw, width);
+  for (const loop of traceContours(support, sw, sh, false).loops) {
+    if (loop.length < 16) continue;
+    const corners = simplifyOutline(loop, 1.25);
+    for (let i = 0; i < corners.length; i++) {
+      const corner = corners[i]!, prev = corners[(i + corners.length - 1) % corners.length]!, next = corners[(i + 1) % corners.length]!;
+      const angle = dot(unit(difference(prev, corner)), unit(difference(next, corner)));
+      if (angle < 0.25 || angle > 0.95) continue;
+      const a = fitSampledFlank(field, sw, sh, corner, prev, next);
+      if (!a) continue;
+      const b = fitSampledFlank(field, sw, sh, corner, next, prev);
+      if (!b) continue;
+      const vertex = intersectStraightLines(a, b);
+      if (!vertex || Math.hypot(vertex.x - corner.x, vertex.y - corner.y) > 2.5) continue;
+      const radius = Math.min(10, Math.hypot(prev.x - vertex.x, prev.y - vertex.y) - 1,
+        Math.hypot(next.x - vertex.x, next.y - vertex.y) - 1);
+      const padding = Math.ceil(radius) + 2, size = 2 * padding + 1;
+      const left = Math.floor(vertex.x) - padding, top = Math.floor(vertex.y) - padding;
+      if (left < 0 || top < 0 || left + size > sw || top + size > sh) continue;
+      const source = new Float64Array(size * size);
+      const points = new Float64Array(16), clipped = new Float64Array(16);
+      const wedge = (x: number, y: number, dx: number, dy: number) => {
+        x -= vertex.x; y -= vertex.y;
+        points[0] = points[6] = x; points[2] = points[4] = x + dx;
+        points[1] = points[3] = y; points[5] = points[7] = y + dy;
+        const n = clipPolygon(points, 8, clipped, a.normal.x, a.normal.y, 0);
+        const m = n ? clipPolygon(clipped, n, points, b.normal.x, b.normal.y, 0) : 0;
+        return m ? polygonCoverage(points, m, dx * dy) : 0;
+      };
+      let excess = 0, nearby = 0, priorError = 0;
+      for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+        const expected = field[(top + y) * sw + left + x]!, model = wedge(left + x, top + y, 1, 1);
+        const remainder = expected - model;
+        const distance = Math.hypot(left + x + 0.5 - vertex.x, top + y + 0.5 - vertex.y);
+        if (distance < 3.2) {
+          excess += Math.max(0, -remainder) ** 2;
+          priorError += (measuredCoverage(mask, width, rows[top + y]!, columns[left + x]!) - expected) ** 2;
+          if (model < 0.15 && remainder > 0.45) nearby++;
+        }
+        source[y * size + x] = clamp01(remainder);
+      }
+      if (excess > 0.10 || nearby < 2 || priorError < 0.014) continue;
+      const residual = traceContours(source, size, size, false).loops;
+      const paths = matchContourAreas(preserveTopology(residual, Math.min(0.03, 0.1 / Math.max(sx, sy))), source, size, size);
+      const x0 = Math.floor(left * sx), y0 = Math.floor(top * sy);
+      const w = Math.ceil((left + size) * sx) - x0, h = Math.ceil((top + size) * sy) - y0;
+      const local = paths.map(path => path.map(p => ({ x: p.x + left - x0 / sx, y: p.y + top - y0 / sy })));
+      const other = rasterize(local, sx, sy, w, h);
+      const differences = new Float64Array(source.length);
+      const edits: number[] = [];
+      for (let y = Math.floor((vertex.y - radius) * sy); y < (vertex.y + radius) * sy; y++) {
+        for (let x = Math.floor((vertex.x - radius) * sx); x < (vertex.x + radius) * sx; x++) {
+          const dx = (x + 0.5) / sx - vertex.x, dy = (y + 0.5) / sy - vertex.y;
+          const d = Math.hypot(dx, dy);
+          // Only the mixed footprint beside this wedge needs separation.
+          // Other curves in the patch may themselves have subpixel tails.
+          const edge = Math.min(dx * a.normal.x + dy * a.normal.y, dx * b.normal.x + dy * b.normal.y);
+          const weight = clamp01((radius - d) / 1.4) * clamp01((2.1 - Math.abs(edge)) / 0.8);
+          if (!weight) continue;
+          const coverage = clamp01(wedge(x / sx, y / sy, 1 / sx, 1 / sy) + other[(y - y0) * w + x - x0]!);
+          const p = y * width + x;
+          const change = weight * (coverage - mask[p]!);
+          if (!change) continue;
+          edits.push(p);
+          other[(y - y0) * w + x - x0] = mask[p]! + change;
+          for (let j = Math.floor(y / sy); j < Math.ceil((y + 1) / sy); j++) {
+            for (let k = Math.floor(x / sx); k < Math.ceil((x + 1) / sx); k++) {
+              differences[(j - top) * size + k - left]! += change * pixelOverlap(rows[j]!, y) * pixelOverlap(columns[k]!, x) / (sx * sy);
+            }
+          }
+        }
+      }
+      // Reconstructing the neighboring curve is only warranted if the
+      // combined geometry improves native area over the entire edited patch.
+      let errorChange = 0;
+      for (let cell = 0; cell < differences.length; cell++) {
+        const delta = differences[cell]!;
+        if (!delta) continue;
+        const j = top + Math.floor(cell / size), k = left + cell % size;
+        const error = measuredCoverage(mask, width, rows[j]!, columns[k]!) - field[j * sw + k]!;
+        errorChange += delta * (2 * error + delta);
+      }
+      if (errorChange >= 0) continue;
+      for (const p of edits) {
+        const x = p % width, y = Math.floor(p / width);
+        mask[p] = other[(y - y0) * w + x - x0]!;
+        if (soft) soft[Math.floor((y + 0.5) / sy) * sw + Math.floor((x + 0.5) / sx)] = 0;
+      }
+    }
+  }
+}
+
+
+interface BandSection {
+  first: number;
+  last: number;
+  center: number;
+  mass: number;
+}
+/** At a tangent, separately antialiased pieces of ink can leave a gray seam
+ * even where their outlines touch. Fit a straight side and a curved side to
+ * the native samples under both area and alpha-compositing models. Render the
+ * intersection of the inferred open half-planes at the destination. */
+function fitTangentGap(
+  sections: BandSection[], centers: Float64Array, start: number, phase: (u: number, v: number) => number, maxSlope: number,
+) {
+  let middle = 0;
+  for (let i = 1; i < sections.length; i++) if (sections[i]!.mass < sections[middle]!.mass) middle = i;
+  if (middle < 4 || middle + 4 >= sections.length || sections[middle]!.mass > 0.35) return;
+  const first = Math.max(0, middle - 8), last = Math.min(sections.length - 1, middle + 8);
+  if (Math.min(sections[first]!.mass, sections[last]!.mass) < 0.85) return;
+  const span = (last - first) / 2;
+  const slope = (centers[middle + 2]! - centers[middle - 2]!) / 4;
+  // A diagonal can be tracked in either direction. A single model owns the
+  // junction. Steep gaps use the transposed scan below.
+  if (Math.abs(slope) > maxSlope) return;
+  const sites: { u: number; v: number; sample: number }[] = [];
+  for (let i = first; i <= last; i++) {
+    const s = sections[i]!;
+    for (let v = s.first - 1; v <= s.last + 1; v++) sites.push({ u: (i - middle) / span, v: v + 0.5, sample: phase(start + i, v) });
+  }
+  let bestLoss = Infinity;
+  let best: number[] | undefined;
+  for (const curve of [0, 3]) {
+    const p = [centers[middle]! - 0.1, slope * span, 0, centers[middle]! + 0.1, slope * span, 0];
+    // The change in gap width away from the contact seeds the curvature.
+    const delta = (last - middle) / span;
+    p[curve + 2] = (curve ? 1 : -1) * (sections[last]!.mass - sections[middle]!.mass) / (delta * delta);
+    const measure = (over: boolean) => {
+      let loss = 0;
+      for (const { u, v, sample } of sites) {
+        const lower = p[0]! + u * (p[1]! + u * p[2]!);
+        const upper = p[3]! + u * (p[4]! + u * p[5]!);
+        const sl = Math.abs((p[1]! + 2 * p[2]! * u) / span), sh = Math.abs((p[4]! + 2 * p[5]! * u) / span);
+        const a = edgeArea(v - lower, Math.max(1, sl), Math.min(1, sl));
+        const b = edgeArea(upper - v, Math.max(1, sh), Math.min(1, sh));
+        loss += ((over ? a * b : Math.max(0, a + b - 1)) - sample) ** 2;
+      }
+      return loss;
+    };
+    for (const over of [false, true]) {
+      let loss = measure(over);
+      for (const step of [0.4, 0.2, 0.1, 0.05, 0.025, 0.0125]) {
+        for (let pass = 0; pass < 3; pass++) {
+          const prior = loss;
+          for (const k of [0, 3, 1, 4, curve + 2]) {
+            const saved = p[k]!;
+            let chosen = saved;
+            for (const d of [-step, step]) {
+              p[k] = saved + d;
+              const next = measure(over);
+              if (next < loss) { loss = next; chosen = p[k]!; }
+            }
+            p[k] = chosen;
+          }
+          if (loss === prior) break;
+        }
+      }
+      if (loss < bestLoss) { best = p.slice(); bestLoss = loss; }
+    }
+  }
+  if (!best || bestLoss > (last - first + 1) * 0.013) return;
+  return { p: best, first, last, middle, span };
+}
+
+
+interface BandTrack {
+  start: number;
+  sections: BandSection[];
+}
+
+/** Follow both sides of a narrow feature in native coordinates. A one-texel
+ * section fixes its width but only bounds its center. Split sections in the
+ * neighboring slices locate the centerline, even below the tracing isoline. */
+function restoreBandTracks(
+  field: Float64Array, sourceWidth: number, sourceHeight: number,
+  mask: Float32Array, width: number, height: number, soft: Float32Array | undefined,
+): void {
+  const rows = texelFootprints(sourceHeight, height), columns = texelFootprints(sourceWidth, width);
+  const tangents: (() => void)[] = [];
+  for (const horizontal of [true, false]) {
+    const length = horizontal ? sourceWidth : sourceHeight, depth = horizontal ? sourceHeight : sourceWidth;
+    const du = horizontal ? 1 : sourceWidth, dv = horizontal ? sourceWidth : 1;
+    const targetU = horizontal ? width : height, targetV = horizontal ? height : width;
+    const su = targetU / length, sv = targetV / depth;
+    for (const dark of [false, true]) {
+      const phase = (u: number, v: number) => dark ? 1 - field[u * du + v * dv]! : field[u * du + v * dv]!;
+      const tracks: BandTrack[] = [];
+      let active: BandTrack[] = [];
+      for (let u = 0; u < length; u++) {
+        const next: BandTrack[] = [];
+        for (let v = 0; v < depth; v++) {
+          if (phase(u, v) < 0.012) continue;
+          const first = v;
+          let mass = phase(u, v);
+          while (v + 1 < depth && phase(u, v + 1) >= 0.012) mass += phase(u, ++v);
+          if (v - first > 8 || mass > 7 || first === 0 || v + 1 === depth) continue;
+          const center = first === v ? v + 0.5 : (first + 1 - phase(u, first) + v + phase(u, v)) / 2;
+          let best: BandTrack | undefined, distance = 1.55;
+          for (const track of active) {
+            const last = track.sections[track.sections.length - 1]!;
+            const offset = Math.abs(center - last.center);
+            if (offset >= distance || Math.abs(last.mass - mass) > 1.85) continue;
+            best = track;
+            distance = offset;
+          }
+          if (best) active.splice(active.indexOf(best), 1);
+          else {
+            best = { start: u, sections: [] };
+            tracks.push(best);
+          }
+          best.sections.push({ center, first, last: v, mass });
+          next.push(best);
+        }
+        active = next;
+      }
+      for (const { start, sections } of tracks) {
+        const n = sections.length;
+        if (n < 4) continue;
+        let thin = 0, longest = 0;
+        for (const section of sections) {
+          thin = section.mass < 0.95 ? thin + 1 : 0;
+          longest = Math.max(longest, thin);
+        }
+        const taperedEnd = (i: number, step: number) => {
+          const end = sections[i]!, a = sections[i + step]!, b = sections[i + 2 * step]!, c = sections[i + 3 * step]!;
+          const first = a.mass - end.mass, second = b.mass - a.mass, third = c.mass - b.mass;
+          return end.mass < 0.55 && first > 0.12 && second > 0.12 && third > 0.12
+            && second < first * 2.1 && third < second * 2.1
+            && [a, b, c].filter(section => section.first !== section.last).length >= 2;
+        };
+        const taper = taperedEnd(0, 1) || taperedEnd(n - 1, -1);
+        if (longest < 3 && !taper) continue;
+        const split = sections.filter(s => s.first < s.last);
+        if (split.length < 2) continue;
+        const centers = Float64Array.from(sections, s => s.center);
+        const masses = Float64Array.from(sections, s => s.mass);
+        // Fit a center compatible with each section's measured first moment
+        // after projecting its local slope across the source pixel. When a
+        // line fits entirely in one texel the moment is constant over a range
+        // of centers. Choose the smooth continuation within that range.
+        for (let pass = 0; pass < 12; pass++) {
+          for (let step = 0; step < n; step++) {
+            const i = pass % 2 ? n - 1 - step : step;
+            const prev = Math.max(0, i - 1), next = Math.min(n - 1, i + 1);
+            const slope = (centers[next]! - centers[prev]!) / (next - prev);
+            const mass = masses[i]!, s = sections[i]!;
+            const prediction = i === 0 ? 2 * centers[1]! - centers[2]!
+              : i === n - 1 ? 2 * centers[n - 2]! - centers[n - 3]! : (centers[prev]! + centers[next]!) / 2;
+            let center = Math.max(s.first, Math.min(s.last + 1, prediction));
+            const major = Math.max(1, Math.abs(slope)), minor = Math.min(1, Math.abs(slope));
+            let correction = 0, sensitivity = 0;
+            for (let v = s.first - 1; v <= s.last + 1; v++) {
+              const d = center - v - 0.5;
+              const predicted = edgeArea(d + mass / 2, major, minor) - edgeArea(d - mass / 2, major, minor);
+              const shifted = edgeArea(d + mass / 2 + 0.025, major, minor) - edgeArea(d - mass / 2 + 0.025, major, minor);
+              const gradient = (shifted - predicted) / 0.025;
+              correction += gradient * (phase(start + i, v) - predicted);
+              sensitivity += gradient * gradient;
+            }
+            center += correction / (sensitivity + 0.12);
+            centers[i] = Math.max(s.first - 0.15, Math.min(s.last + 1.15, center));
+          }
+        }
+        // Single-texel ridge opacity is intrinsically ambiguous. Require a
+        // change of row, or a visibly narrowing continuation of a solid band.
+        const thinCenters = centers.filter((_, i) => masses[i]! < 0.95);
+        const drift = Math.max(...thinCenters) - Math.min(...thinCenters);
+        if (drift < 1 && !taper) continue;
+        const minMass = Math.min(...masses), maxMass = Math.max(...masses);
+        if (maxMass < 0.54 && maxMass - minMass < 0.24) continue;
+        const tangent = dark ? fitTangentGap(sections, centers, start, phase, horizontal ? 1.28 : 0.77) : undefined;
+        if (tangent) {
+          tangents.push(() => {
+            const { p, first, last, middle, span } = tangent;
+            for (let i = first; i <= last; i++) {
+              const s = sections[i]!, u = start + i;
+              for (let j = Math.ceil(u * su - 0.5); j < Math.ceil((u + 1) * su - 0.5); j++) {
+                const u0 = Math.floor(j / su), u1 = Math.min(length - 1, Math.ceil((j + 1) / su) - 1);
+                const inGapOrInk = (column: number, row: number) => {
+                  const section = sections[column - start];
+                  return !phase(column, row) || (section && row >= section.first && row <= section.last);
+                };
+                const firstV = Math.ceil((s.first - 0.5) * sv - 0.5), end = Math.ceil((s.last + 1.5) * sv - 0.5);
+                for (let k = Math.max(0, Math.floor((s.first - 2) * sv)); k < Math.min(targetV, Math.ceil((s.last + 3) * sv)); k++) {
+                  const pIndex = horizontal ? k * width + j : j * width + k;
+                  if (k < firstV || k >= end) {
+                    // A filtered source sample can leak past the fitted seam.
+                    // Across a fractional texel boundary, allow samples of
+                    // the very same fitted gap. Stop before a different edge.
+                    const v0 = Math.floor(k / sv), v1 = Math.min(depth - 1, Math.ceil((k + 1) / sv) - 1);
+                    if (!(inGapOrInk(u0, v0) && inGapOrInk(u1, v0) && inGapOrInk(u0, v1) && inGapOrInk(u1, v1))) continue;
+                  }
+                  let gap = 0;
+                  for (let q = 0; q < 8; q++) {
+                    const t = ((j + (q + 0.5) / 8) / su - start - middle - 0.5) / span;
+                    const lo = p[0]! + t * (p[1]! + t * p[2]!);
+                    const hi = p[3]! + t * (p[4]! + t * p[5]!);
+                    gap += Math.max(0, Math.min(k + 1, hi * sv) - Math.max(k, lo * sv));
+                  }
+                  mask[pIndex] = 1 - gap / 8;
+                }
+              }
+            }
+          });
+        }
+        // A more specific fitted shape may already reproduce these samples.
+        // Choose a centerline only when its input has unresolved coverage.
+        let prior = 0, narrowSections = 0;
+        for (let i = 0; i < n; i++) {
+          const section = sections[i]!, u = start + i;
+          if (section.mass > 2) continue;
+          narrowSections++;
+          for (let v = section.first; v <= section.last; v++) {
+            const x = horizontal ? u : v, y = horizontal ? v : u;
+            prior += (measuredCoverage(mask, width, rows[y]!, columns[x]!) - field[y * sourceWidth + x]!) ** 2;
+          }
+        }
+        if (prior < 0.0005 * narrowSections) continue;
+        for (let i = 0; i < n; i++) {
+          const s = sections[i]!, u = start + i;
+          const prev = Math.max(0, i - 1), next = Math.min(n - 1, i + 1);
+          const slope = (centers[next]! - centers[prev]!) / (next - prev);
+          if (Math.abs(slope) > (taper ? 2 : 1.35) || s.mass >= 2.8) continue;
+          // Both adjacent sections share these edges. Integrate each linear
+          // piece when a destination footprint straddles the slice center.
+          let centerShift = 0, widthShift = 0;
+          const piece = (lo: number, hi: number, v: number, across: number, index: number) => {
+            const rate = (masses[index]! - masses[i]!) / (index - i);
+            const tilt = (centers[index]! - centers[i]!) / (index - i);
+            if (rate > 0) lo = Math.max(lo, -masses[i]! / rate);
+            if (rate < 0) hi = Math.min(hi, -masses[i]! / rate);
+            if (lo >= hi) return 0;
+            const span = hi - lo, mid = (hi + lo) / 2, d = centers[i]! + tilt * mid + centerShift - v;
+            const half = (masses[i]! + rate * mid + widthShift) / 2;
+            const a = Math.abs(tilt + rate / 2) * span, b = Math.abs(tilt - rate / 2) * span;
+            return span * (edgeArea(d + half, Math.max(across, a), Math.min(across, a))
+              - edgeArea(d - half, Math.max(across, b), Math.min(across, b)));
+          };
+          const area = (offset: number, v: number, along: number, across: number) => {
+            const lo = offset - along / 2, hi = offset + along / 2;
+            return clamp01((piece(lo, Math.min(hi, 0), v, across, i ? prev : next)
+              + piece(Math.max(lo, 0), hi, v, across, i + 1 < n ? next : prev)) / along);
+          };
+          let error = 0;
+          for (let v = s.first - 1; v <= s.last + 1; v++) {
+            error += (phase(u, v) - area(0, v + 0.5, 1, 1)) ** 2;
+          }
+          if (error > 0.075) continue;
+          const firstU = Math.ceil(u * su - 0.5), endU = Math.ceil((u + 1) * su - 0.5);
+          const firstV = Math.ceil((s.first - 0.5) * sv - 0.5), endV = Math.ceil((s.last + 1.5) * sv - 0.5);
+          for (let j = firstU; j < endU; j++) {
+            const offset = (j + 0.5) / su - u - 0.5;
+            // Only the unresolved portion needs a band model. Fade into the
+            // traced contour continuously where the two sides become clear.
+            const neighbor = offset < 0 ? (i ? prev : next) : (i + 1 < n ? next : prev);
+            const localMass = s.mass + offset * (masses[neighbor]! - s.mass) / (neighbor - i);
+            const weight = clamp01((2.5 - localMass) / 0.9);
+            if (!weight) continue;
+            centerShift = widthShift = 0;
+            if (weight < 1) {
+              // Interpolate the two outlines geometrically. Blending their
+              // opacities would create a translucent shelf between the edges.
+              let sum = 0, moment = 0;
+              for (let k = firstV; k < endV; k++) {
+                const existing = mask[horizontal ? k * width + j : j * width + k]!;
+                const value = dark ? 1 - existing : existing;
+                sum += value;
+                moment += value * (k + 0.5);
+              }
+              if (!sum) continue;
+              const center = centers[i]! + offset * (centers[neighbor]! - centers[i]!) / (neighbor - i);
+              centerShift = (1 - weight) * (moment / (sum * sv) - center);
+              widthShift = (1 - weight) * (sum / sv - localMass);
+            }
+            for (let k = firstV; k < endV; k++) {
+              const a = area(offset, (k + 0.5) / sv, 1 / su, 1 / sv);
+              const p = horizontal ? k * width + j : j * width + k;
+              mask[p] = dark ? 1 - a : a;
+            }
+          }
+          if (soft) for (let v = s.first; v <= s.last; v++) soft[u * du + v * dv] = 0;
+        }
+      }
+    }
+  }
+  for (const render of tangents) render();
+}
+
+
+
+/** A subpixel taper can outlive its solid core, but its opacity should not
+ * rise again in a detached fragment. Reconstruct the weak ends from the core
+ * under the rendered alpha mask (grayscale geodesic dilation). Standalone
+ * translucent source components retain their own opacity. */
+function connectStrokeEnds(field: Float64Array, sw: number, sh: number, data: Uint8ClampedArray, width: number, height: number) {
+  const seen = new Uint8Array(field.length), weak = new Uint8Array(field.length);
+  const supported = new Uint8Array(field.length);
+  for (let start = 0; start < field.length; start++) {
+    if (seen[start] || field[start]! < 0.012) continue;
+    const queue = [start];
+    let hasCore = false;
+    seen[start] = 1;
+    for (let i = 0; i < queue.length; i++) {
+      const p = queue[i]!, x = p % sw, y = Math.floor(p / sw);
+      let solid = 0;
+      for (let j = Math.max(0, y - 1); j <= Math.min(sh - 1, y + 1); j++) {
+        for (let k = Math.max(0, x - 1); k <= Math.min(sw - 1, x + 1); k++) {
+          const q = j * sw + k;
+          if (field[q]! >= 0.65) solid++;
+          if (seen[q] || field[q]! < 0.012) continue;
+          seen[q] = 1;
+          queue.push(q);
+        }
+      }
+      if (field[p]! >= 0.65 && solid >= 2) { supported[p] = 1; hasCore = true; }
+      if (x === 0 || y === 0 || x + 1 === sw || y + 1 === sh) supported[p] = 1;
+      else if (field[p]! < ISO) {
+        // A faint axial stroke confined to the same row for several samples
+        // encodes opacity independently of a nearby solid component.
+        for (const [along, across] of [[1, sw], [sw, 1]] as const) {
+          if ([-along, 0, along].every(d => field[p + d]! > 0.08 && Math.abs(field[p + d]! - field[p]!) < 0.055
+            && field[p + d - across]! < 0.015 && field[p + d + across]! < 0.015)) supported[p] = 1;
+        }
+      }
+    }
+    if (!hasCore) {
+      for (const p of queue) supported[p] = 1;
+      continue;
+    }
+    for (const p of queue) {
+      if (supported[p]) continue;
+      const x = p % sw, y = Math.floor(p / sw);
+      for (let j = Math.max(0, y - 1); j <= Math.min(sh - 1, y + 1); j++) {
+        weak.fill(1, j * sw + Math.max(0, x - 1), j * sw + Math.min(sw, x + 2));
+      }
+    }
+  }
+  const columns = texelFootprints(sw, width), rows = texelFootprints(sh, height);
+  const pending = new Uint8Array(width * height), levels = new Uint8Array(width * height);
+  const sites: number[] = [];
+  for (let cell = 0; cell < weak.length; cell++) {
+    if (!weak[cell] || supported[cell]) continue;
+    const row = rows[Math.floor(cell / sw)]!, col = columns[cell % sw]!;
+    for (let j = row.beginCenter; j < row.endCenter; j++) for (let i = col.beginCenter; i < col.endCenter; i++) {
+      const p = j * width + i;
+      if (!data[p * 4 + 3]) continue;
+      pending[p] = 1;
+      sites.push(p);
+    }
+  }
+  const buckets = Array.from({ length: 256 }, () => [] as number[]);
+  const visit = (p: number, action: (q: number) => void) => {
+    const x = p % width, y = Math.floor(p / width);
+    for (let j = Math.max(0, y - 1); j <= Math.min(height - 1, y + 1); j++) {
+      for (let i = Math.max(0, x - 1); i <= Math.min(width - 1, x + 1); i++) action(j * width + i);
+    }
+  };
+  for (const p of sites) {
+    let edge = 0;
+    visit(p, q => { if (!pending[q]) edge = Math.max(edge, data[q * 4 + 3]!); });
+    const level = Math.min(edge, data[p * 4 + 3]!);
+    if (level) { levels[p] = level; buckets[level]!.push(p); }
+  }
+  for (let level = 255; level > 0; level--) {
+    const bucket = buckets[level]!;
+    for (let k = 0; k < bucket.length; k++) {
+      const p = bucket[k]!;
+      if (levels[p] !== level) continue;
+      visit(p, q => {
+        if (!pending[q]) return;
+        const next = Math.min(level, data[q * 4 + 3]!);
+        if (next <= levels[q]!) return;
+        levels[q] = next;
+        buckets[next]!.push(q);
+      });
+    }
+  }
+  for (const p of sites) {
+    const alpha = p * 4 + 3;
+    if (levels[p] === data[alpha]) continue;
+    data[alpha] = levels[p]!;
+    if (!levels[p]) data.fill(0, alpha - 3, alpha);
+  }
+}
+
 
 /** Reject repairs that connect separate strokes or cut an open channel in two. */
 function preserveDiffuseGaps(
@@ -4748,7 +5567,7 @@ function resolveDiffuseBands(
   vector: Float32Array, sampled: Float32Array,
 ): void {
   const sx = width / sourceWidth, sy = height / sourceHeight;
-  if (!Number.isInteger(sx) || !Number.isInteger(sy) || Math.min(sx, sy) < 3 || Math.max(sx, sy) > Math.min(sx, sy) * 2) return;
+  if (Math.min(sx, sy) < 1.5) return;
   const original = mask.slice();
   const diffusePixels = new Uint8Array(mask.length);
   const diffuseAt = (values: Float32Array, p: number, x: number, y: number) => {
@@ -4774,6 +5593,8 @@ function resolveDiffuseBands(
     const alongSize = horizontal ? sourceWidth : sourceHeight;
     const acrossSize = horizontal ? sourceHeight : sourceWidth;
     const alongScale = horizontal ? sx : sy, acrossScale = horizontal ? sy : sx;
+    const alongCells = texelFootprints(alongSize, horizontal ? width : height);
+    const acrossCells = texelFootprints(acrossSize, horizontal ? height : width);
     const sourceIndex = (u: number, v: number) => horizontal ? v * sourceWidth + u : u * sourceWidth + v;
     const targetIndex = (u: number, v: number) => horizontal ? v * width + u : u * width + v;
     for (const dark of [false, true]) {
@@ -4835,27 +5656,35 @@ function resolveDiffuseBands(
               - edgeArea(offset - half, Math.max(stepV, left), Math.min(stepV, left));
           };
           const first = middle.first - 1, last = middle.last + 1;
-          let error = 0, diffuse = 0, changedSolid = 0;
-          for (let w = first; w <= last; w += 1) {
-            error += (phase(u, w) - area(0, w + 0.5, 1, 1)) ** 2;
-            for (let j = 0; j < alongScale; j += 1) {
-              for (let i = 0; i < acrossScale; i += 1) {
-                const p = targetIndex(u * alongScale + j, w * acrossScale + i);
+          const { beginCenter: startU, endCenter: endU } = alongCells[u]!;
+          let error = 0;
+          for (let w = first; w <= last; w += 1) error += (phase(u, w) - area(0, w + 0.5, 1, 1)) ** 2;
+          if (error > 0.014) continue;
+          let diffuse = 0, changedSolid = 0;
+          checkFit: for (let w = first; w <= last; w += 1) {
+            const { beginCenter: startV, endCenter: endV } = acrossCells[w]!;
+            for (let j = startU; j < endU; j += 1) {
+              for (let i = startV; i < endV; i += 1) {
+                const p = targetIndex(j, i);
                 const value = original[p]!;
                 const previous = dark ? 1 - value : value;
-                const next = area((j + 0.5) / alongScale - 0.5, w + (i + 0.5) / acrossScale, 1 / alongScale, 1 / acrossScale);
+                const next = area((j + 0.5) / alongScale - (u + 0.5), (i + 0.5) / acrossScale, 1 / alongScale, 1 / acrossScale);
                 if (diffusePixels[p] && Math.abs(next - previous) > 0.25) diffuse += 1;
-                if ((previous > 0.94 && next < 0.5) || (previous < 0.06 && next > 0.5)) changedSolid += 1;
+                if ((previous > 0.94 && next < 0.5) || (previous < 0.06 && next > 0.5)) {
+                  changedSolid += 1;
+                  if (changedSolid > 1) break checkFit;
+                }
               }
             }
           }
-          if (error > 0.014 || diffuse < alongScale || changedSolid > 1) continue;
+          if (diffuse < endU - startU || changedSolid > 1) continue;
           for (let w = first; w <= last; w += 1) {
-            for (let j = 0; j < alongScale; j += 1) {
-              for (let i = 0; i < acrossScale; i += 1) {
-                const p = targetIndex(u * alongScale + j, w * acrossScale + i);
+            const { beginCenter: startV, endCenter: endV } = acrossCells[w]!;
+            for (let j = startU; j < endU; j += 1) {
+              for (let i = startV; i < endV; i += 1) {
+                const p = targetIndex(j, i);
                 if (error >= errors[p]!) continue;
-                const value = area((j + 0.5) / alongScale - 0.5, w + (i + 0.5) / acrossScale, 1 / alongScale, 1 / acrossScale);
+                const value = area((j + 0.5) / alongScale - (u + 0.5), (i + 0.5) / acrossScale, 1 / alongScale, 1 / acrossScale);
                 errors[p] = error;
                 mask[p] = dark ? 1 - value : value;
               }
@@ -4879,10 +5708,25 @@ function resolveDiffuseBands(
     const patch = [start];
     pending[start] = 0;
     let diffuse = 0, changedSolid = 0, displaced = 0, lostCore = 0, unresolved = 0, resolved = 0;
-    let low = false, high = false, departure = 0;
+    let low = false, high = false, departure = 0, erasesAccent = false;
     for (let i = 0; i < patch.length; i += 1) {
       const p = patch[i]!, x = p % width, y = Math.floor(p / width);
       const previous = original[p]!, next = vector[p]!;
+      if (!erasesAccent && next === 0 && previous > 0.1 && previous < ISO) {
+        const col = Math.floor((x + 0.5) / sx), row = Math.floor((y + 0.5) / sy);
+        const sample = field[row * sourceWidth + col]!;
+        // A faint continuation can belong to the same difference patch as
+        // the end of a solid stroke. Its remote texels have no traced edge.
+        if (sample > 0.1 && sample < ISO && Math.abs(sample - previous) < 0.08) {
+          let peak = 0;
+          for (let j = Math.max(0, row - 1); j <= Math.min(row + 1, sourceHeight - 1); j++) {
+            for (let i = Math.max(0, col - 1); i <= Math.min(col + 1, sourceWidth - 1); i++) {
+              peak = Math.max(peak, field[j * sourceWidth + i]!);
+            }
+          }
+          erasesAccent = peak < ISO;
+        }
+      }
       departure = Math.max(departure, Math.abs(previous - next));
       if (diffusePixels[p] && Math.abs(previous - next) > 0.13) diffuse += 1;
       if (diffuseAt(mask, p, x, y)) unresolved += 1;
@@ -4908,7 +5752,7 @@ function resolveDiffuseBands(
     }
     // A junction may move a few fitted pixels, but keep the fitted contour
     // if the earlier trace lacks even a fraction of its resolved core.
-    if (!low || !high || diffuse < 2 || unresolved * 2 <= resolved || departure < 0.25 || patch.length > 10 * sx * sy
+    if (erasesAccent || !low || !high || diffuse < 2 || unresolved * 2 <= resolved || departure < 0.25 || patch.length > 10 * sx * sy
       || lostCore > sx * sy / 3 || changedSolid > Math.max(2, diffuse / 8) || displaced > Math.max(3, diffuse / 6)) continue;
     for (const p of patch) mask[p] = vector[p]!;
   }
@@ -4951,16 +5795,19 @@ export function upscalePerkVector(source: RgbaImage, width: number, height: numb
   const { loops, fineFragments, ambiguousCells } = traceContours(coverage, source.width, source.height, !!palette);
   const textured = !palette && partial > visible * 0.1
     && (fineFragments > Math.max(12, coverage.length / 1024) || ambiguousCells > coverage.length / 160);
-  const paths = preserveTopology(loops, Math.min(0.03, 0.1 / Math.max(sx, sy)));
+  const tracedPaths = preserveTopology(loops, Math.min(0.03, 0.1 / Math.max(sx, sy)));
+  const uniform = !palette && hasUniformForeground(source.data);
+  // Fragmented contours from close, opaque strands can share the same flat
+  // foreground. Fit their initial outline to the same native measurements as
+  // the local edge models so the two agree where their sections meet.
+  const flatForeground = uniform && (!textured || (ambiguousCells <= coverage.length / 160
+    && !hasIsolatedTranslucency(samples, source.width, source.height)));
+  const paths = flatForeground && partial ? matchContourAreas(tracedPaths, coverage, source.width, source.height) : tracedPaths;
   const mask = rasterize(paths, sx, sy, width, height);
   const detail = restoreDetail(coverage, source.width, source.height, paths, mask, width, height, !!palette, textured);
   protectNarrowRuns(coverage, source.width, source.height, mask, width, height);
   if (!palette && !textured) refineCoverage(coverage, source.width, source.height, mask, width, height);
-  // Dense saddles and disconnected translucent flecks can be intentional
-  // texture. Closely spaced fitted strands alone do not imply soft shading.
-  const flatDetail = detail && hasUniformForeground(source.data) && (!textured || (ambiguousCells <= coverage.length / 160
-    && !hasIsolatedTranslucency(samples, source.width, source.height)));
-  const sampled = flatDetail ? mask.slice() : undefined;
+  const sampled = detail && flatForeground ? mask.slice() : undefined;
   const soft = palette ? undefined : findSoftStrokes(coverage, source.width, source.height);
   if (!palette) {
     restoreIsolatedFeatures(coverage, source.width, source.height, mask, width, height);
@@ -4976,7 +5823,7 @@ export function upscalePerkVector(source: RgbaImage, width: number, height: numb
     restoreRectangularFeatures(loops, samples, source.width, source.height, mask, width, height, soft);
     restoreRectangleFrames(loops, samples, source.width, source.height, mask, width, height, soft);
     restoreCircularFeatures(loops, samples, source.width, source.height, mask, width, height, soft);
-    restoreCrowdedCircles(loops, samples, source.width, source.height, mask, width, height, soft);
+    restoreCrowdedCircles(loops, paths, samples, source.width, source.height, mask, width, height, soft);
     restoreCircularContours(loops, samples, source.width, source.height, mask, width, height, soft);
     restoreOuterCircularBand(samples, source.width, source.height, mask, width, height, soft);
     restoreFrameEdges(samples, source.width, source.height, mask, width, height, soft);
@@ -4988,15 +5835,24 @@ export function upscalePerkVector(source: RgbaImage, width: number, height: numb
     restoreSlantedHairlines(samples, source.width, source.height, mask, width, height, soft);
     restoreGapsAlongStraightEdges(samples, source.width, source.height, mask, width, height, soft);
     restoreConvergingBands(samples, source.width, source.height, mask, width, height, soft);
-    if (detail) limitDetailToSourceArea(samples, source.width, source.height, detail.vector, detail.detailed, mask, width, sx, sy);
+    if (detail && detail.vector !== detail.detailed) limitDetailToSourceArea(samples, source.width, source.height, detail.vector, detail.detailed, mask, width, height);
     if (textured) matchAreaNearContours(samples, source.width, source.height, mask, width, height);
     restoreSlantedDashes(loops, samples, source.width, source.height, mask, width, height, soft);
     if (sampled && detail) resolveDiffuseBands(coverage, source.width, source.height, mask, width, height, soft, detail.vector, sampled);
+    if (sampled && detail && (!Number.isInteger(sx) || !Number.isInteger(sy))) {
+      preserveSymmetry(samples, source.width, source.height, mask, width, height, true);
+    }
+    if (!textured && uniform && Math.min(sx, sy) >= 1.5) {
+      restoreBandTracks(samples, source.width, source.height, mask, width, height, soft);
+      restoreCrowdedVertices(samples, source.width, source.height, mask, width, height, soft);
+      restoreForkedStrokes(samples, source.width, source.height, mask, width, height, soft);
+    }
     const data = paintTransparent(source, mask, width, height, maxAlpha, soft);
     trimUnsupportedFringe(samples, source.width, source.height, data, width, height);
     trimDisconnectedFringe(samples, source.width, source.height, data, width, height);
     concentrateEdgeCoverage(samples, source.width, source.height, data, width, height);
     repairIsolatedEdgeSpecks(samples, source.width, source.height, data, width, height);
+    if (uniform && !textured && Math.min(sx, sy) >= 1.5) connectStrokeEnds(samples, source.width, source.height, data, width, height);
     return { data, width, height };
   }
 

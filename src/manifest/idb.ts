@@ -48,6 +48,22 @@ export interface ManifestMeta {
   fetchedAt: number;
 }
 
+export interface LocaleMetaKeyEntry {
+  /** Full IndexedDB meta-store key. */
+  key: string;
+  meta: ManifestMeta;
+  /** `hist:<versionId>` for archives, live manifest signature for the live meta. */
+  signature: string;
+  isLive: boolean;
+  /** Recency stamp used to prune archives (`fetchedAt` of the meta record). */
+  updatedAt: number;
+}
+
+/** Default live meta key, unchanged from older cache layouts. */
+export function liveMetaKey(locale: string): string {
+  return `manifest:${locale}`;
+}
+
 export interface SearchIndexCache {
   entries: SearchIndexEntry[];
   indexedTables: string[];
@@ -118,24 +134,33 @@ function txComplete(tx: IDBTransaction): Promise<void> {
   });
 }
 
-export async function getMeta(locale: string): Promise<ManifestMeta | undefined> {
+export async function getMeta(
+  locale: string,
+  metaKey?: string,
+): Promise<ManifestMeta | undefined> {
   const db = await openDb();
   if (!db) return undefined;
   try {
     const tx = db.transaction(STORE_META, 'readonly');
-    const result = await requestResult<unknown>(tx.objectStore(STORE_META).get(`manifest:${locale}`));
+    const result = await requestResult<unknown>(
+      tx.objectStore(STORE_META).get(metaKey ?? liveMetaKey(locale)),
+    );
     return result as ManifestMeta | undefined;
   } catch {
     return undefined;
   }
 }
 
-export async function putMeta(locale: string, meta: ManifestMeta): Promise<void> {
+export async function putMeta(
+  locale: string,
+  meta: ManifestMeta,
+  metaKey?: string,
+): Promise<void> {
   const db = await openDb();
   if (!db) return;
   try {
     const tx = db.transaction(STORE_META, 'readwrite');
-    tx.objectStore(STORE_META).put(meta, `manifest:${locale}`);
+    tx.objectStore(STORE_META).put(meta, metaKey ?? liveMetaKey(locale));
     await txComplete(tx);
   } catch {
     // Degrade silently.
@@ -465,12 +490,112 @@ export async function putFullItemReferenceIndex(
   }
 }
 
+/** Meta-store keys that describe either the live manifest or an archive. */
+export async function listMetaKeysForLocale(locale: string): Promise<LocaleMetaKeyEntry[]> {
+  const db = await openDb();
+  if (!db) return [];
+  const liveKey = liveMetaKey(locale);
+  const archivePrefix = `${liveKey}:hist:`;
+  try {
+    const tx = db.transaction(STORE_META, 'readonly');
+    const store = tx.objectStore(STORE_META);
+    const range = IDBKeyRange.bound('manifest:', 'manifest:\uffff');
+    const entries: LocaleMetaKeyEntry[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const request = store.openCursor(range);
+      request.onsuccess = () => {
+        const cursor = request.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const key = String(cursor.key);
+        if (key === liveKey || key.startsWith(archivePrefix)) {
+          const value = cursor.value as Partial<ManifestMeta> | undefined;
+          if (
+            value &&
+            typeof value.version === 'string' &&
+            typeof value.versionSignature === 'string'
+          ) {
+            entries.push({
+              key,
+              meta: value as ManifestMeta,
+              signature: value.versionSignature,
+              isLive: key === liveKey,
+              updatedAt: typeof value.fetchedAt === 'number' ? value.fetchedAt : 0,
+            });
+          }
+        }
+        cursor.continue();
+      };
+      request.onerror = () => reject(request.error ?? new Error('IndexedDB cursor failed'));
+    });
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Keep at most `maxArchiveVersions` archived manifest metas (newest first by
+ * `fetchedAt`), delete the rest, and return the signatures callers should
+ * retain in the data stores: the live signature (when present) plus the kept
+ * archive signatures.
+ */
+export async function pruneArchiveMetas(
+  locale: string,
+  maxArchiveVersions: number,
+): Promise<string[]> {
+  const entries = await listMetaKeysForLocale(locale);
+  const live = entries.find((entry) => entry.isLive);
+  const archives = entries
+    .filter((entry) => !entry.isLive)
+    .sort(
+      (a, b) =>
+        b.updatedAt - a.updatedAt || b.signature.localeCompare(a.signature),
+    );
+  const limit = Math.max(0, Math.floor(maxArchiveVersions));
+  const keep = archives.slice(0, limit);
+  const stale = archives.slice(limit);
+
+  if (stale.length > 0) {
+    const db = await openDb();
+    if (db) {
+      try {
+        const tx = db.transaction(STORE_META, 'readwrite');
+        const store = tx.objectStore(STORE_META);
+        for (const entry of stale) store.delete(entry.key);
+        await txComplete(tx);
+      } catch {
+        // Degrade silently; the caller's purge still keeps data bounded.
+      }
+    }
+  }
+
+  const signatures: string[] = [];
+  if (live) signatures.push(live.signature);
+  for (const entry of keep) {
+    if (!signatures.includes(entry.signature)) signatures.push(entry.signature);
+  }
+  return signatures;
+}
+
+/**
+ * Delete cached versions for `locale` except the given manifest signatures.
+ * Pass a single signature (legacy behavior) or an iterable combining the live
+ * signature with recently used archive signatures.
+ */
 export async function purgeOldVersions(
   locale: string,
-  keepVersionSignature: string,
+  keepSignatures: string | Iterable<string>,
 ): Promise<void> {
   const db = await openDb();
   if (!db) return;
+  const keepSet = new Set(
+    typeof keepSignatures === 'string' ? [keepSignatures] : keepSignatures,
+  );
+  const keepSearchKeys = new Set([...keepSet].map((signature) => `${locale}:${signature}`));
+  const keepPrefixes = [...keepSet].map((signature) => `${locale}:${signature}:`);
   try {
     const storeNames = [STORE_SEARCH_INDEX, STORE_TABLES, STORE_FULL_ITEMS, STORE_META];
     const tx = db.transaction(storeNames, 'readwrite');
@@ -484,13 +609,11 @@ export async function purgeOldVersions(
         const cursor = request.result;
         if (!cursor) return;
         const key = String(cursor.key);
-        const keepKey =
+        const keep =
           storeName === STORE_SEARCH_INDEX
-            ? `${locale}:${keepVersionSignature}`
-            : `${locale}:${keepVersionSignature}:`;
-        if (storeName === STORE_SEARCH_INDEX ? key !== keepKey : !key.startsWith(keepKey)) {
-          cursor.delete();
-        }
+            ? keepSearchKeys.has(key)
+            : keepPrefixes.some((prefix) => key.startsWith(prefix));
+        if (!keep) cursor.delete();
         cursor.continue();
       };
     }

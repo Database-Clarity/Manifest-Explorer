@@ -163,6 +163,12 @@ export interface DefinitionInspectorProps {
   onOpenHistoryRelease?: (versionIndex: number, table: string, hash: number) => void;
   /** Mobile Results-pane back handler that distinguishes pushed history vs cold shared links. */
   onCloseMobileInspector?: () => void;
+  /** Archive version pinned by the explorer (`null` = Live manifest). */
+  selectedVersionIndex?: number | null;
+  /** ISO date of the pinned archive version, used by HistoryTab context. */
+  selectedVersionDate?: string | null;
+  /** Return the explorer to Bungie's Live manifest from a missing-entry state. */
+  onReturnToLive?: () => void;
 }
 
 type InspectorViewTab = Exclude<InspectorTab, 'diff'> | 'history';
@@ -232,6 +238,9 @@ function DefinitionInspectorImpl({
   onRetry,
   onOpenHistoryRelease,
   onCloseMobileInspector,
+  selectedVersionIndex = null,
+  selectedVersionDate = null,
+  onReturnToLive,
 }: DefinitionInspectorProps): ReactNode {
   const sessions = useExplorerStore((s) => s.sessions);
   const activeSessionIndex = useExplorerStore((s) => s.activeSessionIndex);
@@ -284,8 +293,10 @@ function DefinitionInspectorImpl({
   const rawHorizontalScroll = useRef(new Map<string, number>());
   const [referenceJump, setReferenceJump] = useState<{ entryKey: string; path: string } | null>(null);
   const requestedFullForJump = useRef<typeof referenceJump>(null);
+  /** Version scope keeps tab trees/tab-visited state fresh across manifest switches. */
+  const versionScope = selectedVersionIndex ?? 'live';
   const entryKey = currentRef
-    ? `${activeSession?.id ?? ''}:${historyIndex}:${currentRef.table}:${currentRef.hash >>> 0}`
+    ? `${activeSession?.id ?? ''}:${historyIndex}:${currentRef.table}:${currentRef.hash >>> 0}:${versionScope}`
     : '';
   const activeJump = referenceJump?.entryKey === entryKey ? referenceJump : null;
   const jumpPathAvailable = useMemo(
@@ -298,7 +309,8 @@ function DefinitionInspectorImpl({
   // Session history can be pruned or closed while the inspector stays mounted.
   useEffect(() => {
     const liveKeys = new Set(sessions.flatMap((session) => session.history.map(
-      (entry, index) => `${session.id}:${index}:${entry.table}:${entry.hash >>> 0}`,
+      (entry, index) =>
+        `${session.id}:${index}:${entry.table}:${entry.hash >>> 0}:${versionScope}`,
     )));
     for (const key of treeSessions.current.keys()) {
       if (!liveKeys.has(key)) treeSessions.current.delete(key);
@@ -306,7 +318,7 @@ function DefinitionInspectorImpl({
     for (const key of rawHorizontalScroll.current.keys()) {
       if (!liveKeys.has(key)) rawHorizontalScroll.current.delete(key);
     }
-  }, [sessions]);
+  }, [sessions, versionScope]);
 
   useEffect(() => {
     if (!activeJump || !detailMatchesCurrentRef || !detail?.isLite || jumpPathAvailable) return;
@@ -336,7 +348,7 @@ function DefinitionInspectorImpl({
   const [focusedViewTab, setFocusedViewTab] = useState<InspectorViewTab | null>(null);
   const [iconPreview, setIconPreview] = useState<{ entryKey: string; path: string } | null>(null);
   const closeIconPreview = useCallback(() => setIconPreview(null), []);
-  const definitionKey = detail ? `${detail.table}:${detail.hash}` : '';
+  const definitionKey = detail ? `${detail.table}:${detail.hash}:${versionScope}` : '';
   const [visitedTabState, setVisitedTabState] = useState<{
     definitionKey: string;
     tabs: Set<InspectorViewTab>;
@@ -868,6 +880,12 @@ function DefinitionInspectorImpl({
     </button>
   );
   const shareComparison = diffTabActive && diffBaseKey !== null && diffTargetKey !== null;
+  const archivedDefinitionMissing =
+    selectedVersionIndex !== null &&
+    Boolean(error) &&
+    /not found|missing|does not exist|unknown (item )?hash|no component path/i.test(
+      error ?? '',
+    );
   const shareTabsLabel = sessions.length > 1 ? `Share tabs (${sessions.length})` : 'Share tab';
   const rovingSessionTab =
     focusedSessionTab && (focusedSessionTab === 'diff'
@@ -878,6 +896,7 @@ function DefinitionInspectorImpl({
   const handleShare = (): void => {
     if (shareComparison) {
       const params = new URLSearchParams({ diffBase: diffBaseKey, diffTarget: diffTargetKey });
+      if (selectedVersionIndex !== null) params.set('v', String(selectedVersionIndex));
       void copyText(
         `${window.location.origin}${window.location.pathname}#/?${params}`,
         'Copied shareable comparison link',
@@ -1693,10 +1712,29 @@ function DefinitionInspectorImpl({
           </div>
         ) : error ? (
           <div className={styles.errorState}>
-            <p className={styles.errorMsg}>{error}</p>
-            <button type="button" className={styles.actionBtn} onClick={onRetry}>
-              Retry
-            </button>
+            {archivedDefinitionMissing ? (
+              <>
+                <p className={styles.errorMsg}>
+                  <strong>Not found in this manifest version</strong>
+                </p>
+                <p className={styles.errorMsg}>
+                  {getShortTableName(currentRef.table)} {currentRef.hash >>> 0} isn&apos;t part of
+                  this archived manifest. It may have been added in a later release.
+                </p>
+                {onReturnToLive && (
+                  <button type="button" className={styles.actionBtn} onClick={onReturnToLive}>
+                    Return to Live manifest
+                  </button>
+                )}
+              </>
+            ) : (
+              <>
+                <p className={styles.errorMsg}>{error}</p>
+                <button type="button" className={styles.actionBtn} onClick={onRetry}>
+                  Retry
+                </button>
+              </>
+            )}
           </div>
         ) : detail && detailMatchesCurrentRef ? (
           <>
@@ -1820,7 +1858,7 @@ function DefinitionInspectorImpl({
               >
                 <Suspense fallback={<InspectorTabFallback />}>
                   <LazyHistoryTab
-                    key={`${detail.table}:${detail.hash}`}
+                    key={`${detail.table}:${detail.hash}:${versionScope}`}
                     table={currentRef.table}
                     hash={currentRef.hash}
                     isLite={detail.isLite}
@@ -1830,6 +1868,8 @@ function DefinitionInspectorImpl({
                     imageScaling={imageScaling}
                     onNavigateRef={navigateWithFlush}
                     onCopy={copyText}
+                    selectedVersionIndex={selectedVersionIndex}
+                    selectedVersionDate={selectedVersionDate}
                   />
                 </Suspense>
               </div>

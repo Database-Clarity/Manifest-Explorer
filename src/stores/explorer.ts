@@ -14,6 +14,7 @@ import type {
 } from '../types/manifest';
 import { hasPositiveTableScopeInQuery } from '../manifest/query';
 import { ARTIFACT_PERKS_TABLE, TABLE_METADATA, getShortTableName } from '../manifest/tables';
+import { parseVersionIndexParam } from '../manifest/versionOptions';
 import { stripDeepSearchPrefix } from '../utils/queryTokens';
 import { useDiffBucketStore } from './diffBucket';
 
@@ -71,6 +72,16 @@ export interface AppliedSearch {
 
 const EMPTY_COLLAPSED_GROUPS: Record<string, true> = Object.freeze({});
 
+/** Optional overrides for the explorer's hash-URL builders. */
+export interface HashUrlOptions {
+  /**
+   * Override the archived version index embedded as the `v` query parameter.
+   * Omitted → use the store's `selectedVersionIndex`; explicit `null` → build
+   * a Live URL with `v` removed entirely.
+   */
+  selectedVersionIndex?: number | null;
+}
+
 export interface ExplorerState {
   query: string;
   deepSearch: boolean;
@@ -93,6 +104,12 @@ export interface ExplorerState {
   searching: boolean;
   deepScanRunning: boolean;
   selectedResultIndex: number;
+  /**
+   * Archived manifest version pinned to this session, persisted as the `v`
+   * hash-URL query parameter. `null` means the Live manifest and keeps every
+   * generated URL identical to before version selection existed.
+   */
+  selectedVersionIndex: number | null;
 
   sessions: InspectorSession[];
   activeSessionIndex: number;
@@ -131,6 +148,7 @@ export interface ExplorerState {
   setTables: (tables: TableStatus[]) => void;
   setFilterCatalog: (catalog: FilterCatalog) => void;
   setSelectedResultIndex: (index: number) => void;
+  setSelectedVersionIndex: (versionIndex: number | null) => void;
   toggleResultGroup: (key: string) => void;
   setCollapsedResultGroups: (keys: Record<string, true>) => void;
   clearCollapsedResultGroups: () => void;
@@ -180,8 +198,8 @@ export interface ExplorerState {
   dismissNotice: (id: string) => void;
 
   hydrateFromHashUrl: (hashPath: string) => void;
-  buildHashUrl: () => string;
-  buildTabGroupShareUrl: () => string;
+  buildHashUrl: (options?: HashUrlOptions) => string;
+  buildTabGroupShareUrl: (options?: HashUrlOptions) => string;
 }
 
 export const DEFAULT_MANIFEST_STATUS: ManifestStatus = {
@@ -423,6 +441,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
   searching: false,
   deepScanRunning: false,
   selectedResultIndex: 0,
+  selectedVersionIndex: null,
 
   sessions: [],
   activeSessionIndex: -1,
@@ -555,6 +574,13 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       const clamped = Math.max(0, Math.min(index, state.results.length - 1));
       return { selectedResultIndex: clamped };
     }),
+
+  setSelectedVersionIndex: (selectedVersionIndex) =>
+    set((state) =>
+      state.selectedVersionIndex === selectedVersionIndex
+        ? state
+        : { selectedVersionIndex },
+    ),
 
   toggleResultGroup: (key) =>
     set((state) => {
@@ -1034,6 +1060,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     const segments = pathPart.split('/').filter((segment) => segment.length > 0);
     const query = params.get('q') ?? '';
     const deepSearch = params.get('deep') === '1';
+    const selectedVersionIndex = parseVersionIndexParam(params.get('v'));
     const tableParam = params.get('table');
     const tableCandidate =
       tableParam && tableParam !== 'all' ? normalizeTableName(tableParam) : 'all';
@@ -1100,6 +1127,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     set((state) => ({
       query,
       deepSearch,
+      selectedVersionIndex,
       filters: {
         ...state.filters,
         table,
@@ -1113,8 +1141,13 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     }));
   },
 
-  buildHashUrl: () => {
-    const { sessions, activeSessionIndex, query, deepSearch, filters } = get();
+  buildHashUrl: (options) => {
+    const state = get();
+    const { sessions, activeSessionIndex, query, deepSearch, filters } = state;
+    const selectedVersionIndex =
+      options?.selectedVersionIndex !== undefined
+        ? options.selectedVersionIndex
+        : state.selectedVersionIndex;
     const params = new URLSearchParams();
     if (query.length > 0) {
       params.set('q', query);
@@ -1127,6 +1160,9 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     }
     if (filters.unnamedMode && filters.unnamedMode !== 'auto') {
       params.set('unnamedMode', filters.unnamedMode);
+    }
+    if (selectedVersionIndex !== null) {
+      params.set('v', String(selectedVersionIndex));
     }
     const diff = useDiffBucketStore.getState();
     if (diff.diffTabActive) {
@@ -1162,8 +1198,13 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     return queryString.length > 0 ? `${base}?${queryString}` : base;
   },
 
-  buildTabGroupShareUrl: () => {
-    const { sessions, activeSessionIndex } = get();
+  buildTabGroupShareUrl: (options) => {
+    const state = get();
+    const { sessions, activeSessionIndex } = state;
+    const selectedVersionIndex =
+      options?.selectedVersionIndex !== undefined
+        ? options.selectedVersionIndex
+        : state.selectedVersionIndex;
     const tabTokens = sessions
       .map((s) => s.history[s.historyIndex])
       .filter((r): r is TabHistoryEntry => r !== undefined)
@@ -1174,9 +1215,17 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
         ? `${window.location.origin}${window.location.pathname}`
         : '';
     if (tabTokens.length === 0) {
-      return `${origin}#/`;
+      return selectedVersionIndex !== null ? `${origin}#/?v=${selectedVersionIndex}` : `${origin}#/`;
     }
-    const suffix = activeSessionIndex > 0 ? `?active=${activeSessionIndex}` : '';
+    const params = new URLSearchParams();
+    if (activeSessionIndex > 0) {
+      params.set('active', String(activeSessionIndex));
+    }
+    if (selectedVersionIndex !== null) {
+      params.set('v', String(selectedVersionIndex));
+    }
+    const queryString = params.toString();
+    const suffix = queryString.length > 0 ? `?${queryString}` : '';
     return `${origin}#/t/${tabTokens.join(',')}${suffix}`;
   },
 }));

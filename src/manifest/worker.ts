@@ -18,6 +18,7 @@ import type {
   FilterOption,
   FuzzySearchOptions,
   GroupBy,
+  ManifestSource,
   ManifestStatus,
   OverviewLinkedEntity,
   OverviewLore,
@@ -72,6 +73,12 @@ import {
 import { fetchHistoryVersionsIndex, getHistoryRevision } from './history';
 import { streamTopLevelJsonObject } from './streamJson';
 import {
+  archiveMetaKey,
+  archiveVersionSignature,
+  fetchArchiveManifest,
+  type ArchiveManifestDescriptor,
+} from './archive';
+import {
   clearAllCache,
   getCacheStats as getCacheStatsFromIdb,
   getCachedFullItemCount,
@@ -85,6 +92,7 @@ import {
   iterateFullItemHashes,
   iterateFullItems,
   markFullItemsComplete,
+  pruneArchiveMetas,
   purgeOldVersions,
   putFullItemEntries,
   putFullItemReferenceIndex,
@@ -169,6 +177,8 @@ export interface InitRequest {
   locale: string;
   apiKey?: string;
   forceRefresh?: boolean;
+  /** Omit or `{ kind: 'live' }` for Bungie's current manifest; archive for history. */
+  source?: ManifestSource;
 }
 
 export interface SearchRequest {
@@ -314,6 +324,10 @@ export type WorkerEvent = StatusEvent | TablesEvent | CatalogEvent;
 export interface UpdateCheckResult {
   hasUpdate: boolean;
   versionSignature?: string;
+  /** Active manifest version at the time of the check. */
+  currentVersion?: string;
+  /** Latest live manifest version known to the engine. */
+  latestVersion?: string;
   error?: string;
 }
 
@@ -344,6 +358,10 @@ interface EngineState {
   error: string | undefined;
   lastCheckedAt: number | undefined;
   initialized: boolean;
+  sourceKind: 'live' | 'archive';
+  versionIndex: number | undefined;
+  versionId: string | undefined;
+  versionDate: string | undefined;
 }
 
 const state: EngineState = {
@@ -358,6 +376,10 @@ const state: EngineState = {
   error: undefined,
   lastCheckedAt: undefined,
   initialized: false,
+  sourceKind: 'live',
+  versionIndex: undefined,
+  versionId: undefined,
+  versionDate: undefined,
 };
 
 let entries: SearchIndexEntry[] = [];
@@ -381,6 +403,8 @@ let fullItemCount = 0;
 let fullItemReferenceIndex: { key: string; promise: Promise<FullItemReferenceIndex | undefined> } | undefined;
 let rawCoverageGeneration = 0;
 let manifestGeneration = 0;
+/** Increments on every init request so late background checks can be ignored. */
+let initGeneration = 0;
 let retainedRawTableBytes = 0;
 let clarityPromise: Promise<Map<number, ClarityDescriptionEntry>> | undefined;
 let indexGeneration = 0;
@@ -732,8 +756,16 @@ async function fetchManifestIndex(
   return (await res.json()) as ManifestIndexResponse;
 }
 
+function isAbsoluteHttpUrl(path: string): boolean {
+  return /^https?:\/\//i.test(path);
+}
+
 function componentUrls(path: string): string[] {
-  const base = path.startsWith('http') ? path : `https://www.bungie.net${path}`;
+  // Archive tables are absolute `storage.manifest.report` URLs: fetch them
+  // directly. They are versioned and immutable, so no cache-busting retries
+  // are needed (and the archive host must never receive the Bungie API key).
+  if (isAbsoluteHttpUrl(path)) return [path];
+  const base = `https://www.bungie.net${path}`;
   return [base, `${base}?cb=1`, `${base}?cb=${Date.now()}`];
 }
 
@@ -804,6 +836,10 @@ function currentStatus(): ManifestStatus {
     currentTable: state.currentTable,
     error: state.error,
     lastCheckedAt: state.lastCheckedAt,
+    source: state.sourceKind,
+    ...(state.versionIndex !== undefined ? { versionIndex: state.versionIndex } : {}),
+    ...(state.versionId !== undefined ? { versionId: state.versionId } : {}),
+    ...(state.versionDate !== undefined ? { versionDate: state.versionDate } : {}),
   };
 }
 
@@ -1671,15 +1707,55 @@ async function refreshCachedFullItemStatus(): Promise<void> {
 // Init / loading
 // ---------------------------------------------------------------------------
 
+type ArchiveSource = Extract<ManifestSource, { kind: 'archive' }>;
+
+/** Archive metas to retain alongside the active one on an archive boot. */
+const ARCHIVE_BOOT_KEEP_VERSIONS = 2;
+/** Archive metas to retain when pruning during a live boot. */
+const LIVE_BOOT_KEEP_ARCHIVE_VERSIONS = 2;
+
 async function init(
   localeInput: string,
   apiKey?: string,
   forceRefresh = false,
+  source?: ManifestSource,
+): Promise<ManifestStatus> {
+  initGeneration += 1;
+  if (source?.kind === 'archive') {
+    return initArchive(source, localeInput, forceRefresh);
+  }
+  return initLive(localeInput, apiKey, forceRefresh);
+}
+
+/** Keep the live version plus recent archive versions in IndexedDB. */
+async function pruneCacheForLive(locale: string, liveSignature: string): Promise<void> {
+  const keep = new Set<string>(await pruneArchiveMetas(locale, LIVE_BOOT_KEEP_ARCHIVE_VERSIONS));
+  keep.add(liveSignature);
+  await purgeOldVersions(locale, keep);
+}
+
+/** Keep the live version plus the active archive and one other recent archive. */
+async function pruneCacheForArchive(locale: string, activeSignature: string): Promise<void> {
+  const keep = new Set<string>(await pruneArchiveMetas(locale, ARCHIVE_BOOT_KEEP_VERSIONS));
+  const liveMeta = await getMeta(locale);
+  if (liveMeta?.versionSignature) keep.add(liveMeta.versionSignature);
+  keep.add(activeSignature);
+  await purgeOldVersions(locale, keep);
+}
+
+async function initLive(
+  localeInput: string,
+  apiKey: string | undefined,
+  forceRefresh: boolean,
 ): Promise<ManifestStatus> {
   const locale = localeInput as BungieLocale;
   state.locale = locale;
   state.apiKey = apiKey;
   state.error = undefined;
+  state.sourceKind = 'live';
+  state.versionIndex = undefined;
+  state.versionId = undefined;
+  state.versionDate = undefined;
 
   // Stage 1: boot instantly from cache if available.
   if (!forceRefresh) {
@@ -1688,6 +1764,10 @@ async function init(
     const cachedIsCurrent = cached?.schemaVersion === SEARCH_INDEX_SCHEMA_VERSION;
     if (meta && cachedIsCurrent) {
       applyCachedState(meta, cached);
+      state.sourceKind = 'live';
+      state.versionIndex = undefined;
+      state.versionId = undefined;
+      state.versionDate = undefined;
       // Full inventory buckets are stored separately from the search index;
       // verify them in the background so cached boots stay instant.
       void refreshCachedFullItemStatus();
@@ -1727,7 +1807,7 @@ async function init(
     componentPaths: paths,
     fetchedAt: Date.now(),
   });
-  await purgeOldVersions(locale, versionSignature);
+  await pruneCacheForLive(locale, versionSignature);
 
   state.version = version;
   state.versionSignature = versionSignature;
@@ -1786,9 +1866,189 @@ async function init(
   return currentStatus();
 }
 
+async function initArchive(
+  source: ArchiveSource,
+  localeInput: string,
+  forceRefresh: boolean,
+): Promise<ManifestStatus> {
+  if (localeInput !== 'en') {
+    throw new Error('Archived manifests are only available in English.');
+  }
+  const locale: BungieLocale = 'en';
+  const versionId = source.versionId;
+  if (typeof versionId !== 'string' || versionId.length === 0) {
+    throw new Error('An archived manifest version id is required.');
+  }
+  const signature = archiveVersionSignature(versionId);
+  const metaKey = archiveMetaKey(locale, versionId);
+
+  // Resolve the descriptor *before* touching the active engine state. An
+  // invalid/unreachable archive must never wipe the manifest that is in use.
+  const rawCachedMeta = await getMeta(locale, metaKey);
+  const cachedMeta =
+    rawCachedMeta?.versionSignature === signature ? rawCachedMeta : undefined;
+  const rawCachedIndex = cachedMeta
+    ? await getSearchIndex(locale, cachedMeta.versionSignature)
+    : undefined;
+  const cachedIndex =
+    rawCachedIndex?.schemaVersion === SEARCH_INDEX_SCHEMA_VERSION ? rawCachedIndex : undefined;
+
+  let descriptor: ArchiveManifestDescriptor;
+  if (cachedMeta && !forceRefresh) {
+    descriptor = {
+      versionId,
+      version: cachedMeta.version,
+      componentPaths: cachedMeta.componentPaths,
+    };
+  } else {
+    // Throws on invalid/unreachable descriptors while the active engine state
+    // is still untouched; the init request fails cleanly in that case.
+    descriptor = await fetchArchiveManifest(versionId, { forceRefresh });
+  }
+
+  // From here on the archive manifest is validated; it is now safe to replace
+  // the active engine state.
+  state.locale = locale;
+  // Never leak the Bungie API key to the archive host: table fetches are
+  // header-free, and the key is not needed for archived manifests at all.
+  state.apiKey = undefined;
+  state.error = undefined;
+  state.sourceKind = 'archive';
+  state.versionIndex = source.versionIndex;
+  state.versionId = versionId;
+  state.versionDate = source.date;
+
+  const useCachedIndex = Boolean(cachedMeta && cachedIndex && !forceRefresh);
+  if (useCachedIndex && cachedMeta && cachedIndex) {
+    applyCachedState(cachedMeta, cachedIndex);
+    state.sourceKind = 'archive';
+    state.versionIndex = source.versionIndex;
+    state.versionId = versionId;
+    state.versionDate = source.date;
+    state.version = descriptor.version;
+    state.componentPaths = descriptor.componentPaths;
+
+    // Refresh the recency stamp so pruning always keeps the active archive.
+    await putMeta(
+      locale,
+      {
+        version: descriptor.version,
+        versionSignature: signature,
+        componentPaths: descriptor.componentPaths,
+        fetchedAt: Date.now(),
+      },
+      metaKey,
+    );
+    await pruneCacheForArchive(locale, signature);
+
+    state.phase = 'ready';
+    emitStatus(true);
+    emitTables(true);
+    emitCatalog();
+    scheduleTextSearchIndexWarmup();
+    void refreshCachedFullItemStatus();
+    // Resume indexing for secondary tables a prior archive visit did not finish.
+    // The shared pipeline never loads the full inventory table here.
+    void resumeBackgroundIndexing();
+    return currentStatus();
+  }
+
+  resetEngineState();
+  state.version = descriptor.version;
+  state.versionSignature = signature;
+  state.componentPaths = { ...descriptor.componentPaths };
+  state.fromCache = false;
+  state.initialized = true;
+  state.currentTable = undefined;
+  state.phase = 'loading-core';
+
+  for (const table of Object.keys(state.componentPaths)) getOrCreateTableStatus(table);
+  emitStatus(true);
+  emitTables(true);
+
+  await putMeta(
+    locale,
+    {
+      version: descriptor.version,
+      versionSignature: signature,
+      componentPaths: state.componentPaths,
+      fetchedAt: Date.now(),
+    },
+    metaKey,
+  );
+  await pruneCacheForArchive(locale, signature);
+
+  // Older versions may lack newer tables: only request paths that exist.
+  const coreTables: string[] = CORE_BOOT_TABLES.filter(
+    (table) => state.componentPaths[table] !== undefined,
+  );
+  if (state.componentPaths[CATEGORY_TABLE] && !coreTables.includes(CATEGORY_TABLE)) {
+    coreTables.push(CATEGORY_TABLE);
+  }
+  const failedCoreTables = await loadTablesInParallel(coreTables, 4);
+  // The App rolls back to the previous manifest when an archive boot rejects.
+  // Never report a half-reset engine as ready: a missing core table produces a
+  // searchable-looking archive with no searchable definitions.
+  if (failedCoreTables.length > 0) {
+    const names = failedCoreTables.slice(0, 3).join(', ');
+    throw new Error(
+      `archived manifest core tables failed to load (${names}${failedCoreTables.length > 3 ? ', …' : ''})`,
+    );
+  }
+  if (entryByHash.size === 0) {
+    throw new Error('archived manifest contains no core definitions');
+  }
+
+  await flushSearchIndex();
+  state.phase = 'ready';
+  emitStatus(true);
+  emitTables(true);
+  emitCatalog();
+
+  // Archive descriptors are historical and immutable; no Bungie update check.
+  void refreshD2aiMappingsFromRemote().then((updated) => {
+    if (updated) {
+      enrichIndexedEntries();
+      emitCatalog();
+      void persistSearchIndex();
+    }
+  });
+
+  state.phase = 'indexing-secondary';
+  emitStatus(true);
+  const secondaryTables = SECONDARY_INDEX_TABLES.filter(
+    (table) => state.componentPaths[table] !== undefined,
+  );
+  void (async () => {
+    try {
+      await loadTablesInParallel(secondaryTables, 4);
+      emitCatalog();
+      await indexRemainingTables();
+    } finally {
+      await flushSearchIndex();
+      state.phase = 'ready';
+      state.currentTable = undefined;
+      emitStatus(true);
+      emitTables(true);
+      emitCatalog();
+      scheduleTextSearchIndexWarmup();
+    }
+  })();
+
+  return currentStatus();
+}
+
+function archiveSourceActive(): boolean {
+  return state.sourceKind === 'archive';
+}
+
 async function backgroundUpdateCheck(): Promise<void> {
+  if (archiveSourceActive()) return;
+  const generation = initGeneration;
   const result = await checkForUpdates();
-  if (result.hasUpdate) {
+  // The user may have switched manifests while the check was in flight. Never
+  // start a hidden Live rebuild over an archive boot that already began.
+  if (result.hasUpdate && generation === initGeneration && !archiveSourceActive()) {
     // Seamlessly rebuild with the newer manifest in the background.
     void init(state.locale, state.apiKey, true);
   }
@@ -1842,10 +2102,11 @@ async function resumeBackgroundIndexing(): Promise<void> {
 async function loadTablesInParallel(
   tables: readonly string[],
   concurrency: number,
-): Promise<void> {
+): Promise<string[]> {
   const queue = [...tables];
   const workerCount = Math.max(1, Math.min(concurrency, queue.length));
   const workers: Promise<void>[] = [];
+  const failed: string[] = [];
   for (let i = 0; i < workerCount; i++) {
     workers.push(
       (async () => {
@@ -1856,12 +2117,14 @@ async function loadTablesInParallel(
             await loadTable(next);
           } catch (error) {
             console.error(`Failed to load ${next}:`, error);
+            failed.push(next);
           }
         }
       })(),
     );
   }
   await Promise.all(workers);
+  return failed;
 }
 
 async function loadTable(table: string, explicit = false): Promise<void> {
@@ -4146,6 +4409,15 @@ async function getClarityDescription(
 // ---------------------------------------------------------------------------
 
 async function checkForUpdates(): Promise<UpdateCheckResult> {
+  if (state.sourceKind === 'archive') {
+    // Archived manifests are immutable history snapshots: never compare them
+    // against (or fetch) Bungie's live manifest.
+    return {
+      hasUpdate: false,
+      currentVersion: state.version,
+      latestVersion: state.version,
+    };
+  }
   try {
     const index = await fetchManifestIndex(state.locale, state.apiKey);
     const paths = index.Response.jsonWorldComponentContentPaths[state.locale] ?? {};
@@ -4169,6 +4441,10 @@ async function clearCache(): Promise<void> {
   state.fromCache = false;
   state.phase = 'idle';
   state.initialized = false;
+  state.sourceKind = 'live';
+  state.versionIndex = undefined;
+  state.versionId = undefined;
+  state.versionDate = undefined;
   await clearAllCache();
   emitStatus(true);
   emitTables(true);
@@ -4249,7 +4525,7 @@ async function resolveSummaries(
 async function dispatch(message: WorkerRequest): Promise<unknown> {
   switch (message.type) {
     case 'init':
-      return init(message.locale, message.apiKey, message.forceRefresh);
+      return init(message.locale, message.apiKey, message.forceRefresh, message.source);
     case 'search':
       return search(
         message.query,

@@ -16,6 +16,7 @@ import {
   useSettingsStore,
 } from '../stores/settings';
 import { useExplorerStore } from '../stores/explorer';
+import { formatManifestVersionDate } from '../manifest/versionOptions';
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -33,6 +34,8 @@ export interface SettingsPopoverProps {
   onClearCache: () => void;
   onLoadAllTables: () => void;
   onLocaleChange: (locale: BungieLocale) => void;
+  /** Load Bungie's Live manifest, replacing a pinned archive snapshot. */
+  onSwitchToLive?: () => void;
 }
 
 const THEME_OPTIONS: ReadonlyArray<readonly [ThemeMode, string]> = [
@@ -123,6 +126,7 @@ function SettingsPopoverBody({
   onClearCache,
   onLoadAllTables,
   onLocaleChange,
+  onSwitchToLive,
 }: SettingsPopoverProps): ReactNode {
   const [confirmClear, setConfirmClear] = useState(false);
   const [keyOpen, setKeyOpen] = useState(false);
@@ -156,6 +160,10 @@ function SettingsPopoverBody({
 
   const manifestStatus = useExplorerStore((state) => state.manifestStatus);
   const deepSearch = useExplorerStore((state) => isDeepSearchActive(state.query, state.deepSearch));
+  const isArchive = manifestStatus.source === 'archive';
+  const archiveDate = manifestStatus.versionDate
+    ? formatManifestVersionDate(manifestStatus.versionDate)
+    : null;
   const tableTotal = manifestStatus.totalTableCount > 0 ? manifestStatus.totalTableCount : 98;
   const fuzzinessPercent = Math.round(fuzziness * 100);
   const fuzzinessTier = fuzzinessLevel(fuzziness);
@@ -377,6 +385,11 @@ function SettingsPopoverBody({
             }))}
             aria-label="Manifest language"
           />
+          {isArchive && (
+            <p className={styles.archiveHint}>
+              Archived manifests are English-only; changing language switches to Live.
+            </p>
+          )}
         </section>
 
         <section className={styles.section}>
@@ -434,16 +447,41 @@ function SettingsPopoverBody({
         <section className={styles.section}>
           <h2 className={styles.sectionTitle}>Cache</h2>
           <div className={styles.cacheMeta}>
+            <span className={isArchive ? styles.sourceBadgeArchive : styles.sourceBadgeLive}>
+              {isArchive ? 'Archived' : 'Live'}
+            </span>
+            {isArchive && archiveDate && (
+              <span className={styles.cacheDate}>{archiveDate}</span>
+            )}
             <span className={styles.cacheVersion}>
               {manifestStatus.version.length > 0 ? manifestStatus.version : 'Not loaded'}
             </span>
             <span className={styles.cacheLocale}>{manifestStatus.locale}</span>
             {manifestStatus.fromCache && <span className={styles.cacheBadge}>cached</span>}
           </div>
+          {isArchive && (
+            <p className={styles.archiveHint}>
+              Read-only historical snapshot — Bungie update checks are disabled.
+            </p>
+          )}
           <div className={styles.cacheActions}>
-            <button type="button" className={styles.actionBtn} onClick={onCheckUpdates}>
-              Check updates
-            </button>
+            {isArchive ? (
+              <button
+                type="button"
+                className={styles.actionBtn}
+                onClick={() => {
+                  onSwitchToLive?.();
+                  onClose();
+                }}
+                disabled={!onSwitchToLive}
+              >
+                Switch to Live manifest
+              </button>
+            ) : (
+              <button type="button" className={styles.actionBtn} onClick={onCheckUpdates}>
+                Check updates
+              </button>
+            )}
             <button type="button" className={styles.actionBtn} onClick={onLoadAllTables}>
               Load all {tableTotal} tables
             </button>

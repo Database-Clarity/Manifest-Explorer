@@ -59,6 +59,94 @@
   text-overflow: ellipsis;
 }
 
+.archiveGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+
+.archiveBadge {
+  flex: 0 0 auto;
+  padding: 0 0.3125rem;
+  border: 1px solid color-mix(in srgb, var(--accent-ink), var(--line) 45%);
+  border-radius: 999px;
+  background: var(--pri-hover);
+  color: var(--accent-ink);
+  font-size: 0.625rem;
+  font-weight: 700;
+  line-height: 0.9375rem;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.archiveDate {
+  flex: 0 0 auto;
+  color: var(--text);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.archiveBuild {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text3);
+  font-family: var(--code-font-family);
+  font-size: 0.6875rem;
+  text-overflow: ellipsis;
+}
+
+.liveReset {
+  @include ctl.quiet-button;
+  @include ctl.contain-focus-rings;
+  flex: 0 0 auto;
+  min-height: 1.25rem;
+  padding: 0 0.375rem;
+  border-color: var(--line);
+  color: var(--link);
+  font-size: 0.6875rem;
+  font-weight: 600;
+}
+
+.liveResetCompact {
+  @include ctl.quiet-button;
+  @include ctl.contain-focus-rings;
+  flex: 0 0 auto;
+  min-height: 1rem;
+  padding: 0 0.3125rem;
+  border-color: var(--line);
+  border-radius: 999px;
+  color: var(--link);
+  font-size: 0.625rem;
+  font-weight: 700;
+  line-height: 0.875rem;
+}
+
+.archiveMobile {
+  display: none;
+  align-items: center;
+  gap: 0.3125rem;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+
+/* Archived status keeps the date and Live reset visible on phones; the entry
+   counters step aside so the row never wraps at 390px. */
+.indexedArchived {
+  @media (max-width: 48rem) {
+    display: none;
+  }
+}
+
+@media (max-width: 48rem) {
+  .archiveMobile {
+    display: inline-flex;
+  }
+}
+
 .divider {
   width: 1px;
   height: 0.75rem;

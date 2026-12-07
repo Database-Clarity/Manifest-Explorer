@@ -1,16 +1,24 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   DefinitionDetailPayload,
+  ManifestStatus,
   ReverseReferenceResponse,
   SearchFilters,
   SearchIndexEntry,
   SearchResponse,
 } from '../types/manifest';
-import type { WorkerRequest, WorkerResponse } from './worker';
+import type {
+  CacheStatsResult,
+  UpdateCheckResult,
+  WorkerRequest,
+  WorkerResponse,
+} from './worker';
 import { ARTIFACT_PERKS_TABLE } from './tables';
 
 const cache = vi.hoisted(() => ({
   getMeta: vi.fn<typeof import('./idb').getMeta>(),
+  putMeta: vi.fn<typeof import('./idb').putMeta>(),
+  purgeOldVersions: vi.fn<typeof import('./idb').purgeOldVersions>(),
   getSearchIndex: vi.fn<typeof import('./idb').getSearchIndex>(),
   getTableData: vi.fn<typeof import('./idb').getTableData>(),
   getFullItemCompletion: vi.fn<typeof import('./idb').getFullItemCompletion>(),
@@ -21,6 +29,7 @@ const cache = vi.hoisted(() => ({
   iterateFullItems: vi.fn<typeof import('./idb').iterateFullItems>(),
   iterateFullItemHashes: vi.fn<typeof import('./idb').iterateFullItemHashes>(),
   putFullItemEntries: vi.fn<typeof import('./idb').putFullItemEntries>(),
+  putSearchIndex: vi.fn<typeof import('./idb').putSearchIndex>(),
   markFullItemsComplete: vi.fn<typeof import('./idb').markFullItemsComplete>(),
   putFullItemReferenceIndex: vi.fn<typeof import('./idb').putFullItemReferenceIndex>(),
 }));
@@ -89,9 +98,15 @@ beforeEach(async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })));
   const { SEARCH_INDEX_SCHEMA_VERSION } = await import('./idb');
   await import('./worker');
-  cache.getMeta.mockResolvedValue({
-    componentPaths: paths, fetchedAt: 0, version: 'v1', versionSignature: 'fixture',
-  });
+  cache.getMeta.mockImplementation(async (_locale, metaKey) =>
+    metaKey
+      ? undefined
+      : {
+          componentPaths: paths, fetchedAt: 0, version: 'v1', versionSignature: 'fixture',
+        },
+  );
+  cache.putMeta.mockResolvedValue(undefined);
+  cache.purgeOldVersions.mockResolvedValue(undefined);
   cache.getSearchIndex.mockResolvedValue({
     entries: [], indexedTables: [LITE, PERKS], schemaVersion: SEARCH_INDEX_SCHEMA_VERSION,
   });
@@ -111,6 +126,7 @@ beforeEach(async () => {
     return true;
   });
   cache.putFullItemEntries.mockResolvedValue(true);
+  cache.putSearchIndex.mockResolvedValue(true);
   cache.markFullItemsComplete.mockResolvedValue(true);
   await result({ type: 'init', locale: 'en' });
   cache.getFullItemCompletion.mockResolvedValue(rawItems.size);
@@ -301,5 +317,310 @@ describe('full inventory checkpoint', () => {
       [[2, '{"hash":2}']], [[2, '{"hash":2}']],
     ]);
     expect(cache.markFullItemsComplete).toHaveBeenCalledExactlyOnceWith('en', 'fixture', 2);
+  });
+});
+
+describe('archive manifests', () => {
+  const versionId = '2024.06.04';
+  const signature = `hist:${versionId}`;
+  const metaKey = `manifest:en:hist:${versionId}`;
+  const manifestUrl = `https://storage.manifest.report/manifest-archive/versions/${encodeURIComponent(versionId)}/enhanced-manifest.json`;
+  const archivePaths = {
+    [LITE]: `/manifest-archive/versions/${versionId}/lite.json`,
+    [PERKS]: `https://storage.manifest.report/manifest-archive/versions/${versionId}/perks.json`,
+    [ITEMS]: `/manifest-archive/versions/${versionId}/full.json`,
+  };
+  const resolvedArchivePaths = {
+    [LITE]: `https://storage.manifest.report${archivePaths[LITE]}`,
+    [PERKS]: archivePaths[PERKS],
+    [ITEMS]: `https://storage.manifest.report${archivePaths[ITEMS]}`,
+  };
+  const archiveSource = {
+    kind: 'archive' as const,
+    versionIndex: 42,
+    versionId,
+    version: '9.0.0.1',
+    date: '2024-06-04T17:00:00.000Z',
+  };
+  const archiveMeta = {
+    componentPaths: resolvedArchivePaths,
+    fetchedAt: 1,
+    version: '9.0.0.1',
+    versionSignature: signature,
+  };
+
+  interface RecordedFetch {
+    url: string;
+    init?: RequestInit;
+  }
+
+  function urlOf(input: RequestInfo | URL): string {
+    if (typeof input === 'string') return input;
+    if (input instanceof URL) return input.href;
+    return input.url;
+  }
+
+  function installArchiveFetch(
+    manifestStatus?: number,
+    failingUrl?: string,
+    emptyCore = false,
+  ): RecordedFetch[] {
+    const calls: RecordedFetch[] = [];
+    // The cached live boot in `beforeEach` performs one background update check;
+    // discard it so assertions only see archive traffic.
+    const fetchMock = vi.mocked(fetch);
+    fetchMock.mockReset();
+    cache.getTableData.mockResolvedValue(undefined);
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = urlOf(input);
+      calls.push({ url, init: init ?? undefined });
+      if (url === manifestUrl) {
+        if (manifestStatus !== undefined) {
+          return new Response('unavailable', { status: manifestStatus });
+        }
+        return new Response(JSON.stringify({
+          version: archiveSource.version,
+          jsonWorldComponentContentPaths: { en: archivePaths },
+        }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url === failingUrl) {
+        return new Response('unavailable', { status: 500 });
+      }
+      if (url === resolvedArchivePaths[LITE]) {
+        return new Response(JSON.stringify(emptyCore ? {} : {
+          '1': { displayProperties: { name: 'Old Item', icon: '/common/old.png' } },
+        }), { status: 200 });
+      }
+      if (url === resolvedArchivePaths[PERKS]) {
+        return new Response(JSON.stringify(emptyCore ? {} : {
+          '2': { displayProperties: { name: 'Old Perk' } },
+        }), { status: 200 });
+      }
+      if (url === resolvedArchivePaths[ITEMS]) {
+        return new Response(JSON.stringify({
+          '1': { displayProperties: { name: 'Full Old Item' } },
+        }), { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    });
+    return calls;
+  }
+
+  function keepSignaturesFromLastPurge(): string[] {
+    const keep = cache.purgeOldVersions.mock.calls.at(-1)?.[1];
+    if (keep === undefined) throw new Error('purgeOldVersions was not called');
+    return typeof keep === 'string' ? [keep] : [...keep];
+  }
+
+  it('boots an archived version without newer tables, full inventory, or API key leaks', async () => {
+    const calls = installArchiveFetch();
+
+    const status = await result<ManifestStatus>({
+      type: 'init',
+      locale: 'en',
+      apiKey: 'live-api-key',
+      source: archiveSource,
+    });
+
+    expect(status).toMatchObject({
+      source: 'archive',
+      versionIndex: 42,
+      versionId,
+      versionDate: archiveSource.date,
+      version: archiveSource.version,
+      versionSignature: signature,
+      locale: 'en',
+      totalTableCount: 3,
+      fromCache: false,
+    });
+    expect(status.versionSignature).not.toBe('fixture');
+    expect(status.version).not.toBe('v1');
+
+    const fetchedUrls = calls.map((call) => call.url);
+    expect(fetchedUrls).toContain(manifestUrl);
+    expect(fetchedUrls).toContain(resolvedArchivePaths[LITE]);
+    expect(fetchedUrls).toContain(resolvedArchivePaths[PERKS]);
+    // The ~199 MB full inventory table stays lazy for archive versions.
+    expect(fetchedUrls).not.toContain(resolvedArchivePaths[ITEMS]);
+    expect(fetchedUrls.some((url) => url.includes('bungie.net'))).toBe(false);
+    // Archive requests must never carry (or trigger preflight for) an API key.
+    for (const call of calls) expect(call.init).toBeUndefined();
+
+    expect(cache.putMeta).toHaveBeenCalledTimes(1);
+    expect(cache.putMeta).toHaveBeenCalledWith(
+      'en',
+      expect.objectContaining({
+        version: archiveSource.version,
+        versionSignature: signature,
+        componentPaths: resolvedArchivePaths,
+      }),
+      metaKey,
+    );
+    // The live meta key is never touched by an archive boot.
+    expect(cache.putMeta.mock.calls.every((call) => call[2] === metaKey)).toBe(true);
+    expect(cache.getMeta).toHaveBeenCalledWith('en', metaKey);
+
+    const keep = keepSignaturesFromLastPurge();
+    expect(keep).toContain('fixture');
+    expect(keep).toContain(signature);
+    expect(keep).not.toContain('hist:some-other-version');
+
+    // update checks are guard-railed: no Bungie request for archive manifests.
+    vi.mocked(fetch).mockClear();
+    const update = await result<UpdateCheckResult>({ type: 'checkForUpdates' });
+    expect(update).toEqual({
+      hasUpdate: false,
+      currentVersion: archiveSource.version,
+      latestVersion: archiveSource.version,
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps the active live engine untouched when the archive descriptor fails', async () => {
+    installArchiveFetch(503);
+    const before = await result<CacheStatsResult>({ type: 'getCacheStats' });
+
+    const response = await request({
+      type: 'init',
+      locale: 'en',
+      apiKey: 'live-api-key',
+      source: archiveSource,
+    });
+
+    expect(response).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('HTTP 503'),
+    });
+    expect(cache.putMeta).not.toHaveBeenCalled();
+    const after = await result<CacheStatsResult>({ type: 'getCacheStats' });
+    expect(after.loadedTables).toBe(before.loadedTables);
+    expect(after.indexedEntries).toBe(before.indexedEntries);
+  });
+
+  it('rejects an archive boot when a core table download fails', async () => {
+    installArchiveFetch(undefined, resolvedArchivePaths[LITE]);
+
+    const response = await request({
+      type: 'init',
+      locale: 'en',
+      source: archiveSource,
+    });
+
+    expect(response).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('core tables failed to load'),
+    });
+  });
+
+  it('rejects an archive boot whose core tables contain no definitions', async () => {
+    installArchiveFetch(undefined, undefined, true);
+
+    const response = await request({
+      type: 'init',
+      locale: 'en',
+      source: archiveSource,
+    });
+
+    expect(response).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('no core definitions'),
+    });
+  });
+
+  it('keeps the active live engine untouched when the archive payload is invalid', async () => {
+    vi.mocked(fetch).mockResolvedValue(
+      new Response(JSON.stringify({ version: '9.0.0.1' }), { status: 200 }),
+    );
+    const before = await result<CacheStatsResult>({ type: 'getCacheStats' });
+
+    const response = await request({
+      type: 'init',
+      locale: 'en',
+      source: archiveSource,
+    });
+
+    expect(response).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('missing English component paths'),
+    });
+    expect(cache.putMeta).not.toHaveBeenCalled();
+    const after = await result<CacheStatsResult>({ type: 'getCacheStats' });
+    expect(after).toEqual(before);
+  });
+
+  it('rejects non-English archive boots before doing any work', async () => {
+    vi.mocked(fetch).mockClear();
+    const before = await result<CacheStatsResult>({ type: 'getCacheStats' });
+
+    const response = await request({
+      type: 'init',
+      locale: 'fr',
+      apiKey: 'live-api-key',
+      source: archiveSource,
+    });
+
+    expect(response).toMatchObject({
+      ok: false,
+      error: 'Archived manifests are only available in English.',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(cache.putMeta).not.toHaveBeenCalled();
+    expect(await result<CacheStatsResult>({ type: 'getCacheStats' })).toEqual(before);
+  });
+
+  it('restores a cached archive index without fetching or running live updates', async () => {
+    vi.mocked(fetch).mockClear();
+    const { SEARCH_INDEX_SCHEMA_VERSION } = await import('./idb');
+    cache.getMeta.mockImplementation(async (_locale, key) =>
+      key === metaKey
+        ? archiveMeta
+        : {
+            componentPaths: paths, fetchedAt: 0, version: 'v1', versionSignature: 'fixture',
+          },
+    );
+    cache.getSearchIndex.mockImplementation(async (_locale, key) =>
+      key === signature
+        ? {
+            entries: [{
+              hash: 1,
+              table: ITEMS,
+              name: 'Old Item',
+              nameLower: 'old item',
+              subtitle: '',
+              subtitleLower: '',
+              descLower: '',
+            }],
+            indexedTables: [ITEMS, PERKS],
+            schemaVersion: SEARCH_INDEX_SCHEMA_VERSION,
+          }
+        : undefined,
+    );
+
+    const status = await result<ManifestStatus>({
+      type: 'init',
+      locale: 'en',
+      source: archiveSource,
+    });
+
+    expect(status).toMatchObject({
+      source: 'archive',
+      fromCache: true,
+      phase: 'ready',
+      version: archiveSource.version,
+      versionSignature: signature,
+      versionIndex: 42,
+      versionId,
+      versionDate: archiveSource.date,
+      indexedEntryCount: 1,
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(cache.putMeta).toHaveBeenCalledWith(
+      'en',
+      expect.objectContaining({ versionSignature: signature, fetchedAt: expect.any(Number) }),
+      metaKey,
+    );
+    expect(keepSignaturesFromLastPurge()).toEqual(
+      expect.arrayContaining(['fixture', signature]),
+    );
   });
 });

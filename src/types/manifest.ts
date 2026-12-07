@@ -199,6 +199,22 @@ export interface TableStatus {
   hasFullData: boolean;
 }
 
+/**
+ * Where the active manifest came from.
+ *
+ * `live` is Bungie's current manifest; `archive` is an immutable historical
+ * snapshot served from the manifest archive storage bucket.
+ */
+export type ManifestSource =
+  | { kind: 'live' }
+  | {
+      kind: 'archive';
+      versionIndex: number;
+      versionId: string;
+      version?: string;
+      date: string;
+    };
+
 export interface ManifestStatus {
   phase: 'idle' | 'fetching-index' | 'loading-core' | 'indexing-secondary' | 'ready' | 'error';
   version: string;
@@ -211,6 +227,14 @@ export interface ManifestStatus {
   currentTable?: string;
   error?: string;
   lastCheckedAt?: number;
+  /** Active manifest source: `live` for Bungie's newest manifest, `archive` for history. */
+  source?: 'live' | 'archive';
+  /** History version index when `source === 'archive'`. */
+  versionIndex?: number;
+  /** History version id when `source === 'archive'`. */
+  versionId?: string;
+  /** History version date (ISO string) when `source === 'archive'`. */
+  versionDate?: string;
 }
 
 export interface DefinitionRef {

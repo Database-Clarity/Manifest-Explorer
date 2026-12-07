@@ -28,6 +28,29 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.07-1',
+    date: 'Dec 7, 2026',
+    title: 'Manifest version selector & archived manifests',
+    summary: 'Added a manifest version picker to the Explorer header so you can open any archived manifest update, inspect its definitions and history, and share links pinned to that release.',
+    sections: [
+      {
+        heading: 'Manifest version picker',
+        items: [
+          'Added a version selector beside the language menu that starts on Live and lists every archived manifest update newest first, with release and patch-note labels, add/modify/remove counts, build IDs, and a searchable date, release, patch, or build filter.',
+          'Loaded archived manifests in the Explorer as read-only snapshots — the status bar shows an Archived badge with Return to Live, Settings shows the snapshot date, and Bungie update checks are disabled while an archive is active.',
+          'Marked pre-February-2020 diff-only captures as unavailable for full browsing, and explained that archived manifests are English-only when you change language.',
+        ],
+      },
+      {
+        heading: 'Sharing & history',
+        items: [
+          'Pinned the selected version to the URL (v=) and browser Back/Forward so shared links, copied tab groups, and Diff comparison links reopen the same archived manifest, while existing Live links stay unchanged.',
+          'Scoped Inspector History to the selected snapshot — revisions after that version are excluded with a note about newer Live updates, and definitions that did not exist yet show a clear “Not found in this manifest version” state with a Return to Live action.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.03-2',
     date: 'Dec 3, 2026',
     title: 'Smoother Perk Vector edges & caps',

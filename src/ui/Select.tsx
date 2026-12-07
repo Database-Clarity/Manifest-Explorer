@@ -63,6 +63,11 @@ export interface SelectProps<T extends string = string> {
   emptySearchText?: string;
   /** Closed-trigger text override; the selected option still supplies its title. */
   displayLabel?: ReactNode;
+  /**
+   * Optional content below the listbox (for load errors, retry actions, or
+   * footnotes). It is portalled with the popup and never affects the trigger.
+   */
+  popupFooter?: ReactNode;
   onTriggerKeyDown?: (event: ReactKeyboardEvent<HTMLButtonElement>) => void;
   onOpenChange?: (open: boolean) => void;
 }
@@ -132,6 +137,7 @@ export function Select<T extends string = string>({
   searchPlaceholder = 'Search options',
   emptySearchText = 'No matching options',
   displayLabel,
+  popupFooter,
   onTriggerKeyDown,
   onOpenChange,
 }: SelectProps<T>): ReactNode {
@@ -371,6 +377,20 @@ export function Select<T extends string = string>({
       event.preventDefault();
       event.stopPropagation();
     };
+    const fromFooter =
+      source === 'popup' &&
+      event.target instanceof Element &&
+      event.target.closest('[data-select-footer]') !== null;
+
+    if (fromFooter) {
+      // Footer actions keep their native button keyboard behavior; only Escape
+      // still belongs to the popup.
+      if (key === 'Escape') {
+        stop();
+        close(true);
+      }
+      return;
+    }
 
     if (!open) {
       if (source !== 'trigger') return;
@@ -404,6 +424,9 @@ export function Select<T extends string = string>({
       return;
     }
     if (key === 'Tab') {
+      // Let keyboard users reach a footer action; the popup closes when focus
+      // leaves it on the next Tab.
+      if (source === 'popup' && popupFooter) return;
       close();
       return;
     }
@@ -568,7 +591,14 @@ export function Select<T extends string = string>({
             style={{ visibility: 'hidden' }}
             onKeyDown={(event) => handleKeyDown(event, 'popup')}
             onBlur={onPopupBlur}
-            onMouseDown={(event) => event.preventDefault()}
+            onMouseDown={(event) => {
+              // Keep option rows from stealing focus, but let embedded footer
+              // actions (retry buttons) receive a normal focusable click.
+              if (event.target instanceof Element && event.target.closest('[data-select-footer]')) {
+                return;
+              }
+              event.preventDefault();
+            }}
           >
             {isSearchable ? (
               <div className={styles.searchBar} data-select-search-wrap="">
@@ -606,6 +636,11 @@ export function Select<T extends string = string>({
                 {emptySearchText}
               </div>
             )}
+            {popupFooter ? (
+              <div className={styles.footer} data-select-footer="">
+                {popupFooter}
+              </div>
+            ) : null}
           </div>,
           document.body,
         )}

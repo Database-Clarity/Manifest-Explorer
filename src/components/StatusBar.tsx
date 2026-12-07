@@ -2,6 +2,7 @@
 import { memo, useRef, type ReactNode } from 'react';
 import type { ManifestStatus } from '../types/manifest';
 import { useExplorerStore } from '../stores/explorer';
+import { formatManifestVersionDate } from '../manifest/versionOptions';
 import { ClarityWordmark, HeartFilledIcon, KofiIcon } from '../ui/Icons';
 import { useChangelogDocked } from './changelogDock';
 import dockStyles from './ChangelogDock.module.scss';
@@ -14,6 +15,10 @@ export interface StatusBarProps {
   onReloadApp: () => void;
   onOpenChangelog?: () => void;
   hasUnseenChangelog?: boolean;
+  /** Date of the pinned archive version (falls back to the worker status). */
+  archivedVersionDate?: string | null;
+  /** Returns the explorer to Bungie's Live manifest. */
+  onReturnToLive?: () => void;
 }
 
 type StatusTone = 'ok' | 'busy' | 'error' | 'standby';
@@ -49,6 +54,8 @@ export const StatusBar = memo(function StatusBar({
   onReloadApp,
   onOpenChangelog,
   hasUnseenChangelog = false,
+  archivedVersionDate,
+  onReturnToLive,
 }: StatusBarProps): ReactNode {
   const manifestStatus = useExplorerStore((state) => state.manifestStatus);
   const changelogButtonRef = useRef<HTMLButtonElement>(null);
@@ -65,6 +72,12 @@ export const StatusBar = memo(function StatusBar({
   const entryLabel = manifestStatus.indexedEntryCount === 1 ? 'entry' : 'entries';
   const versionLabel =
     manifestStatus.version.length > 0 ? manifestStatus.version : 'No manifest loaded';
+  const archived = manifestStatus.source === 'archive';
+  const archivedDate = archivedVersionDate ?? manifestStatus.versionDate ?? null;
+  const archivedShortDate = archivedDate
+    ? formatManifestVersionDate(archivedDate, 'short')
+    : 'Archived';
+  const archivedFullDate = archivedDate ? formatManifestVersionDate(archivedDate) : null;
 
   return (
     <footer className={styles.statusBar} aria-label="Manifest status">
@@ -82,21 +95,76 @@ export const StatusBar = memo(function StatusBar({
         <>
           <span className={styles.divider} aria-hidden="true" />
 
-          <div className={cx(styles.versionGroup, styles.secondary)} title={versionLabel}>
-            <span className={styles.version}>{versionLabel}</span>
-            <span className={styles.locale}>{manifestStatus.locale}</span>
-            {manifestStatus.fromCache && <span className={styles.cacheBadge}>cached</span>}
-          </div>
+          {archived ? (
+            <>
+              <div
+                className={cx(styles.archiveGroup, styles.secondary)}
+                title={
+                  archivedFullDate
+                    ? `Archived manifest · ${archivedFullDate} · ${versionLabel}`
+                    : `Archived manifest · ${versionLabel}`
+                }
+              >
+                <span className={styles.archiveBadge}>Archived</span>
+                <span className={styles.archiveDate}>{archivedShortDate}</span>
+                <span className={styles.archiveBuild}>{versionLabel}</span>
+                {onReturnToLive && (
+                  <button
+                    type="button"
+                    className={styles.liveReset}
+                    onClick={onReturnToLive}
+                    title="Load Bungie's current Live manifest"
+                  >
+                    Return to Live
+                  </button>
+                )}
+              </div>
 
-          <span className={cx(styles.divider, styles.secondary)} aria-hidden="true" />
+              <div className={styles.archiveMobile}>
+                <span className={styles.archiveBadge}>Archived</span>
+                <span className={styles.archiveDate}>{archivedShortDate}</span>
+                {onReturnToLive && (
+                  <button
+                    type="button"
+                    className={styles.liveResetCompact}
+                    onClick={onReturnToLive}
+                    aria-label="Return to the Live manifest"
+                    title="Return to the Live manifest"
+                  >
+                    Live
+                  </button>
+                )}
+              </div>
 
-          <span
-            className={styles.indexed}
-            title={`${NUMBER_FORMAT.format(manifestStatus.indexedEntryCount)} indexed ${entryLabel}`}
-          >
-            {NUMBER_FORMAT.format(manifestStatus.indexedEntryCount)} {entryLabel} ·{' '}
-            {manifestStatus.loadedTableCount}/{manifestStatus.totalTableCount} tables
-          </span>
+              <span className={cx(styles.divider, styles.secondary)} aria-hidden="true" />
+
+              <span
+                className={cx(styles.indexed, styles.indexedArchived)}
+                title={`${NUMBER_FORMAT.format(manifestStatus.indexedEntryCount)} indexed ${entryLabel}`}
+              >
+                {NUMBER_FORMAT.format(manifestStatus.indexedEntryCount)} {entryLabel} ·{' '}
+                {manifestStatus.loadedTableCount}/{manifestStatus.totalTableCount} tables
+              </span>
+            </>
+          ) : (
+            <>
+              <div className={cx(styles.versionGroup, styles.secondary)} title={versionLabel}>
+                <span className={styles.version}>{versionLabel}</span>
+                <span className={styles.locale}>{manifestStatus.locale}</span>
+                {manifestStatus.fromCache && <span className={styles.cacheBadge}>cached</span>}
+              </div>
+
+              <span className={cx(styles.divider, styles.secondary)} aria-hidden="true" />
+
+              <span
+                className={styles.indexed}
+                title={`${NUMBER_FORMAT.format(manifestStatus.indexedEntryCount)} indexed ${entryLabel}`}
+              >
+                {NUMBER_FORMAT.format(manifestStatus.indexedEntryCount)} {entryLabel} ·{' '}
+                {manifestStatus.loadedTableCount}/{manifestStatus.totalTableCount} tables
+              </span>
+            </>
+          )}
         </>
       )}
 
@@ -117,9 +185,11 @@ export const StatusBar = memo(function StatusBar({
           appUpdateAvailable && styles.actionsWithUpdate,
         )}
       >
-        <button type="button" className={styles.barBtn} onClick={onCheckUpdates}>
-          Check updates
-        </button>
+        {!archived && (
+          <button type="button" className={styles.barBtn} onClick={onCheckUpdates}>
+            Check updates
+          </button>
+        )}
         {onOpenChangelog && (
           <button
             ref={changelogButtonRef}

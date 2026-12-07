@@ -324,6 +324,58 @@ describe('Select', () => {
     expect(popup().querySelectorAll('[role="option"]')).toHaveLength(0);
   });
 
+  it('renders a popup footer whose actions stay clickable', () => {
+    const onRetry = vi.fn();
+    renderSelect({
+      popupFooter: (
+        <div>
+          <span>Could not load versions</span>
+          <button type="button" onClick={onRetry}>Retry</button>
+        </div>
+      ),
+    });
+    act(() => trigger().click());
+
+    const footer = popup().querySelector<HTMLElement>('[data-select-footer]');
+    expect(footer?.textContent).toContain('Could not load versions');
+    const retry = footer?.querySelector<HTMLButtonElement>('button');
+    act(() => retry?.click());
+    expect(onRetry).toHaveBeenCalledOnce();
+    expect(document.querySelector('[data-select-popup]')).not.toBeNull();
+  });
+
+  it('lets keyboard users tab to and activate a footer action', () => {
+    const onChange = vi.fn();
+    const onRetry = vi.fn();
+    renderSelect({
+      searchable: true,
+      onChange,
+      popupFooter: (
+        <button type="button" onClick={onRetry}>
+          Retry
+        </button>
+      ),
+    });
+    act(() => trigger().click());
+
+    const input = popup().querySelector<HTMLInputElement>('[data-select-search]');
+    const retry = popup().querySelector<HTMLButtonElement>('[data-select-footer] button');
+    if (!input || !retry) throw new Error('Search or footer action was not rendered');
+
+    // Tab must not close the popup before the footer action can be reached.
+    expect(dispatchKey(input, 'Tab').defaultPrevented).toBe(false);
+    expect(document.querySelector('[data-select-popup]')).not.toBeNull();
+
+    // Enter on the footer must belong to the button, not the highlighted row.
+    retry.focus();
+    expect(dispatchKey(retry, 'Enter').defaultPrevented).toBe(false);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(document.querySelector('[data-select-popup]')).not.toBeNull();
+
+    act(() => retry.click());
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+
   it('closes on an outside press and activates the outside control on the next press', () => {
     renderSelect();
     act(() => trigger().click());

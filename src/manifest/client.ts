@@ -7,12 +7,12 @@
  */
 
 import type {
-  BungieLocale,
   ClarityDescriptionEntry,
   DefinitionDetailPayload,
   FilterCatalog,
   FuzzySearchOptions,
   GroupBy,
+  ManifestSource,
   ManifestStatus,
   QueryPrecedence,
   ResolvedSummaryEntry,
@@ -126,11 +126,19 @@ export function onCatalog(listener: Listener<FilterCatalog>): () => void {
 // ---------------------------------------------------------------------------
 
 export function init(
-  locale: BungieLocale,
+  locale: string,
   apiKey?: string,
   forceRefresh?: boolean,
+  source?: ManifestSource,
 ): Promise<ManifestStatus> {
-  const request: InitRequest = { type: 'init', id: ++nextId, locale, apiKey, forceRefresh };
+  const request: InitRequest = {
+    type: 'init',
+    id: ++nextId,
+    locale,
+    apiKey,
+    forceRefresh,
+    source,
+  };
   return send<InitRequest, ManifestStatus>(request);
 }
 

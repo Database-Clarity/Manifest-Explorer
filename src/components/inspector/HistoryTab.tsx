@@ -80,6 +80,14 @@ export interface HistoryTabProps {
   isLite?: boolean;
   /** Navigate directly to a release in `/history`, optionally focusing this item. */
   onOpenHistoryRelease?: (versionIndex: number, table: string, hash: number) => void;
+  /**
+   * Archived manifest pinned by the explorer. Revisions and compare options are
+   * clamped to this index because `currentData` is the historical snapshot, not
+   * the Live definition.
+   */
+  selectedVersionIndex?: number | null;
+  /** ISO date of the pinned archive version, for the compact archive note. */
+  selectedVersionDate?: string | null;
 }
 
 function formatDate(date: string, includeDay = true): string {
@@ -368,6 +376,8 @@ export const HistoryTab = memo(function HistoryTab({
   onCopy,
   isLite = false,
   onOpenHistoryRelease,
+  selectedVersionIndex = null,
+  selectedVersionDate = null,
 }: HistoryTabProps): ReactNode {
   const [result, setResult] = useState<ItemHistoryResult | null>(null);
   const [view, setView] = useState<HistoryView>('updates');
@@ -388,28 +398,57 @@ export const HistoryTab = memo(function HistoryTab({
     };
   }, [table, hash]);
 
+  /**
+   * In archive mode `currentData` is already the historical snapshot at
+   * `selectedVersionIndex`, so replaying revisions after that point would
+   * remove changes that had not happened yet (or double-reverse them). Clamp
+   * every revision and version the tab works with to the selected index.
+   */
+  const effectiveVersions = useMemo(() => {
+    const versions = result?.versions ?? [];
+    if (selectedVersionIndex === null) return versions;
+    return versions.filter((version) => version.i <= selectedVersionIndex);
+  }, [result, selectedVersionIndex]);
+  const effectiveRevisions = useMemo(() => {
+    const revisions = result?.revisions ?? [];
+    if (selectedVersionIndex === null) return revisions;
+    return revisions.filter((revision) => revision.v <= selectedVersionIndex);
+  }, [result, selectedVersionIndex]);
+  const newerLiveRevisionCount = useMemo(() => {
+    if (selectedVersionIndex === null) return 0;
+    return (result?.revisions ?? []).filter(
+      (revision) => revision.v > selectedVersionIndex,
+    ).length;
+  }, [result, selectedVersionIndex]);
+
   useEffect(() => {
     if (!result?.available) return;
-    const latestChange = result.revisions[0];
+    const latestChange = effectiveRevisions[0];
     const previousVersion = latestChange
-      ? [...result.versions]
+      ? [...effectiveVersions]
           .filter((version) => version.i < latestChange.v)
           .sort((a, b) => b.i - a.i)[0]
       : undefined;
-    const previousRevision = result.revisions[1];
-    const oldestRevision = result.revisions[result.revisions.length - 1];
+    const previousRevision = effectiveRevisions[1];
+    const oldestRevision = effectiveRevisions[effectiveRevisions.length - 1];
     const initialFrom =
-      previousVersion?.i ?? previousRevision?.v ?? oldestRevision?.v ?? result.versions[0]?.i;
+      previousVersion?.i ??
+      previousRevision?.v ??
+      oldestRevision?.v ??
+      // Version lists are chronological; without any revision start from the
+      // oldest available snapshot so the initial range still shows the full
+      // history up to the selected archive.
+      effectiveVersions[0]?.i;
     setFromVersion(initialFrom === undefined ? '' : String(initialFrom));
     setToVersion(CURRENT_VERSION);
     setExpandedVersion(
       prefersCompactHistory()
         ? null
-        : result.revisions.find((revision) => revision.k === 'm')?.v ??
-            result.revisions[0]?.v ??
+        : effectiveRevisions.find((revision) => revision.k === 'm')?.v ??
+            effectiveRevisions[0]?.v ??
             null,
     );
-  }, [result]);
+  }, [effectiveRevisions, effectiveVersions, result]);
 
   // One cache per `(table, hash, currentData, revisions)` scope. Snapshots are
   // detached clones from the history module, so they are safe to share between
@@ -419,14 +458,13 @@ export const HistoryTab = memo(function HistoryTab({
     const prefix = `${table}:${hash}:`;
     const snapshots = new Map<string, unknown>();
     const pairs = new Map<string, RevisionSnapshotPair>();
-    const revisions = result?.revisions ?? [];
 
     const getSnapshot = (version: number): unknown => {
       const key = `${prefix}${version}`;
       if (snapshots.has(key)) {
         return snapshots.get(key);
       }
-      const snapshot = reconstructRevisionSnapshot(currentData, revisions, version);
+      const snapshot = reconstructRevisionSnapshot(currentData, effectiveRevisions, version);
       snapshots.set(key, snapshot);
       return snapshot;
     };
@@ -437,7 +475,7 @@ export const HistoryTab = memo(function HistoryTab({
       if (cached) {
         return cached;
       }
-      const pair = reconstructRevisionPair(currentData, revisions, version);
+      const pair = reconstructRevisionPair(currentData, effectiveRevisions, version);
       pairs.set(key, pair);
       snapshots.set(key, pair.after);
       snapshots.set(`${prefix}${version - 1}`, pair.before);
@@ -445,7 +483,7 @@ export const HistoryTab = memo(function HistoryTab({
     };
 
     return { getSnapshot, getSnapshotPair };
-  }, [currentData, hash, result, table]);
+  }, [currentData, effectiveRevisions, hash, table]);
 
   const toggleRevision = useCallback((version: number) => {
     setExpandedVersion((current) => (current === version ? null : version));
@@ -467,19 +505,25 @@ export const HistoryTab = memo(function HistoryTab({
   const query = filter.trim().toLowerCase();
   const visibleRevisions = useMemo(() => {
     if (!result) return [];
-    return result.revisions.filter((revision) => {
+    return effectiveRevisions.filter((revision) => {
       if (!query) return true;
       return (revision.d ?? []).some((op) => op[1].toLowerCase().includes(query));
     });
-  }, [query, result]);
+  }, [effectiveRevisions, query, result]);
 
   const newestFirstVersions = useMemo(
-    () => [...(result?.versions ?? [])].sort((a, b) => b.i - a.i),
-    [result],
+    () => [...effectiveVersions].sort((a, b) => b.i - a.i),
+    [effectiveVersions],
   );
   const compareOptions = useMemo(
     () => [
-      { value: CURRENT_VERSION, label: 'Current live', keywords: 'current live' },
+      {
+        value: CURRENT_VERSION,
+        label: selectedVersionIndex === null ? 'Current live' : 'Selected version',
+        keywords: selectedVersionIndex === null
+          ? 'current live'
+          : `current selected archived${selectedVersionDate ? ` ${formatDate(selectedVersionDate)}` : ''}`,
+      },
       ...newestFirstVersions.map((version) => ({
         value: String(version.i),
         label: versionOptionLabel(version),
@@ -494,7 +538,7 @@ export const HistoryTab = memo(function HistoryTab({
         ].join(' '),
       })),
     ],
-    [newestFirstVersions],
+    [newestFirstVersions, selectedVersionDate, selectedVersionIndex],
   );
 
   const compareSnapshots = useMemo(() => {
@@ -539,11 +583,11 @@ export const HistoryTab = memo(function HistoryTab({
     );
   }
 
-  const hasRevisions = result.revisions.length > 0;
-  const oldestRevision = result.revisions[result.revisions.length - 1];
-  const newestRevision = result.revisions[0];
-  const summaryCount = `${result.revisions.length} ${
-    result.revisions.length === 1 ? 'update' : 'updates'
+  const hasRevisions = effectiveRevisions.length > 0;
+  const oldestRevision = effectiveRevisions[effectiveRevisions.length - 1];
+  const newestRevision = effectiveRevisions[0];
+  const summaryCount = `${effectiveRevisions.length} ${
+    effectiveRevisions.length === 1 ? 'update' : 'updates'
   }`;
   const summary =
     oldestRevision && newestRevision
@@ -553,6 +597,12 @@ export const HistoryTab = memo(function HistoryTab({
         )}`
       : 'No recorded updates';
   const compactSummary = oldestRevision && newestRevision ? summaryCount : summary;
+  const archiveDateLabel =
+    selectedVersionDate !== null
+      ? formatDate(selectedVersionDate)
+      : selectedVersionIndex !== null
+        ? 'the selected version'
+        : null;
 
   return (
     <div className={styles.historyTab} data-inspector-scroll="true">
@@ -600,13 +650,25 @@ export const HistoryTab = memo(function HistoryTab({
         </div>
       </header>
 
+      {newerLiveRevisionCount > 0 && (
+        <p className={styles.historyArchiveNote} role="note">
+          {newerLiveRevisionCount} newer{' '}
+          {newerLiveRevisionCount === 1 ? 'update' : 'updates'} in Live after{' '}
+          {archiveDateLabel ?? 'this version'}.
+        </p>
+      )}
+
       {!result.available ? (
         <div className={styles.emptyState}>
           Manifest history is available on the deployed site.
         </div>
       ) : !hasRevisions ? (
         <div className={styles.emptyState}>
-          No historical changes recorded for this definition.
+          {selectedVersionIndex !== null
+            ? `No historical changes recorded for this definition at or before ${
+                archiveDateLabel ?? 'this version'
+              }.`
+            : 'No historical changes recorded for this definition.'}
         </div>
       ) : view === 'updates' ? (
         <div className={styles.historyTimeline}>
@@ -616,12 +678,12 @@ export const HistoryTab = memo(function HistoryTab({
             visibleRevisions.map((revision, index) => {
               const nextOlder = visibleRevisions[index + 1];
               const hasGapAfter =
-                nextOlder && gapExists(result.versions, nextOlder.v, revision.v);
+                nextOlder && gapExists(effectiveVersions, nextOlder.v, revision.v);
               const hasGapBeforeFirst =
                 !nextOlder &&
                 oldestRevision &&
                 revision.v === oldestRevision.v &&
-                result.versions.some(
+                effectiveVersions.some(
                   (version) => version.gapBefore && version.i <= oldestRevision.v,
                 );
               return (

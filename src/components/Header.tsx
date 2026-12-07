@@ -23,6 +23,7 @@ import {
 } from '../data/changelogMeta';
 import type { BungieLocale } from '../types/manifest';
 import { BUNGIE_LOCALES } from '../types/manifest';
+import type { HistoryVersionMeta } from '../manifest/history';
 import { useCollectorStore } from '../stores/collector';
 import { useExplorerStore } from '../stores/explorer';
 import { useSettingsStore } from '../stores/settings';
@@ -61,6 +62,7 @@ import {
 import { SearchHistoryPopover } from './SearchHistoryPopover';
 import { consumeOutsidePress } from '../ui/Popover';
 import { Select } from '../ui/Select';
+import { ManifestVersionControl } from './version/ManifestVersionControl';
 import { useChangelogDocked } from './changelogDock';
 import dockStyles from './ChangelogDock.module.scss';
 import styles from './Header.module.scss';
@@ -102,6 +104,20 @@ export interface HeaderProps {
   diffCount: number;
   diffTabOpen: boolean;
   onOpenDiff: () => void;
+  /** Archived manifest pinned to the current Explorer session (`null` = Live). */
+  selectedVersionIndex?: number | null;
+  manifestVersions?: readonly HistoryVersionMeta[] | null;
+  manifestVersionsLoading?: boolean;
+  manifestVersionsError?: string | null;
+  /** Lazy-load the archive index the first time the version picker opens. */
+  onOpenManifestVersions?: () => void;
+  onRetryManifestVersions?: () => void;
+  onSelectManifestVersion?: (versionIndex: number | null) => void;
+  manifestVersionDate?: string | null;
+  manifestVersionBuild?: string | null;
+  liveBuildVersion?: string;
+  manifestSwitching?: boolean;
+  onSwitchToLiveManifest?: () => void;
 }
 
 type MenuName = 'brand' | 'filters' | 'collector' | 'settings';
@@ -182,6 +198,18 @@ export const Header = memo(function Header({
   diffCount,
   diffTabOpen,
   onOpenDiff,
+  selectedVersionIndex = null,
+  manifestVersions = null,
+  manifestVersionsLoading = false,
+  manifestVersionsError = null,
+  onOpenManifestVersions,
+  onRetryManifestVersions,
+  onSelectManifestVersion,
+  manifestVersionDate = null,
+  manifestVersionBuild = null,
+  liveBuildVersion = '',
+  manifestSwitching = false,
+  onSwitchToLiveManifest,
 }: HeaderProps): ReactNode {
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [hasUnseenChangelog, setHasUnseenChangelog] = useState(
@@ -1099,6 +1127,41 @@ export const Header = memo(function Header({
             title="Manifest language"
           />
 
+          {activePage !== 'history' && onSelectManifestVersion && (
+            <>
+              <ManifestVersionControl
+                variant="desktop"
+                className={styles.versionControl}
+                selectedVersionIndex={selectedVersionIndex}
+                versions={manifestVersions}
+                versionsLoading={manifestVersionsLoading}
+                versionsError={manifestVersionsError}
+                activeVersionDate={manifestVersionDate}
+                activeVersionBuild={manifestVersionBuild}
+                liveBuildVersion={liveBuildVersion}
+                switching={manifestSwitching}
+                onSelect={onSelectManifestVersion}
+                onOpen={onOpenManifestVersions ?? (() => {})}
+                onRetry={onRetryManifestVersions ?? (() => {})}
+              />
+              <ManifestVersionControl
+                variant="compact"
+                className={styles.versionControl}
+                selectedVersionIndex={selectedVersionIndex}
+                versions={manifestVersions}
+                versionsLoading={manifestVersionsLoading}
+                versionsError={manifestVersionsError}
+                activeVersionDate={manifestVersionDate}
+                activeVersionBuild={manifestVersionBuild}
+                liveBuildVersion={liveBuildVersion}
+                switching={manifestSwitching}
+                onSelect={onSelectManifestVersion}
+                onOpen={onOpenManifestVersions ?? (() => {})}
+                onRetry={onRetryManifestVersions ?? (() => {})}
+              />
+            </>
+          )}
+
           <button
             ref={collectorDesktopRef}
             type="button"
@@ -1216,6 +1279,7 @@ export const Header = memo(function Header({
             onClearCache={onClearCache}
             onLoadAllTables={onLoadAllTables}
             onLocaleChange={onLocaleChange}
+            onSwitchToLive={onSwitchToLiveManifest ?? (() => {})}
           />
         </Suspense>
       )}

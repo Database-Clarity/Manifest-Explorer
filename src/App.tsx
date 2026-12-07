@@ -15,6 +15,7 @@ import type {
   DefinitionDetailPayload,
   DefinitionRef,
   InspectorTab,
+  ManifestSource,
   ReverseReferenceResponse,
   SearchResultItem,
   UnnamedMode,
@@ -22,6 +23,14 @@ import type {
 } from './types/manifest';
 import type { ChangelogDialogProps } from './components/ChangelogDialog';
 import * as manifestClient from './manifest/client';
+import type { HistoryVersionMeta } from './manifest/history';
+import { fetchHistoryVersionsIndex } from './manifest/history';
+import {
+  findVersionByIndex,
+  formatManifestVersionDate,
+  hasFullArchiveManifest,
+  parseVersionIndexParam,
+} from './manifest/versionOptions';
 import { canonicalTableName, extractTableEntrySummary, getShortTableName } from './manifest/tables';
 import { useCollectorStore } from './stores/collector';
 import { useDiffBucketStore } from './stores/diffBucket';
@@ -130,9 +139,10 @@ interface HistoryTabState {
   mobileInspector?: true;
   mobileResultsBack?: true;
   diffActive?: true;
+  versionIndex?: number | null;
 }
 
-const EXPLORER_LINK_PARAMS = ['item', 'diffBase', 'diffTarget'];
+const EXPLORER_LINK_PARAMS = ['item', 'diffBase', 'diffTarget', 'v'];
 
 function isHistoryPath(pathname: string): boolean {
   return pathname === '/history' || pathname.startsWith('/history/');
@@ -158,6 +168,7 @@ function buildSearchHashUrl(
   deepSearch: boolean,
   table: string,
   unnamedMode: UnnamedMode | undefined,
+  selectedVersionIndex: number | null,
 ): string {
   const params = new URLSearchParams();
   if (query.length > 0) {
@@ -172,8 +183,49 @@ function buildSearchHashUrl(
   if (unnamedMode && unnamedMode !== 'auto') {
     params.set('unnamedMode', unnamedMode);
   }
+  if (selectedVersionIndex !== null) {
+    params.set('v', String(selectedVersionIndex));
+  }
   const queryString = params.toString();
   return queryString.length > 0 ? `#/?${queryString}` : '#/';
+}
+
+/** Read `v` from a hash URL (`#/?v=200`, `#/i/Table:1?v=200`). */
+function versionIndexFromHash(hash: string): number | null {
+  const marker = hash.indexOf('?');
+  if (marker === -1) return null;
+  return parseVersionIndexParam(new URLSearchParams(hash.slice(marker + 1)).get('v'));
+}
+
+function manifestBootKey(
+  locale: BungieLocale,
+  apiKey: string,
+  source: ManifestSource,
+  forceRefresh: boolean,
+): string {
+  const refresh = forceRefresh ? ':refresh' : '';
+  if (source.kind === 'archive') {
+    return `archive:${source.versionId}${refresh}`;
+  }
+  return `live:${locale}:${apiKey}${refresh}`;
+}
+
+function archiveSourceFromVersion(
+  version: HistoryVersionMeta,
+): Extract<ManifestSource, { kind: 'archive' }> {
+  return {
+    kind: 'archive',
+    versionIndex: version.i,
+    versionId: version.id,
+    version: version.version ?? version.id,
+    date: version.date,
+  };
+}
+
+interface ManifestBootRecord {
+  key: string;
+  source: ManifestSource;
+  promise: Promise<void>;
 }
 
 function isTextInputTarget(target: EventTarget | null): boolean {
@@ -370,6 +422,12 @@ export function App(): ReactNode {
   );
   const [appUpdateAvailable, setAppUpdateAvailable] = useState(false);
   const [appUpdateDismissed, setAppUpdateDismissed] = useState(false);
+  const [liveBuildVersion, setLiveBuildVersion] = useState('');
+  const [historyVersionsState, setHistoryVersionsState] = useState<{
+    versions: HistoryVersionMeta[] | null;
+    loading: boolean;
+    error: string | null;
+  }>({ versions: null, loading: false, error: null });
   const [isNarrowLayout, setIsNarrowLayout] = useState(
     () =>
       typeof window !== 'undefined' &&
@@ -383,6 +441,9 @@ export function App(): ReactNode {
   const lastManifestVersionRef = useRef(
     useExplorerStore.getState().manifestStatus.versionSignature,
   );
+  const historyVersionsRequestRef = useRef<Promise<void> | null>(null);
+  const historyVersionsLoadedRef = useRef(false);
+  const manifestActivationSeqRef = useRef(0);
 
   useEffect(() => {
     if (!changelogOpen) return;
@@ -458,6 +519,14 @@ export function App(): ReactNode {
   const manifestVersionSignature = useExplorerStore(
     (s) => s.manifestStatus.versionSignature,
   );
+  const manifestVersion = useExplorerStore((s) => s.manifestStatus.version);
+  const manifestVersionDate = useExplorerStore((s) => s.manifestStatus.versionDate);
+  const manifestSource = useExplorerStore((s) => s.manifestStatus.source);
+  const manifestActiveVersionIndex = useExplorerStore(
+    (s) => s.manifestStatus.versionIndex,
+  );
+  const selectedVersionIndex = useExplorerStore((s) => s.selectedVersionIndex);
+  const setSelectedVersionIndex = useExplorerStore((s) => s.setSelectedVersionIndex);
   const totalMatches = useExplorerStore((s) => s.totalMatches);
   const sessionsCount = useExplorerStore((s) => s.sessions.length);
   const sessionRefSignature = useExplorerStore((s) => getSessionRefSignature(s.sessions));
@@ -576,6 +645,45 @@ export function App(): ReactNode {
     }
   }, []);
 
+  /**
+   * Load `/api/history/versions` once. The archive tab and the version picker
+   * share this promise; failures are retryable without a page reload.
+   */
+  const loadHistoryVersions = useCallback((): Promise<void> => {
+    if (historyVersionsLoadedRef.current) return Promise.resolve();
+    if (historyVersionsRequestRef.current) return historyVersionsRequestRef.current;
+    setHistoryVersionsState((current) => ({ ...current, loading: true, error: null }));
+    const request = fetchHistoryVersionsIndex()
+      .then((index) => {
+        const versions = [...index.versions];
+        historyVersionsLoadedRef.current = true;
+        setHistoryVersionsState({ versions, loading: false, error: null });
+      })
+      .catch((error: unknown) => {
+        setHistoryVersionsState((current) => ({
+          ...current,
+          loading: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : 'Unable to load archived manifest versions.',
+        }));
+      })
+      .finally(() => {
+        if (historyVersionsRequestRef.current === request) {
+          historyVersionsRequestRef.current = null;
+        }
+      });
+    historyVersionsRequestRef.current = request;
+    return request;
+  }, []);
+
+  const retryHistoryVersions = useCallback((): void => {
+    historyVersionsLoadedRef.current = false;
+    historyVersionsRequestRef.current = null;
+    void loadHistoryVersions();
+  }, [loadHistoryVersions]);
+
   const syncBrowserHistory = useCallback((mode: 'replace' | 'push', fromResults = false) => {
     cancelPendingQueryHistory();
     if (isHistoryPath(window.location.pathname)) return;
@@ -587,12 +695,16 @@ export function App(): ReactNode {
             st.deepSearch,
             st.filters.table,
             st.filters.unnamedMode,
+            st.selectedVersionIndex,
           )
         : st.buildHashUrl();
     const active =
       st.activeSessionIndex >= 0 ? st.sessions[st.activeSessionIndex] : undefined;
     const previousState = window.history.state as HistoryTabState | null;
-    const historyState: HistoryTabState = { manifestExplorer: true };
+    const historyState: HistoryTabState = {
+      manifestExplorer: true,
+      versionIndex: st.selectedVersionIndex,
+    };
     if (active && (!isNarrowLayout || st.mobileInspectorOpen)) {
       historyState.sessionId = active.id;
       historyState.historyIndex = active.historyIndex;
@@ -726,19 +838,32 @@ export function App(): ReactNode {
       const state = event.state as HistoryTabState | null;
       if (!state?.manifestExplorer) {
         hydrateFromHashUrl(explorerLocationHash());
-      } else if (isMobile && !state.mobileInspector) {
-        // Results and inspector entries share the same workspace and tab group.
-        setMobileInspectorOpen(false);
       } else {
-        const restored = !state.sessionId || (typeof state.historyIndex === 'number' &&
-          restoreHistoryPoint(state.sessionId, state.historyIndex));
-        if (!restored) {
-          hydrateFromHashUrl(explorerLocationHash());
+        if (isMobile && !state.mobileInspector) {
+          // Results and inspector entries share the same workspace and tab group.
+          setMobileInspectorOpen(false);
         } else {
-          const diff = useDiffBucketStore.getState();
-          if (state.diffActive) diff.openDiffTab();
-          else diff.blurDiffTab();
-          if (isMobile) setMobileInspectorOpen(true);
+          const restored = !state.sessionId || (typeof state.historyIndex === 'number' &&
+            restoreHistoryPoint(state.sessionId, state.historyIndex));
+          if (!restored) {
+            hydrateFromHashUrl(explorerLocationHash());
+          } else {
+            const diff = useDiffBucketStore.getState();
+            if (state.diffActive) diff.openDiffTab();
+            else diff.blurDiffTab();
+            if (isMobile) setMobileInspectorOpen(true);
+          }
+        }
+
+        // Restore the pinned archive version with the rest of this history
+        // point so browser Back/Forward walks manifest versions too. Entries
+        // written before version switching existed fall back to the URL.
+        const nextVersion =
+          state.versionIndex === undefined
+            ? versionIndexFromHash(window.location.hash)
+            : state.versionIndex;
+        if (nextVersion !== useExplorerStore.getState().selectedVersionIndex) {
+          setSelectedVersionIndex(nextVersion);
         }
       }
 
@@ -775,6 +900,7 @@ export function App(): ReactNode {
     hydrateFromHashUrl,
     restoreHistoryPoint,
     setMobileInspectorOpen,
+    setSelectedVersionIndex,
     syncBrowserHistory,
   ]);
 
@@ -785,7 +911,13 @@ export function App(): ReactNode {
       return;
     }
     const nextHash = isNarrowLayout && !mobileInspectorOpen
-      ? buildSearchHashUrl(useExplorerStore.getState().query, deepSearch, filters.table, filters.unnamedMode)
+      ? buildSearchHashUrl(
+          useExplorerStore.getState().query,
+          deepSearch,
+          filters.table,
+          filters.unnamedMode,
+          selectedVersionIndex,
+        )
       : buildHashUrl();
     if (window.location.hash !== nextHash) {
       syncBrowserHistory('replace');
@@ -804,6 +936,7 @@ export function App(): ReactNode {
     diffTargetKey,
     isNarrowLayout,
     mobileInspectorOpen,
+    selectedVersionIndex,
     buildHashUrl,
     syncBrowserHistory,
   ]);
@@ -868,37 +1001,69 @@ export function App(): ReactNode {
   }, [commitSearch, isHistoryRoute, setSearching, syncBrowserHistory, scheduleQueryHistorySync]);
 
   // Worker subscriptions + boot
-  const manifestBootRef = useRef<{
-    locale: BungieLocale;
-    apiKey: string;
-    promise: Promise<void>;
-  } | null>(null);
+  const manifestBootRef = useRef<ManifestBootRecord | null>(null);
+  /** Source the worker actually finished booting last (not the optimistic UI). */
+  const activeManifestSourceRef = useRef<ManifestSource>({ kind: 'live' });
+  const archiveLocaleNoticeRef = useRef<number | null>(null);
+
   const bootManifest = useCallback(
-    (targetLocale: BungieLocale, apiKey: string, forceRefresh = false): Promise<void> => {
+    (
+      targetLocale: BungieLocale,
+      apiKey: string,
+      forceRefresh = false,
+      source: ManifestSource = { kind: 'live' },
+    ): Promise<void> => {
       const trimmedKey = apiKey.trim();
+      const key = manifestBootKey(targetLocale, trimmedKey, source, forceRefresh);
       const current = manifestBootRef.current;
-      if (!forceRefresh && current?.locale === targetLocale && current.apiKey === trimmedKey) {
+      if (!forceRefresh && current?.key === key) {
         return current.promise;
       }
+      const previous = current;
+      let performed = false;
       const promise = (async () => {
-        await manifestClient.init(targetLocale, trimmedKey || undefined, forceRefresh);
+        // The worker processes async init requests concurrently; serialize
+        // boots so a fast second pick can never interleave with the first and
+        // leave the engine on the wrong manifest.
+        if (previous) await previous.promise.catch(() => undefined);
+        // Yield once so the boot record below is installed before the first
+        // (record-less) boot checks whether it is still the latest request.
+        await Promise.resolve();
+        // A newer pick replaced this queued boot: skip the stale download and
+        // let the latest request run when its turn comes.
+        if (manifestBootRef.current?.key !== key) return;
+        performed = true;
+        await manifestClient.init(
+          targetLocale,
+          trimmedKey || undefined,
+          forceRefresh,
+          source,
+        );
       })();
-      manifestBootRef.current = { locale: targetLocale, apiKey: trimmedKey, promise };
-      void promise.catch((err: unknown) => {
-        if (manifestBootRef.current?.promise !== promise) return;
-        manifestBootRef.current = null;
-        const msg = err instanceof Error ? err.message : 'Failed to load manifest.';
-        setManifestStatus({ phase: 'error', error: msg });
-        setSearching(false);
-        pushNotice({ tone: 'danger', message: msg });
-      });
+      manifestBootRef.current = { key, source, promise };
+      void promise
+        .then(() => {
+          if (performed) activeManifestSourceRef.current = source;
+        })
+        .catch((err: unknown) => {
+          if (manifestBootRef.current?.promise !== promise) return;
+          // Archive failures leave the worker's previous manifest untouched;
+          // restoring the previous boot record keeps dedupe coherent while the
+          // activation effect rolls the pinned version back.
+          manifestBootRef.current = previous;
+          if (source.kind !== 'live') return;
+          const msg = err instanceof Error ? err.message : 'Failed to load manifest.';
+          setManifestStatus({ phase: 'error', error: msg });
+          setSearching(false);
+          pushNotice({ tone: 'danger', message: msg });
+        });
       return promise;
     },
     [pushNotice, setManifestStatus, setSearching],
   );
 
-  const ensureManifestInitialized = useCallback(
-    () => bootManifest(locale, bungieApiKey),
+  const ensureLiveManifestInitialized = useCallback(
+    () => bootManifest(locale, bungieApiKey, false, { kind: 'live' }),
     [bootManifest, bungieApiKey, locale],
   );
 
@@ -926,19 +1091,267 @@ export function App(): ReactNode {
     };
   }, [setManifestStatus, setTables, setFilterCatalog]);
 
+  const selectedVersion = useMemo(
+    () =>
+      selectedVersionIndex !== null && historyVersionsState.versions
+        ? findVersionByIndex(historyVersionsState.versions, selectedVersionIndex)
+        : undefined,
+    [historyVersionsState.versions, selectedVersionIndex],
+  );
+  const selectedVersionDate =
+    selectedVersion?.date ??
+    (manifestSource === 'archive' && manifestActiveVersionIndex === selectedVersionIndex
+      ? manifestVersionDate ?? null
+      : null);
+  const selectedVersionBuild =
+    selectedVersion?.version ??
+    (manifestSource === 'archive' && manifestActiveVersionIndex === selectedVersionIndex
+      ? manifestVersion || null
+      : null);
+
+  // Eagerly fetch the archive index when a shared `?v=` link is asking for a
+  // version we cannot validate yet.
   useEffect(() => {
-    if (!isHistoryRoute) void ensureManifestInitialized();
-  }, [isHistoryRoute, ensureManifestInitialized]);
+    if (selectedVersionIndex !== null) void loadHistoryVersions();
+  }, [loadHistoryVersions, selectedVersionIndex]);
+
+  // Gentle idle prefetch once the Live manifest is usable; the picker still
+  // loads the index on demand if this has not finished.
+  useEffect(() => {
+    if (isHistoryRoute || selectedVersionIndex !== null) return;
+    if (
+      historyVersionsState.versions ||
+      historyVersionsState.loading ||
+      historyVersionsState.error
+    ) {
+      return;
+    }
+    if (manifestSource === 'archive' || manifestPhase !== 'ready' || manifestLocale !== locale) {
+      return;
+    }
+    const idleWindow = window as Window & {
+      requestIdleCallback?: (
+        callback: () => void,
+        options?: { timeout: number },
+      ) => number;
+      cancelIdleCallback?: (handle: number) => void;
+    };
+    let idleHandle: number | null = null;
+    let timer: number | null = null;
+    const prefetch = (): void => {
+      void loadHistoryVersions();
+    };
+    if (idleWindow.requestIdleCallback) {
+      idleHandle = idleWindow.requestIdleCallback(prefetch, { timeout: 2500 });
+    } else {
+      timer = window.setTimeout(prefetch, 1500);
+    }
+    return () => {
+      if (idleHandle !== null) idleWindow.cancelIdleCallback?.(idleHandle);
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [
+    historyVersionsState.error,
+    historyVersionsState.loading,
+    historyVersionsState.versions,
+    isHistoryRoute,
+    loadHistoryVersions,
+    locale,
+    manifestLocale,
+    manifestPhase,
+    manifestSource,
+    selectedVersionIndex,
+  ]);
+
+  // A shared/pasted version must belong to the index AND ship a full snapshot.
+  // Pre-February-2020 sqlite captures only have diff data, so they fall back to
+  // Live with a notice that points at the History page.
+  useEffect(() => {
+    if (isHistoryRoute || selectedVersionIndex === null) return;
+    if (!historyVersionsState.versions) {
+      if (historyVersionsState.error) {
+        setSelectedVersionIndex(null);
+        syncBrowserHistory('replace');
+        pushNotice({
+          tone: 'warn',
+          message:
+            'Could not verify that archived manifest version — showing the Live manifest instead.',
+        });
+      }
+      return;
+    }
+    const version = findVersionByIndex(historyVersionsState.versions, selectedVersionIndex);
+    if (version && hasFullArchiveManifest(version)) return;
+    setSelectedVersionIndex(null);
+    syncBrowserHistory('replace');
+    pushNotice({
+      tone: 'warn',
+      message: version
+        ? `${formatManifestVersionDate(version.date)} only has diff data (pre-February 2020). Showing Live — open History to inspect that release.`
+        : 'That archived manifest version is no longer available. Showing the Live manifest.',
+    });
+  }, [
+    historyVersionsState.error,
+    historyVersionsState.versions,
+    isHistoryRoute,
+    pushNotice,
+    selectedVersionIndex,
+    setSelectedVersionIndex,
+    syncBrowserHistory,
+  ]);
+
+  // Keep the worker aligned with the pinned version (or Live). This also
+  // re-activates an archive after the History page borrowed the worker for its
+  // Live diff reconstruction.
+  useEffect(() => {
+    if (isHistoryRoute) return;
+    const seq = ++manifestActivationSeqRef.current;
+    // The URL hydration effect runs before this one in the same commit; read
+    // the store so a shared `?v=` link never starts a throwaway Live boot.
+    const targetVersionIndex = useExplorerStore.getState().selectedVersionIndex;
+
+    if (targetVersionIndex === null) {
+      archiveLocaleNoticeRef.current = null;
+      void bootManifest(locale, bungieApiKey, false, { kind: 'live' }).catch(
+        () => undefined,
+      );
+      return;
+    }
+
+    const versions = historyVersionsState.versions;
+    if (!versions) {
+      void loadHistoryVersions();
+      return;
+    }
+    const version = findVersionByIndex(versions, targetVersionIndex);
+    if (!version || !hasFullArchiveManifest(version)) return;
+
+    const source = archiveSourceFromVersion(version);
+    const activeSource = activeManifestSourceRef.current;
+    const status = useExplorerStore.getState().manifestStatus;
+    if (
+      activeSource.kind === 'archive' &&
+      activeSource.versionId === source.versionId &&
+      status.source === 'archive' &&
+      status.versionIndex === targetVersionIndex &&
+      status.versionSignature.length > 0 &&
+      status.phase !== 'error'
+    ) {
+      return;
+    }
+
+    if (status.source !== 'archive' || status.versionIndex !== targetVersionIndex) {
+      // Revisions and diffs from the previous manifest are meaningless now.
+      searchSeqRef.current++;
+      const explorer = useExplorerStore.getState();
+      if (isDeepSearchActive(explorer.query, explorer.deepSearch)) {
+        manifestClient.cancelDeepSearch();
+      }
+      const diff = useDiffBucketStore.getState();
+      diff.clearAll();
+      if (diff.diffTabOpen) diff.closeDiffTab();
+      // Results and dates belong to the outgoing manifest. Clear them now and
+      // hold the boot skeleton until the new manifest has been searched, so
+      // Live rows can never be read as if they came from the archive.
+      explorer.setSearchResults([], 0, 0);
+      setSearching(true);
+    }
+
+    void bootManifest('en', bungieApiKey, false, source)
+      .then(() => {
+        if (seq !== manifestActivationSeqRef.current) return;
+        if (locale !== 'en' && archiveLocaleNoticeRef.current !== version.i) {
+          archiveLocaleNoticeRef.current = version.i;
+          pushNotice({
+            tone: 'info',
+            message:
+              'Archived manifests are English-only — this version is shown in English.',
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        if (seq !== manifestActivationSeqRef.current) return;
+        const previous = activeManifestSourceRef.current;
+        const previousIndex = previous.kind === 'archive' ? previous.versionIndex : null;
+        setSelectedVersionIndex(previousIndex);
+        setSearching(false);
+        syncBrowserHistory('replace');
+        const reason = error instanceof Error ? error.message : '';
+        pushNotice({
+          tone: 'danger',
+          message: `Could not load the ${formatManifestVersionDate(
+            version.date,
+          )} archived manifest${reason ? ` (${reason})` : ''}. Kept the previous manifest.`,
+        });
+        // The worker may have already reset its tables before a late archive
+        // fetch failed. Re-boot the previous source to guarantee the kept
+        // manifest is intact rather than trusting the old boot record.
+        const previousLocale = previous.kind === 'archive' ? 'en' : locale;
+        manifestBootRef.current = null;
+        void bootManifest(previousLocale, bungieApiKey, false, previous).catch(
+          (rollbackError: unknown) => {
+            // Live failures already set the error state inside bootManifest.
+            if (previous.kind !== 'archive') return;
+            const detail =
+              rollbackError instanceof Error ? rollbackError.message : '';
+            setManifestStatus({
+              phase: 'error',
+              error: `Could not restore the previous archived manifest${detail ? ` (${detail})` : ''}.`,
+            });
+            pushNotice({
+              tone: 'danger',
+              message:
+                'The previous manifest could not be restored. Reload the page to try again.',
+            });
+          },
+        );
+      });
+  }, [
+    bungieApiKey,
+    bootManifest,
+    historyVersionsState.versions,
+    isHistoryRoute,
+    loadHistoryVersions,
+    locale,
+    manifestActiveVersionIndex,
+    manifestPhase,
+    manifestSource,
+    pushNotice,
+    selectedVersionIndex,
+    setManifestStatus,
+    setSearching,
+    setSelectedVersionIndex,
+    syncBrowserHistory,
+  ]);
 
   useEffect(
     () => startAppUpdateWatcher(markAppUpdateAvailable),
     [markAppUpdateAvailable],
   );
 
+  // Remember the last Live build so the picker's Live row keeps useful context
+  // while an archived version is active.
+  useEffect(() => {
+    if (manifestSource !== 'archive' && manifestVersion.length > 0) {
+      setLiveBuildVersion((current) =>
+        current === manifestVersion ? current : manifestVersion,
+      );
+    }
+  }, [manifestSource, manifestVersion]);
+
   const manifestReady =
     !isHistoryRoute &&
-    manifestLocale === locale &&
+    (selectedVersionIndex === null
+      ? manifestSource !== 'archive' && manifestLocale === locale
+      : manifestSource === 'archive' &&
+        manifestActiveVersionIndex === selectedVersionIndex) &&
     (manifestIndexedEntryCount > 0 || manifestPhase === 'ready');
+
+  const manifestSwitching =
+    selectedVersionIndex === null
+      ? manifestSource === 'archive'
+      : manifestSource !== 'archive' ||
+        manifestActiveVersionIndex !== selectedVersionIndex;
 
   useLayoutEffect(() => {
     if (lastManifestVersionRef.current === manifestVersionSignature) {
@@ -1143,6 +1556,7 @@ export function App(): ReactNode {
     manifestReady,
     manifestIndexedEntryCount,
     manifestPhase,
+    manifestVersionSignature,
     setSearchResults,
     setSearching,
   ]);
@@ -1635,7 +2049,9 @@ export function App(): ReactNode {
 
   const handleLoadAllTables = useCallback(() => {
     pushNotice({ tone: 'info', message: 'Loading remaining manifest tables…' });
-    const ready = isHistoryRoute ? bootManifest(locale, bungieApiKey) : Promise.resolve();
+    const ready = isHistoryRoute
+      ? bootManifest(locale, bungieApiKey, false, { kind: 'live' })
+      : Promise.resolve();
     void ready
       .then(() => manifestClient.loadAllTables())
       .then(() => {
@@ -1652,13 +2068,23 @@ export function App(): ReactNode {
   }, [bootManifest, bungieApiKey, isHistoryRoute, locale, pushNotice]);
 
   const handleCheckUpdates = useCallback(() => {
+    if (useExplorerStore.getState().manifestStatus.source === 'archive') {
+      pushNotice({
+        tone: 'info',
+        message:
+          'Archived manifests never update. Return to Live to check Bungie for a newer manifest.',
+      });
+      return;
+    }
     void checkForAppUpdate().then((result) => {
       if (result.updateAvailable && result.latestBuildId) {
         markAppUpdateAvailable(result.latestBuildId);
       }
     });
 
-    const ready = isHistoryRoute ? bootManifest(locale, bungieApiKey) : Promise.resolve();
+    const ready = isHistoryRoute
+      ? bootManifest(locale, bungieApiKey, false, { kind: 'live' })
+      : Promise.resolve();
     void ready
       .then(() => manifestClient.checkForUpdates())
       .then((res) => {
@@ -1669,7 +2095,16 @@ export function App(): ReactNode {
             tone: 'info',
             message: 'New Destiny 2 manifest version available',
             actionLabel: 'Update now',
-            onAction: () => bootManifest(locale, bungieApiKey, true),
+            onAction: () => {
+              // Updating always means Live; an archived pin would otherwise
+              // re-activate on the next effect pass and discard the refresh.
+              const explorer = useExplorerStore.getState();
+              if (explorer.selectedVersionIndex !== null) {
+                explorer.setSelectedVersionIndex(null);
+                syncBrowserHistory('replace');
+              }
+              void bootManifest(locale, bungieApiKey, true);
+            },
           });
         } else {
           const currentVer = useExplorerStore.getState().manifestStatus.version;
@@ -1685,7 +2120,15 @@ export function App(): ReactNode {
           message: err instanceof Error ? err.message : 'Update check failed.',
         });
       });
-  }, [bootManifest, bungieApiKey, isHistoryRoute, locale, markAppUpdateAvailable, pushNotice]);
+  }, [
+    bootManifest,
+    bungieApiKey,
+    isHistoryRoute,
+    locale,
+    markAppUpdateAvailable,
+    pushNotice,
+    syncBrowserHistory,
+  ]);
 
   const handleReloadApp = useCallback(() => {
     // Reloading the current document naturally retains its URL hash.
@@ -1711,27 +2154,80 @@ export function App(): ReactNode {
     clearInspectorCaches();
     detailLoadedTableCounts.clear();
     detailRefreshInFlight.clear();
+    const source: ManifestSource = selectedVersion
+      ? archiveSourceFromVersion(selectedVersion)
+      : { kind: 'live' };
+    const targetLocale = source.kind === 'archive' ? 'en' : locale;
     void manifestClient
       .clearCache()
       .then(() => {
         pushNotice({ tone: 'info', message: 'Cleared manifest cache' });
-        bootManifest(locale, bungieApiKey, true);
+        void bootManifest(targetLocale, bungieApiKey, true, source).catch(() => undefined);
       })
       .catch(() => {
         pushNotice({ tone: 'danger', message: 'Failed to clear cache.' });
       });
-  }, [bootManifest, bungieApiKey, locale, pushNotice]);
+  }, [bootManifest, bungieApiKey, locale, pushNotice, selectedVersion]);
 
   const handleLocaleChange = useCallback(
     (nextLocale: BungieLocale) => {
       clearInspectorCaches();
       detailLoadedTableCounts.clear();
       detailRefreshInFlight.clear();
+      const explorer = useExplorerStore.getState();
+      const leavingArchive = nextLocale !== 'en' && explorer.selectedVersionIndex !== null;
+      if (leavingArchive) {
+        explorer.setSelectedVersionIndex(null);
+        syncBrowserHistory('replace');
+      }
       setLocale(nextLocale);
-      pushNotice({ tone: 'info', message: `Switched language to ${nextLocale}` });
+      pushNotice({
+        tone: 'info',
+        message: leavingArchive
+          ? `Switched to the Live manifest — archived versions are English-only (${nextLocale}).`
+          : `Switched language to ${nextLocale}`,
+      });
     },
-    [pushNotice, setLocale],
+    [pushNotice, setLocale, syncBrowserHistory],
   );
+
+  /** Explicit version picks push a browser history point; fallbacks replace. */
+  const handleSelectManifestVersion = useCallback(
+    (versionIndex: number | null) => {
+      const explorer = useExplorerStore.getState();
+      if (versionIndex === explorer.selectedVersionIndex) return;
+      if (versionIndex !== null) {
+        const version = historyVersionsState.versions
+          ? findVersionByIndex(historyVersionsState.versions, versionIndex)
+          : undefined;
+        if (version && !hasFullArchiveManifest(version)) {
+          pushNotice({
+            tone: 'warn',
+            message: `${formatManifestVersionDate(version.date)} only has diff data (pre-February 2020). Open History to inspect that release.`,
+          });
+          return;
+        }
+      }
+      explorer.setSelectedVersionIndex(versionIndex);
+      syncBrowserHistory('push');
+    },
+    [historyVersionsState.versions, pushNotice, syncBrowserHistory],
+  );
+
+  const handleReturnToLiveManifest = useCallback(() => {
+    const explorer = useExplorerStore.getState();
+    if (explorer.selectedVersionIndex !== null) {
+      handleSelectManifestVersion(null);
+    }
+    // The History page skips the explorer's activation effect and may leave the
+    // worker on an archive even after the pin is gone. The button must always
+    // mean "the worker serves Live", not merely "the URL has no `v`".
+    if (explorer.manifestStatus.source === 'archive') {
+      void bootManifest(locale, bungieApiKey, false, { kind: 'live' }).catch(
+        () => undefined,
+      );
+    }
+  }, [bootManifest, bungieApiKey, handleSelectManifestVersion, locale]);
 
   const handleOpenResult = useCallback(
     (item: SearchResultItem) => {
@@ -1903,10 +2399,25 @@ export function App(): ReactNode {
   }, [handleJumpToHistoryIndex]);
 
   const handleOpenHelp = useCallback(() => setHelpOpen(true), []);
-  const handleRetryBoot = useCallback(
-    () => bootManifest(locale, bungieApiKey, true),
-    [bootManifest, bungieApiKey, locale],
-  );
+  const handleRetryBoot = useCallback(() => {
+    // Retry the version the URL/store currently asks for, not merely the last
+    // source that happened to boot successfully.
+    const selected = useExplorerStore.getState().selectedVersionIndex;
+    const version =
+      selected !== null && historyVersionsState.versions
+        ? findVersionByIndex(historyVersionsState.versions, selected)
+        : undefined;
+    const source: ManifestSource =
+      version && hasFullArchiveManifest(version)
+        ? archiveSourceFromVersion(version)
+        : { kind: 'live' };
+    return bootManifest(
+      source.kind === 'archive' ? 'en' : locale,
+      bungieApiKey,
+      true,
+      source,
+    );
+  }, [bootManifest, bungieApiKey, historyVersionsState.versions, locale]);
   const handleLoadFullItem = useCallback(() => {
     if (currentRef) {
       loadFullForCurrent(currentRef, detailSeqRef.current);
@@ -2173,9 +2684,25 @@ export function App(): ReactNode {
         diffCount={diffBucketItems.length}
         diffTabOpen={diffTabOpen}
         onOpenDiff={handleOpenDiffFromMenu}
+        selectedVersionIndex={selectedVersionIndex}
+        manifestVersions={historyVersionsState.versions}
+        manifestVersionsLoading={historyVersionsState.loading}
+        manifestVersionsError={historyVersionsState.error}
+        onOpenManifestVersions={() => {
+          void loadHistoryVersions();
+        }}
+        onRetryManifestVersions={retryHistoryVersions}
+        onSelectManifestVersion={handleSelectManifestVersion}
+        manifestVersionDate={selectedVersionDate}
+        manifestVersionBuild={selectedVersionBuild}
+        liveBuildVersion={liveBuildVersion}
+        manifestSwitching={manifestSwitching}
+        onSwitchToLiveManifest={handleReturnToLiveManifest}
       />
 
-      {appUpdateAvailable && !appUpdateDismissed && (
+      {appUpdateAvailable &&
+        !appUpdateDismissed &&
+        manifestSource !== 'archive' && (
         <section className={styles.updateNotice} role="status" aria-live="polite">
           <p className={styles.updateNoticeMessage}>
             A new version of Manifest Explorer is available.
@@ -2214,7 +2741,7 @@ export function App(): ReactNode {
               versionIndex={historyVersionIndex}
               onSelectVersion={selectHistoryVersion}
               onNavigateExplorer={navigateExplorerDefinition}
-              ensureManifestInitialized={ensureManifestInitialized}
+              ensureManifestInitialized={ensureLiveManifestInitialized}
             />
           </Suspense>
         ) : (
@@ -2259,8 +2786,8 @@ export function App(): ReactNode {
                   railWidth={effectiveRailWidth}
                   onResize={handleResultsResize}
                   currentRef={currentRef}
-                  detail={detail}
-                  loading={detailLoading}
+                  detail={manifestSwitching ? null : detail}
+                  loading={manifestSwitching || detailLoading}
                   loadingFull={loadingFull}
                   error={detailError}
                   variants={variants}
@@ -2295,6 +2822,9 @@ export function App(): ReactNode {
                   onRetry={handleRetryDetail}
                   onOpenHistoryRelease={handleOpenHistoryRelease}
                   onCloseMobileInspector={handleCloseMobileInspector}
+                  selectedVersionIndex={selectedVersionIndex}
+                  selectedVersionDate={selectedVersionDate}
+                  onReturnToLive={handleReturnToLiveManifest}
                 />
               </Suspense>
             )}
@@ -2309,6 +2839,8 @@ export function App(): ReactNode {
         onReloadApp={handleReloadApp}
         onOpenChangelog={handleOpenChangelog}
         hasUnseenChangelog={changelogState.unseenVersions.length > 0}
+        archivedVersionDate={selectedVersionDate}
+        onReturnToLive={handleReturnToLiveManifest}
       />
 
       {helpOpen && (

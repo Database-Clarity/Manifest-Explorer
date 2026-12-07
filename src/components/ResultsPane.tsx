@@ -218,14 +218,28 @@ function formatUtcMonth(epochMs: number): string {
   return label;
 }
 
-function resultDateDisplay(
+export function resultDateDisplay(
   item: SearchResultItem,
   sortMode: SortMode,
   versionDates: readonly number[],
+  selectedVersionIndex: number | null = null,
 ): ResultDateDisplay | null {
   if (!isDateSort(sortMode)) return null;
   const isRelease = sortMode === 'release-desc' || sortMode === 'release-asc';
-  const versionIndex = isRelease ? item.firstVersionIndex : item.lastVersionIndex;
+  let versionIndex = isRelease ? item.firstVersionIndex : item.lastVersionIndex;
+  if (selectedVersionIndex !== null) {
+    if (versionIndex !== undefined && versionIndex > selectedVersionIndex) {
+      if (isRelease) {
+        return {
+          label: '—',
+          title: 'Not present in this manifest version',
+        };
+      }
+      // The archive manifest only contains state through the selected version;
+      // a later Live change must not be presented as already applied here.
+      versionIndex = selectedVersionIndex;
+    }
+  }
   const timestamp =
     versionIndex !== undefined && Number.isInteger(versionIndex) && versionIndex >= 0
       ? versionDates[versionIndex]
@@ -250,7 +264,9 @@ function resultDateDisplay(
   return {
     label,
     dateTime: date.toISOString(),
-    title: `${isRelease ? 'Released' : 'Updated'}${inferred ? ' on or before' : ''} ${month} (UTC)`,
+    title: `${isRelease ? 'Released' : 'Updated'}${inferred ? ' on or before' : ''} ${month} (UTC)${
+      selectedVersionIndex !== null && !isRelease ? ' · as of this archived version' : ''
+    }`,
   };
 }
 
@@ -825,6 +841,10 @@ export const ResultsPane = memo(function ResultsPane({
   );
   const versionDates = useExplorerStore((state) => state.versionDates);
   const entryDatesStatus = useExplorerStore((state) => state.entryDatesStatus);
+  const selectedVersionIndex = useExplorerStore((state) => state.selectedVersionIndex);
+  const manifestVersionSignature = useExplorerStore(
+    (state) => state.manifestStatus.versionSignature,
+  );
   const setQuery = useExplorerStore((state) => state.setQuery);
   const setTableFilter = useExplorerStore((state) => state.setTableFilter);
   const setFilters = useExplorerStore((state) => state.setFilters);
@@ -865,8 +885,27 @@ export const ResultsPane = memo(function ResultsPane({
   const appliedQuery = appliedSearch?.query;
   const appliedDeepToggle = appliedSearch?.deepSearch;
   const scrollScopeKey = useMemo(
-    () => JSON.stringify([appliedQuery, appliedDeepToggle, sortMode, viewMode, groupBy, filters]),
-    [appliedQuery, appliedDeepToggle, sortMode, viewMode, groupBy, filters],
+    () =>
+      JSON.stringify([
+        appliedQuery,
+        appliedDeepToggle,
+        sortMode,
+        viewMode,
+        groupBy,
+        filters,
+        selectedVersionIndex,
+        manifestVersionSignature,
+      ]),
+    [
+      appliedQuery,
+      appliedDeepToggle,
+      filters,
+      groupBy,
+      manifestVersionSignature,
+      selectedVersionIndex,
+      sortMode,
+      viewMode,
+    ],
   );
   const [scrollTop, setScrollTop] = useState(
     () => (savedResultsScroll?.scopeKey === scrollScopeKey ? savedResultsScroll.top : 0),
@@ -1780,7 +1819,7 @@ export const ResultsPane = memo(function ResultsPane({
                 showDiffControls={diffTabOpen}
                 showTableColumn={false}
                 showInlineTable={false}
-                dateDisplay={resultDateDisplay(item, sortMode, versionDates)}
+                dateDisplay={resultDateDisplay(item, sortMode, versionDates, selectedVersionIndex)}
                 positionStyle={{
                   position: 'absolute',
                   top: section.itemTop + rowIndex * rowHeight - groupWindowStart,
@@ -1823,7 +1862,7 @@ export const ResultsPane = memo(function ResultsPane({
                 showTableColumn={false}
                 showInlineTable={false}
                 showGridTable={false}
-                dateDisplay={resultDateDisplay(item, sortMode, versionDates)}
+                dateDisplay={resultDateDisplay(item, sortMode, versionDates, selectedVersionIndex)}
                 artifactPerksCategory={artifactPerksCategory}
                 onActivate={handleActivate}
                 onToggleDiff={toggleDiffItem}
@@ -1877,7 +1916,7 @@ export const ResultsPane = memo(function ResultsPane({
             showDiffControls={diffTabOpen}
             showTableColumn={showTableColumn}
             showInlineTable={showInlineTable}
-            dateDisplay={resultDateDisplay(item, sortMode, versionDates)}
+            dateDisplay={resultDateDisplay(item, sortMode, versionDates, selectedVersionIndex)}
             artifactPerksCategory={artifactPerksCategory}
             onActivate={handleActivate}
             onCopyHash={handleCopyHash}
@@ -1913,7 +1952,7 @@ export const ResultsPane = memo(function ResultsPane({
             showTableColumn={false}
             showInlineTable={showInlineTable}
             showGridTable={showGridTable}
-            dateDisplay={resultDateDisplay(item, sortMode, versionDates)}
+            dateDisplay={resultDateDisplay(item, sortMode, versionDates, selectedVersionIndex)}
             artifactPerksCategory={artifactPerksCategory}
             onActivate={handleActivate}
             onToggleDiff={toggleDiffItem}
@@ -1966,6 +2005,7 @@ export const ResultsPane = memo(function ResultsPane({
     lastGroupSectionIndex,
     results,
     rowHeight,
+    selectedVersionIndex,
     sortMode,
     showInlineTable,
     showGridTable,

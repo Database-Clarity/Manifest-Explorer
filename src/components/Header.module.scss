@@ -458,6 +458,12 @@
   font-size: 0.75rem;
 }
 
+/* Marker class shared by the desktop row and mobile icon trigger; Header owns
+   the search-focus hiding while the component owns alignment and widths. */
+.versionControl {
+  flex: 0 0 auto;
+}
+
 .iconBtn {
   @include ctl.button;
   position: relative;
@@ -543,6 +549,7 @@
     .pageNav,
     .clarityAttribution,
     .settingsBtn,
+    .versionControl,
     .filtersBtn {
       display: none;
     }

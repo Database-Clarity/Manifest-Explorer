@@ -443,6 +443,42 @@
   font-variant-numeric: tabular-nums;
 }
 
+.sourceBadgeLive,
+.sourceBadgeArchive {
+  flex: 0 0 auto;
+  padding: 0 0.3125rem;
+  border-radius: 999px;
+  font-size: 0.625rem;
+  font-weight: 700;
+  line-height: 0.9375rem;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+.sourceBadgeLive {
+  border: 1px solid color-mix(in srgb, var(--accent-ink), var(--line) 55%);
+  background: color-mix(in srgb, var(--accent-ink) 12%, var(--raised));
+  color: var(--accent-ink);
+}
+
+.sourceBadgeArchive {
+  border: 1px solid var(--ghost-edge);
+  background: var(--ctl);
+  color: var(--text2);
+}
+
+.cacheDate {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.archiveHint {
+  margin: 0;
+  color: var(--text3);
+  font-size: 0.6875rem;
+  line-height: 1.4;
+}
+
 .cacheVersion {
   color: var(--text);
   font-family: var(--code-font-family);

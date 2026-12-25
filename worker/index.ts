@@ -13,9 +13,12 @@
  *   v1/buckets/{table}/{bucketHex}.json.gz       { [hash]: ItemRevision[] }
  *   v1/entry-dates.bin.gz                        Compact per-entry date index
  *
- * The hourly history updater runs in GitHub Actions; this Worker never writes
- * to R2 and never parses a manifest table.
+ * The hourly history updater runs in GitHub Actions and reaches R2 through the
+ * authenticated `/api/history/store/*` route (see historyStore.ts). Every other
+ * route is read-only, and the Worker never parses a manifest table.
  */
+
+import { handleStoreRequest, isStorePath, type StoreBucket } from './historyStore';
 
 // ---------------------------------------------------------------------------
 // Minimal Workers runtime types
@@ -47,7 +50,7 @@ interface EdgeCache {
 }
 
 export interface Env {
-  MANIFEST_HISTORY: R2Bucket;
+  MANIFEST_HISTORY: R2Bucket & StoreBucket;
   ASSETS: Fetcher;
 }
 
@@ -88,6 +91,11 @@ async function handleFetch(
 ): Promise<Response> {
   const url = new URL(request.url);
   const pathname = url.pathname;
+
+  // Before the CORS preflight branch: browsers have no business here.
+  if (isStorePath(pathname)) {
+    return handleStoreRequest(request, pathname, env.MANIFEST_HISTORY);
+  }
 
   if (request.method === 'OPTIONS' && isHistoryPath(pathname)) {
     return new Response(null, {

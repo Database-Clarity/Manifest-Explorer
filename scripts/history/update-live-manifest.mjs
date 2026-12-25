@@ -1,62 +1,68 @@
-#!/usr/bin/env node
 /**
  * Incremental updater for the v1 manifest history data set.
  *
- * Intended for the hourly GitHub Actions workflow (and local runs), so it has
- * zero npm dependencies: Node's built-in fetch downloads Bungie's manifest and
- * the Wrangler CLI performs the few R2 reads/writes the update needs.
+ * Runs in the "Update manifest history" GitHub Actions workflow and has zero
+ * npm dependencies. It reaches R2 through the authenticated store route of the
+ * Worker (worker/historyStore.ts), proving its identity with GitHub's
+ * short-lived OIDC token, so no Cloudflare credential is stored anywhere.
  *
- * R2 layout (shared with worker/index.ts, build-history.mjs, and
- * src/manifest/history.ts):
+ * Bucket layout. `v1/` is shared with worker/index.ts, build-history.mjs, and
+ * src/manifest/history.ts; `updater/` is private to this script:
  *
- *   v1/versions.json                            HistoryManifestIndex
- *   v1/releases/{versionIndex}.json.gz          ManifestReleaseSummary
- *   v1/buckets/{table}/{bucketHex}.json.gz      { [hash]: ItemRevision[] }
- *   v1/latest-snapshot/{table}.json.gz          { [hash]: definition }
+ *   v1/versions.json                              HistoryManifestIndex
+ *   v1/releases/{versionIndex}.json.gz            ManifestReleaseSummary
+ *   v1/buckets/{table}/{bucketHex}.json.gz        { [hash]: ItemRevision[] }
+ *   v1/entry-dates.bin.gz                         Per-entry date index
+ *   v1/latest-snapshot/{table}.json.gz            Definitions at the last full build
+ *   updater/snapshots/{versionIndex}/{table}.json.gz  Definitions as of that version
+ *   updater/entry-dates/{versionIndex}.bin.gz     Entry dates as of that version
+ *   updater/pending.json                          Buckets the running update writes
+ *   updater/last-check.json                       Written by every successful run
  *
- * A run never re-downloads bucket objects it does not touch, and it writes
- * v1/versions.json last so the API only exposes a new version after every
- * table, bucket, snapshot, and release index for it has been stored.
+ * Writing v1/versions.json is the single commit point. Its `snapshots` map
+ * says which snapshot is current for each table (null: the one from the last
+ * full build), so an update that dies at any earlier moment leaves the inputs
+ * of the next attempt untouched, and the next run does the version again.
  *
  * Usage:
- *   CLOUDFLARE_API_TOKEN=... node scripts/history/update-live-manifest.mjs [--dry-run]
+ *   node scripts/history/update-live-manifest.mjs [--dry-run] [--store-dir <dir>]
  *
- * When the live Bungie version is already the newest entry, the run performs
- * one R2 read (v1/versions.json), zero R2 writes, and exits successfully.
+ * When the live Bungie version is already the newest entry, the run writes
+ * only updater/last-check.json. That write is deliberate: it proves on every
+ * run that the update path still works, instead of on the next patch day.
  */
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import {
-  createWriteStream,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { createGzip, gzipSync, gunzipSync } from 'node:zlib';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { gunzipSync, gzip } from 'node:zlib';
 import { decodeEntryDates, encodeEntryDates } from './entry-dates-codec.mjs';
+import {
+  createDirectoryStore,
+  createGitHubTokenSource,
+  createWorkerStore,
+  requestWithRetry,
+} from './history-store.mjs';
 
 const MANIFEST_INDEX_URL = 'https://www.bungie.net/Platform/Destiny2/Manifest/';
 const BUNGIE_ORIGIN = 'https://www.bungie.net';
 const USER_AGENT = 'ManifestExplorerHistory/1.0 (+https://manifest.d2clarity.com)';
 
-const R2_BUCKET = 'manifest-history';
-const DEFAULT_ACCOUNT_ID = 'c5ec2772673dc72f5e58587ef4c80ff8';
+const VERSIONS_KEY = 'v1/versions.json';
+const ENTRY_DATES_KEY = 'v1/entry-dates.bin.gz';
+const PENDING_KEY = 'updater/pending.json';
+const LAST_CHECK_KEY = 'updater/last-check.json';
 
-const HISTORY_PREFIX = 'v1';
-const VERSIONS_KEY = `${HISTORY_PREFIX}/versions.json`;
-const ENTRY_DATES_KEY = `${HISTORY_PREFIX}/entry-dates.bin.gz`;
-const SNAPSHOT_PREFIX = `${HISTORY_PREFIX}/latest-snapshot`;
-const BUCKET_PREFIX = `${HISTORY_PREFIX}/buckets`;
-const RELEASE_PREFIX = `${HISTORY_PREFIX}/releases`;
+const bucketKey = (table, bucketHex) => `v1/buckets/${table}/${bucketHex}.json.gz`;
+const releaseKey = (versionIndex) => `v1/releases/${versionIndex}.json.gz`;
+const entryDatesBackupKey = (versionIndex) => `updater/entry-dates/${versionIndex}.bin.gz`;
+const baseSnapshotKey = (table) => `v1/latest-snapshot/${table}.json.gz`;
+const snapshotKey = (table, versionIndex) =>
+  `updater/snapshots/${versionIndex}/${table}.json.gz`;
 
+const STORE_CONCURRENCY = 8;
 const RELEASE_KINDS = ['a', 'm', 'r', 'u', 'c'];
 
 const LITE_ITEM_TABLE = 'DestinyInventoryItemLiteDefinition';
@@ -65,22 +71,21 @@ const FULL_ITEM_TABLE = 'DestinyInventoryItemDefinition';
 const TABLE_RE = /^[A-Za-z0-9_]{1,96}$/;
 const MANIFEST_UUID_RE =
   /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
-const ANSI_ESCAPE_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
 
-const TMP_DIR = mkdtempSync(path.join(os.tmpdir(), 'manifest-history-update-'));
-
-let wranglerEnvironment = null;
+const gzipAsync = promisify(gzip);
 
 function log(message) {
   console.log(`[update-live-manifest] ${message}`);
 }
 
 function parseArgs(argv) {
-  const options = { dryRun: false, help: false };
-  for (const arg of argv) {
+  const options = { dryRun: false, help: false, storeDir: null };
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
     if (arg === '--dry-run') options.dryRun = true;
+    else if (arg === '--store-dir' && argv[index + 1]) options.storeDir = argv[(index += 1)];
     else if (arg === '--help' || arg === '-h') options.help = true;
-    else throw new Error(`Unknown argument: ${arg}`);
+    else throw new Error(`Unknown or incomplete argument: ${arg}`);
   }
   return options;
 }
@@ -89,214 +94,70 @@ function help() {
   console.log(`Update the live manifest history in R2.
 
 Usage:
-  CLOUDFLARE_API_TOKEN=<token> node scripts/history/update-live-manifest.mjs [--dry-run]
+  node scripts/history/update-live-manifest.mjs [--dry-run] [--store-dir <dir>]
 
 Options:
-  --dry-run  Download and diff everything, but skip all R2 writes.
-  --help     Show this message.
+  --dry-run          Download and diff everything, but skip all writes.
+  --store-dir <dir>  Use a local copy of the bucket instead of production.
+  --help             Show this message.
 
-Environment:
-  CLOUDFLARE_API_TOKEN   Required. Token with R2 Object Read & Write permission.
-  CLOUDFLARE_ACCOUNT_ID  Optional. Defaults to ${DEFAULT_ACCOUNT_ID}.
+Without --store-dir this only works inside the "Update manifest history"
+GitHub Actions workflow, whose OIDC token the Worker accepts.
 `);
 }
 
 // ---------------------------------------------------------------------------
-// Wrangler / R2 helpers
+// Stored objects
 // ---------------------------------------------------------------------------
-
-function createWranglerEnvironment() {
-  const token = process.env.CLOUDFLARE_API_TOKEN?.trim();
-  const isCi = Boolean(process.env.GITHUB_ACTIONS || process.env.CI);
-  if (!token && isCi) {
-    throw new Error(
-      'CLOUDFLARE_API_TOKEN is required in CI (R2 Object Read & Write). ' +
-        'Add it as a repository secret in GitHub Actions.',
-    );
-  }
-  const env = {
-    ...process.env,
-    CLOUDFLARE_ACCOUNT_ID:
-      process.env.CLOUDFLARE_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID,
-    NO_COLOR: '1',
-    WRANGLER_SEND_METRICS: 'false',
-  };
-  if (token) {
-    env.CLOUDFLARE_API_TOKEN = token;
-    env.CI = '1';
-  }
-  return env;
-}
-
-function spawnSyncNpx(args, options) {
-  if (process.platform !== 'win32') {
-    return spawnSync('npx', args, options);
-  }
-
-  // Node cannot spawn the npx.cmd shim directly (EINVAL), so run npm's npx
-  // entry point with the same Node binary. This also avoids shell quoting.
-  const npxCli = path.join(
-    path.dirname(process.execPath),
-    'node_modules',
-    'npm',
-    'bin',
-    'npx-cli.js',
-  );
-  if (existsSync(npxCli)) {
-    return spawnSync(process.execPath, [npxCli, ...args], options);
-  }
-
-  // Fallback for Windows runtimes that ship npx.cmd without npm's JS entry.
-  const commandLine = ['npx.cmd', ...args].map(quoteWindowsArgument).join(' ');
-  return spawnSync(commandLine, [], { ...options, shell: true });
-}
-
-function quoteWindowsArgument(value) {
-  if (/["%\r\n]/.test(value)) {
-    throw new Error(`Cannot safely pass "${value}" to cmd.exe; install npm npx-cli.js`);
-  }
-  return /^[A-Za-z0-9_./:=@+-]+$/.test(value) ? value : `"${value}"`;
-}
-
-function runWrangler(args, { allowMissing = false } = {}) {
-  const result = spawnSyncNpx(['--yes', 'wrangler', ...args], {
-    env: wranglerEnvironment,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-  if (result.error) {
-    throw result.error;
-  }
-  if (result.status === 0) {
-    return true;
-  }
-
-  const output = stripAnsi(`${result.stderr ?? ''}\n${result.stdout ?? ''}`).trim();
-  if (allowMissing && isMissingObjectError(output)) {
-    return false;
-  }
-  throw new Error(
-    `wrangler ${args.slice(0, 3).join(' ')} failed (exit ${result.status ?? 'unknown'}): ${
-      output || 'no output'
-    }`,
-  );
-}
-
-function stripAnsi(value) {
-  return value.replace(ANSI_ESCAPE_RE, '');
-}
-
-function isMissingObjectError(message) {
-  return (
-    /specified key does not exist/i.test(message) ||
-    /key does not exist/i.test(message) ||
-    /NoSuchKey/i.test(message) ||
-    /object not found/i.test(message) ||
-    /\b404\b/.test(message)
-  );
-}
 
 function sha256(value) {
   return createHash('sha256').update(value).digest('hex');
 }
 
-/**
- * Decode a JSON object downloaded from R2. Node's fetch transparently
- * decompresses responses that carry `Content-Encoding: gzip`, while the R2
- * binding (and some Wrangler versions) returns the raw gzip bytes, so detect
- * the gzip magic instead of assuming one behavior.
- */
-function decodeJsonBytes(bytes, source) {
-  const isGzip = bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b;
+function gunzipIfNeeded(bytes) {
+  return bytes[0] === 0x1f && bytes[1] === 0x8b ? gunzipSync(bytes) : bytes;
+}
+
+function parseStoredJson(bytes, key) {
   try {
-    const text = isGzip ? gunzipSync(bytes).toString('utf8') : bytes.toString('utf8');
-    return JSON.parse(text);
+    return JSON.parse(gunzipIfNeeded(bytes).toString('utf8'));
   } catch (error) {
-    throw new Error(`Failed to decode ${source}: ${errorMessage(error)}`);
+    throw new Error(`Failed to decode ${key}: ${errorMessage(error)}`);
   }
 }
 
-/** Read an R2 object, returning null only when the object does not exist. */
-function r2Get(key, { optional = false } = {}) {
-  const directory = path.join(TMP_DIR, 'r2');
-  mkdirSync(directory, { recursive: true });
-  const destination = path.join(directory, `${sha256(key)}.download`);
-  rmSync(destination, { force: true });
-  try {
-    const found = runWrangler(
-      [
-        'r2',
-        'object',
-        'get',
-        `${R2_BUCKET}/${key}`,
-        '--file',
-        destination,
-        '--remote',
-      ],
-      { allowMissing: optional },
-    );
-    if (!found) {
-      return null;
-    }
-    if (!existsSync(destination) || statSync(destination).size === 0) {
-      throw new Error(`wrangler reported success but wrote no data for ${key}`);
-    }
-    return readFileSync(destination);
-  } finally {
-    rmSync(destination, { force: true });
-  }
+async function readJson(store, key) {
+  const object = await store.get(key);
+  return object ? parseStoredJson(object.bytes, key) : null;
 }
 
-function r2PutFile(
-  key,
-  file,
-  { gzip = false, contentType = 'application/json; charset=utf-8' } = {},
-) {
-  const args = [
-    'r2',
-    'object',
-    'put',
-    `${R2_BUCKET}/${key}`,
-    '--file',
-    file,
-    '--remote',
-    '--content-type',
-    contentType,
-    '--cache-control',
-    'public, max-age=300',
-  ];
-  if (gzip) {
-    args.push('--content-encoding', 'gzip');
-  }
-  runWrangler(args);
+function encodeJson(value) {
+  return Buffer.from(JSON.stringify(value, null, 2));
 }
 
-async function writeJsonFile(file, value, { gzip = false } = {}) {
-  mkdirSync(path.dirname(file), { recursive: true });
-  if (!gzip) {
-    writeFileSync(file, JSON.stringify(value, null, 2));
-    return;
-  }
-  // Buffer the serialized value as one chunk, then stream it through level-9
-  // gzip. This avoids materializing another full-length Buffer in memory.
-  await pipeline(
-    Readable.from([JSON.stringify(value)]),
-    createGzip({ level: 9 }),
-    createWriteStream(file),
+/** Run `task` for every item, at most STORE_CONCURRENCY at a time. */
+async function forEachConcurrently(items, task) {
+  const queue = [...items];
+  await Promise.all(
+    Array.from({ length: STORE_CONCURRENCY }, async () => {
+      while (queue.length > 0) await task(queue.shift());
+    }),
   );
 }
 
-async function r2PutValue(key, value, { gzip = false } = {}) {
-  const extension = gzip ? 'json.gz' : 'json';
-  const file = path.join(TMP_DIR, 'uploads', `${sha256(key)}.${extension}`);
-  try {
-    await writeJsonFile(file, value, { gzip });
-    r2PutFile(key, file, { gzip });
-  } finally {
-    rmSync(file, { force: true });
-  }
+/** Holds finished objects on disk until the whole version has been computed. */
+function createStaging(directory) {
+  const files = new Map();
+  return {
+    keys: () => [...files.keys()],
+    has: (key) => files.has(key),
+    async addJson(key, value) {
+      const file = path.join(directory, sha256(key));
+      writeFileSync(file, await gzipAsync(JSON.stringify(value), { level: 9 }));
+      files.set(key, file);
+    },
+    read: (key) => readFileSync(files.get(key)),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -312,16 +173,16 @@ function hasOwn(value, key) {
 }
 
 async function fetchJson(url) {
-  const response = await fetch(url, {
-    headers: {
-      Accept: 'application/json',
-      'User-Agent': USER_AGENT,
-    },
-  });
-  if (!response.ok) {
-    throw new Error(`Request failed (HTTP ${response.status}) for ${url}`);
-  }
-  return response.json();
+  const { bytes } = await requestWithRetry(() =>
+    fetch(url, {
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': USER_AGENT,
+      },
+      signal: AbortSignal.timeout(300_000),
+    }),
+  );
+  return JSON.parse(bytes.toString('utf8'));
 }
 
 /** Parse Bungie's manifest index into the version and English table paths. */
@@ -460,64 +321,41 @@ function parseDefinitionMap(value, source) {
   return definitions;
 }
 
-function readSnapshot(table) {
-  const key = `${SNAPSHOT_PREFIX}/${table}.json.gz`;
-  const compressed = r2Get(key, { optional: true });
-  if (!compressed) {
-    // Brand-new tables added by Bungie have no snapshot yet.
-    return new Map();
+/**
+ * Read a table's definitions as of the newest committed version, or null when
+ * none were ever stored. `snapshots[table]` is filled in for full-build tables.
+ */
+async function readSnapshot(store, index, table) {
+  const versionIndex = index.snapshots[table] ?? null;
+  const key =
+    versionIndex === null ? baseSnapshotKey(table) : snapshotKey(table, versionIndex);
+  const snapshot = await readJson(store, key);
+  if (!snapshot) {
+    if (table in index.snapshots) {
+      throw new Error(`${key} is missing although ${VERSIONS_KEY} refers to it`);
+    }
+    return null;
   }
-  try {
-    return parseDefinitionMap(decodeJsonBytes(compressed, key), key);
-  } catch (error) {
-    throw new Error(`Failed to read ${key}: ${errorMessage(error)}`);
-  }
+  index.snapshots[table] = versionIndex;
+  return parseDefinitionMap(snapshot, key);
 }
 
-function readBucket(key) {
-  const compressed = r2Get(key, { optional: true });
-  if (!compressed) {
-    return {};
+/**
+ * Read a bucket as of the newest committed version. An update that failed
+ * before its commit may have left revisions for `versionIndex` behind; the
+ * version may have changed since, so they are dropped rather than trusted.
+ */
+async function readBucket(store, key, versionIndex) {
+  const bucket = (await readJson(store, key)) ?? {};
+  if (!isRecord(bucket)) {
+    throw new Error(`Failed to read ${key}: not a JSON object`);
   }
-  try {
-    const parsed = decodeJsonBytes(compressed, key);
-    if (!isRecord(parsed)) {
-      throw new Error('not a JSON object');
-    }
-    return parsed;
-  } catch (error) {
-    throw new Error(`Failed to read ${key}: ${errorMessage(error)}`);
+  for (const [hash, history] of Object.entries(bucket)) {
+    const committed = history.filter((revision) => revision.v < versionIndex);
+    if (committed.length === 0) delete bucket[hash];
+    else bucket[hash] = committed;
   }
-}
-
-function jsonEqual(left, right) {
-  if (Object.is(left, right)) {
-    return true;
-  }
-  if (Array.isArray(left) && Array.isArray(right)) {
-    if (left.length !== right.length) {
-      return false;
-    }
-    for (let index = 0; index < left.length; index += 1) {
-      if (!jsonEqual(left[index], right[index])) {
-        return false;
-      }
-    }
-    return true;
-  }
-  if (isRecord(left) && isRecord(right)) {
-    const leftKeys = Object.keys(left);
-    if (leftKeys.length !== Object.keys(right).length) {
-      return false;
-    }
-    for (const key of leftKeys) {
-      if (!hasOwn(right, key) || !jsonEqual(left[key], right[key])) {
-        return false;
-      }
-    }
-    return true;
-  }
-  return false;
+  return bucket;
 }
 
 function escapePointerSegment(segment) {
@@ -534,8 +372,9 @@ function emitDiffOp(state, op) {
 /**
  * Produce compact JSON-pointer diff ops relative to the definition root.
  *
- * Arrays are replaced atomically so reverse patching stays exact even when an
- * array shrinks. The top-level `index` field is ignored because Bungie
+ * Same rules as build-history.mjs: arrays that change length are replaced
+ * atomically, so reverse patching stays exact, and arrays of equal length are
+ * diffed element by element. The top-level `index` field is ignored because Bungie
  * renumbers it whenever a definition is inserted, which would otherwise mark
  * almost the entire manifest as changed on every release.
  */
@@ -561,8 +400,12 @@ function diffValues(state, oldValue, newValue, pathPrefix, depth) {
   }
 
   if (Array.isArray(oldValue) && Array.isArray(newValue)) {
-    if (!jsonEqual(oldValue, newValue)) {
+    if (oldValue.length !== newValue.length) {
       emitDiffOp(state, [0, pathPrefix, oldValue, newValue]);
+      return;
+    }
+    for (let index = 0; index < oldValue.length; index += 1) {
+      diffValues(state, oldValue[index], newValue[index], `${pathPrefix}/${index}`, depth + 1);
     }
     return;
   }
@@ -674,21 +517,31 @@ function bucketHexForHash(hash, bucketCount) {
 // ---------------------------------------------------------------------------
 
 async function updateTable({
+  store,
+  staging,
   table,
   manifestPath,
   versionIndex,
   index,
-  dryRun,
-  pendingSnapshots,
   entryDateTables,
 }) {
-  const tableUrl = toBungieUrl(manifestPath);
-  log(`Downloading ${table}...`);
-  let newData = await fetchJson(tableUrl);
+  // A table that Bungie dropped has no path; all of its entries were removed.
+  let newData = {};
+  if (manifestPath !== null) {
+    log(`Downloading ${table}...`);
+    newData = await fetchJson(toBungieUrl(manifestPath));
+  }
   const newDefinitions = normalizeDefinitionObject(newData, table);
-  const oldDefinitions = readSnapshot(table);
-
   const previousBucketCount = index.buckets[table];
+  const storedDefinitions = await readSnapshot(store, index, table);
+  // A table with history but no stored definitions cannot be compared. Taking
+  // it as it is now loses this version's changes to it; the alternative would
+  // be to report every one of its entries as added.
+  const missingBaseline = storedDefinitions === null && previousBucketCount !== undefined;
+  const oldDefinitions = missingBaseline
+    ? new Map(newDefinitions)
+    : (storedDefinitions ?? new Map());
+
   const bucketCount = resolveBucketCount(previousBucketCount, table, newDefinitions.size);
   if (!(typeof previousBucketCount === 'number' && previousBucketCount > 0)) {
     index.buckets[table] = bucketCount;
@@ -727,14 +580,11 @@ async function updateTable({
     releaseEntries.r.push(releaseTuple(hash, oldDefinition));
   }
 
-  // Queue the snapshot before touching buckets so the full table can be
-  // released from memory while bucket objects are read, rewritten, and
-  // uploaded. Revisions keep references to the changed values they need.
-  if (!dryRun) {
-    const snapshotKey = `${SNAPSHOT_PREFIX}/${table}.json.gz`;
-    const snapshotFile = path.join(TMP_DIR, 'snapshots', `${table}.json.gz`);
-    await writeJsonFile(snapshotFile, newData, { gzip: true });
-    pendingSnapshots.push({ key: snapshotKey, file: snapshotFile });
+  // Stage the snapshot before touching buckets so the full table can be
+  // released from memory. Revisions keep references to the values they need.
+  if (revisions.size > 0 || (storedDefinitions === null && manifestPath !== null)) {
+    await staging.addJson(snapshotKey(table, versionIndex), newData);
+    index.snapshots[table] = versionIndex;
   }
 
   const definitionCount = newDefinitions.size;
@@ -743,8 +593,7 @@ async function updateTable({
   newData = null;
 
   // Group changed hashes by bucket so only affected bucket objects are read
-  // and written. Revisions for this exact version are replaced, keeping
-  // retries of a partially completed run idempotent.
+  // and written.
   const bucketsToWrite = new Map();
   for (const [hash, revision] of revisions) {
     const bucketHex = bucketHexForHash(hash, bucketCount);
@@ -756,16 +605,11 @@ async function updateTable({
     entries.set(hash, revision);
   }
 
-  let bucketWrites = 0;
-  for (const [bucketHex, entries] of bucketsToWrite) {
-    const key = `${BUCKET_PREFIX}/${table}/${bucketHex}.json.gz`;
-    const bucket = readBucket(key);
+  await forEachConcurrently(bucketsToWrite, async ([bucketHex, entries]) => {
+    const key = bucketKey(table, bucketHex);
+    const bucket = await readBucket(store, key, versionIndex);
     for (const [hash, revision] of entries) {
-      const existing = Array.isArray(bucket[hash]) ? bucket[hash] : [];
-      const history = existing.filter(
-        (entry) => !isRecord(entry) || entry.v !== versionIndex,
-      );
-      history.push(revision);
+      const history = [...(bucket[hash] ?? []), revision];
       bucket[hash] = history;
       let tableDates = entryDateTables.get(table);
       if (!tableDates) {
@@ -812,25 +656,107 @@ async function updateTable({
         });
       }
     }
-    if (!dryRun) {
-      await r2PutValue(key, bucket, { gzip: true });
-    }
-    bucketWrites += 1;
-  }
+    await staging.addJson(key, bucket);
+  });
 
   return {
     added,
     modified,
     removed,
     bucketCount,
-    bucketWrites,
+    bucketWrites: bucketsToWrite.size,
     definitionCount,
     releaseEntries,
+    missingBaseline: missingBaseline && manifestPath !== null,
   };
 }
 
-async function update(options) {
-  wranglerEnvironment = createWranglerEnvironment();
+/**
+ * Store the current definitions of live tables that have none yet, because a
+ * later update could not be compared without them. The full build leaves such
+ * tables out when Bungie's SQLite file does not contain them. Bungie deletes
+ * old files, so this only works while the newest recorded version is live.
+ */
+async function storeMissingBaselines({ store, manifest, index, versionIndex }) {
+  let stored = 0;
+  for (const [table, manifestPath] of manifest.tables) {
+    if (table in index.snapshots) continue;
+    if (await store.get(baseSnapshotKey(table))) {
+      index.snapshots[table] = null;
+      continue;
+    }
+    const key = snapshotKey(table, versionIndex);
+    if (!(await store.get(key))) {
+      log(`Storing the missing baseline of ${table}...`);
+      const definitions = await fetchJson(toBungieUrl(manifestPath));
+      normalizeDefinitionObject(definitions, table);
+      await store.put(key, await gzipAsync(JSON.stringify(definitions), { level: 9 }));
+    }
+    index.snapshots[table] = versionIndex;
+    stored += 1;
+  }
+  return stored;
+}
+
+/**
+ * Entry dates as of the newest committed version. The public object is
+ * replaced shortly before the commit, so after a failed update it can be one
+ * version ahead; the copy saved for the committed version is used then.
+ */
+async function readEntryDates(store, versions) {
+  const committed = versions[versions.length - 1].i;
+  for (const key of [ENTRY_DATES_KEY, entryDatesBackupKey(committed)]) {
+    const object = await store.get(key);
+    if (!object) throw new Error(`${key} is missing; rebuild and upload the history artifacts`);
+    let entryDates;
+    try {
+      entryDates = decodeEntryDates(gunzipIfNeeded(object.bytes));
+    } catch (error) {
+      throw new Error(`Failed to decode ${key}: ${errorMessage(error)}`);
+    }
+    if (key === ENTRY_DATES_KEY && entryDates.versionDates.length === versions.length + 1) {
+      log('A previous update did not finish; starting this version again.');
+      continue;
+    }
+    if (entryDates.versionDates.length !== versions.length) {
+      throw new Error(
+        `${key} has ${entryDates.versionDates.length} versions, but ` +
+          `${VERSIONS_KEY} has ${versions.length}`,
+      );
+    }
+    versions.forEach((entry, position) => {
+      const expectedSeconds = Math.floor(Date.parse(entry.date) / 1000);
+      if (entryDates.versionDates[position] / 1000 !== expectedSeconds) {
+        throw new Error(`${key} timestamp mismatch at version index ${position}`);
+      }
+    });
+    return { entryDates, bytes: object.bytes };
+  }
+  throw new Error('No usable entry dates found');
+}
+
+/** Clean buckets that a failed attempt touched and this attempt does not. */
+async function stageAbandonedBuckets(store, staging, versionIndex) {
+  const pending = await readJson(store, PENDING_KEY);
+  if (pending?.versionIndex !== versionIndex) return;
+  const abandoned = pending.buckets.filter((key) => !staging.has(key));
+  await forEachConcurrently(abandoned, async (key) => {
+    await staging.addJson(key, await readBucket(store, key, versionIndex));
+  });
+  if (abandoned.length > 0) log(`Cleaning ${abandoned.length} buckets of an unfinished update.`);
+}
+
+/** Returns a one-line summary of what happened. */
+export async function update({ store, dryRun = false }) {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'manifest-history-update-'));
+  try {
+    return await updateFrom({ store, dryRun, staging: createStaging(directory) });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+async function updateFrom({ store, dryRun, staging }) {
   const startedAt = Date.now();
 
   log('Fetching the Bungie manifest index...');
@@ -840,78 +766,75 @@ async function update(options) {
       `(${LITE_ITEM_TABLE} is skipped).`,
   );
 
-  const versionsBytes = r2Get(VERSIONS_KEY, { optional: true });
-  if (!versionsBytes) {
+  const versionsObject = await store.get(VERSIONS_KEY);
+  if (!versionsObject) {
     throw new Error(
-      'v1/versions.json was not found in the manifest-history bucket. ' +
-        'Bootstrap the data set with build-history.mjs and upload-history-r2.mjs first.',
+      `${VERSIONS_KEY} was not found. Bootstrap the data set with build-history.mjs ` +
+        'and upload-history-r2.mjs first.',
     );
   }
-
-  let index;
-  try {
-    index = parseVersionIndex(JSON.parse(versionsBytes.toString('utf8')));
-  } catch (error) {
-    throw new Error(`Failed to read ${VERSIONS_KEY}: ${errorMessage(error)}`);
-  }
-
+  const index = parseVersionIndex(parseStoredJson(versionsObject.bytes, VERSIONS_KEY));
   const previous = index.versions[index.versions.length - 1];
+  index.snapshots ??= {};
+  const commitIndex = () =>
+    store.put(VERSIONS_KEY, encodeJson(index), { expectedEtag: versionsObject.etag });
+
+  const recordCheck = async (latestRecorded) => {
+    if (dryRun) return;
+    await store.put(
+      LAST_CHECK_KEY,
+      encodeJson({
+        checkedAt: new Date().toISOString(),
+        liveVersion: manifest.version,
+        latestRecorded,
+      }),
+    );
+  };
+
   if (previous.version === manifest.version) {
-    console.log(`Already up to date (${manifest.version})`);
-    return;
+    let summary = `Already up to date (${manifest.version})`;
+    if (!dryRun && manifest.tables.some(([table]) => !(table in index.snapshots))) {
+      const stored = await storeMissingBaselines({
+        store,
+        manifest,
+        index,
+        versionIndex: previous.i,
+      });
+      await commitIndex();
+      summary += `; stored ${stored} missing baselines`;
+    }
+    await recordCheck(previous.version);
+    return summary;
   }
   if (index.versions.some((entry) => entry.version === manifest.version)) {
-    // The version exists but is not newest; appending it again would duplicate
-    // history and break chronological ordering.
-    console.log(`Already recorded (${manifest.version})`);
-    return;
+    // Bungie rolled back; appending the version again would duplicate history.
+    await recordCheck(previous.version);
+    return `Already recorded (${manifest.version}); the newest entry is ${previous.version}`;
   }
 
   const versionIndex = previous.i + 1;
   log(`Recording ${manifest.version} as history index ${versionIndex}.`);
+  const { entryDates, bytes: previousEntryDates } = await readEntryDates(store, index.versions);
 
-  const entryDatesBytes = r2Get(ENTRY_DATES_KEY, { optional: true });
-  if (!entryDatesBytes) {
-    throw new Error(
-      `${ENTRY_DATES_KEY} is missing. Rebuild and upload the complete history artifacts before running the live updater.`,
-    );
-  }
-  let entryDates;
-  try {
-    const isGzip = entryDatesBytes[0] === 0x1f && entryDatesBytes[1] === 0x8b;
-    entryDates = decodeEntryDates(isGzip ? gunzipSync(entryDatesBytes) : entryDatesBytes);
-  } catch (error) {
-    throw new Error(`Failed to decode ${ENTRY_DATES_KEY}: ${errorMessage(error)}`);
-  }
-  if (entryDates.versionDates.length !== index.versions.length) {
-    throw new Error(
-      `${ENTRY_DATES_KEY} has ${entryDates.versionDates.length} versions, but ` +
-        `${VERSIONS_KEY} has ${index.versions.length}`,
-    );
-  }
-  for (let version = 0; version < index.versions.length; version += 1) {
-    const expectedSeconds = Math.floor(Date.parse(index.versions[version].date) / 1000);
-    if (entryDates.versionDates[version] / 1000 !== expectedSeconds) {
-      throw new Error(`${ENTRY_DATES_KEY} timestamp mismatch at version index ${version}`);
-    }
-  }
-
-  const pendingSnapshots = [];
   const totals = { added: 0, modified: 0, removed: 0, bucketWrites: 0 };
   const releaseTables = {};
-  let processedTables = 0;
+  const withoutBaseline = [];
+  const tables = new Map(manifest.tables);
+  for (const table of Object.keys(index.buckets)) {
+    if (!tables.has(table)) tables.set(table, null);
+  }
 
-  for (const [table, manifestPath] of manifest.tables) {
+  for (const [table, manifestPath] of tables) {
     const tableStartedAt = Date.now();
     let result;
     try {
       result = await updateTable({
+        store,
+        staging,
         table,
         manifestPath,
         versionIndex,
         index,
-        dryRun: options.dryRun,
-        pendingSnapshots,
         entryDateTables: entryDates.tables,
       });
     } catch (error) {
@@ -931,49 +854,59 @@ async function update(options) {
       releaseTables[table] = tableChanges;
     }
 
+    if (result.missingBaseline) withoutBaseline.push(table);
     totals.added += result.added;
     totals.modified += result.modified;
     totals.removed += result.removed;
     totals.bucketWrites += result.bucketWrites;
-    processedTables += 1;
 
     log(
       `${table}: +${result.added} ~${result.modified} -${result.removed} ` +
         `(${result.definitionCount} definitions, ${result.bucketCount} buckets, ` +
-        `${result.bucketWrites} bucket writes, ${Date.now() - tableStartedAt}ms)`,
+        `${result.bucketWrites} changed, ${Date.now() - tableStartedAt}ms)`,
     );
   }
+  await stageAbandonedBuckets(store, staging, versionIndex);
 
   const date = new Date().toISOString();
   entryDates.versionDates.push(Date.parse(date));
-  if (entryDates.versionDates.length !== versionIndex + 1) {
-    throw new Error('Entry-date version timestamps are not contiguous with versions.json');
-  }
-  const releaseTotals = { a: 0, m: 0, r: 0, u: 0, c: 0 };
-  for (const changes of Object.values(releaseTables)) {
-    for (const kind of RELEASE_KINDS) {
-      releaseTotals[kind] += changes[kind]?.length ?? 0;
-    }
-  }
-  if (
-    releaseTotals.a !== totals.added ||
-    releaseTotals.m !== totals.modified ||
-    releaseTotals.r !== totals.removed
-  ) {
-    throw new Error(
-      `Release totals (${JSON.stringify(releaseTotals)}) do not match revision totals ` +
-        `(+${totals.added} ~${totals.modified} -${totals.removed})`,
-    );
-  }
-  const release = {
+  const counts = { a: totals.added, m: totals.modified, r: totals.removed, u: 0, c: 0 };
+  await staging.addJson(releaseKey(versionIndex), {
     v: versionIndex,
     date,
     version: manifest.version,
-    totals: releaseTotals,
+    totals: counts,
     tables: releaseTables,
-  };
+  });
 
-  const meta = {
+  const summary =
+    `${manifest.version} (index ${versionIndex}): ${manifest.tables.length} tables, ` +
+    `+${totals.added} ~${totals.modified} -${totals.removed}, ` +
+    `${totals.bucketWrites} buckets` +
+    (withoutBaseline.length > 0
+      ? `; not compared, no baseline: ${withoutBaseline.join(', ')}`
+      : '');
+  if (dryRun) {
+    return `Dry run, nothing written. Would record ${summary}`;
+  }
+
+  const stagedKeys = staging.keys();
+  log(`Uploading ${stagedKeys.length} objects...`);
+  await store.put(
+    PENDING_KEY,
+    encodeJson({
+      versionIndex,
+      version: manifest.version,
+      buckets: stagedKeys.filter((key) => key.startsWith('v1/buckets/')),
+    }),
+  );
+  await forEachConcurrently(stagedKeys, (key) => store.put(key, staging.read(key)));
+  await store.put(entryDatesBackupKey(previous.i), previousEntryDates);
+  await store.put(ENTRY_DATES_KEY, await gzipAsync(encodeEntryDates(entryDates), { level: 9 }));
+
+  // Commit last, and only if nobody else committed since this run started.
+  index.generatedAt = date;
+  index.versions.push({
     i: versionIndex,
     id: manifest.uuid ?? sha256(manifest.version).slice(0, 32),
     version: manifest.version,
@@ -982,83 +915,41 @@ async function update(options) {
     added: totals.added,
     modified: totals.modified,
     removed: totals.removed,
-    counts: { ...releaseTotals },
-  };
-
-  const summary =
-    `${manifest.version} (index ${versionIndex}): ${processedTables} tables, ` +
-    `+${totals.added} ~${totals.modified} -${totals.removed}`;
-
-  if (options.dryRun) {
-    log(
-      `Dry run complete: would write ${totals.bucketWrites} bucket objects, ` +
-        `${manifest.tables.length} snapshots, and ` +
-        `${RELEASE_PREFIX}/${versionIndex}.json.gz and ${ENTRY_DATES_KEY} ` +
-        `(${releaseTotals.a + releaseTotals.m + releaseTotals.r} entries), ` +
-        `then commit ${VERSIONS_KEY}; no R2 writes were made. ${summary}`,
-    );
-    return;
-  }
-
-  log(`Uploading ${pendingSnapshots.length} updated snapshots...`);
-  for (let snapshotIndex = 0; snapshotIndex < pendingSnapshots.length; snapshotIndex += 1) {
-    const snapshot = pendingSnapshots[snapshotIndex];
-    try {
-      r2PutFile(snapshot.key, snapshot.file, { gzip: true });
-    } finally {
-      rmSync(snapshot.file, { force: true });
-    }
-    if ((snapshotIndex + 1) % 20 === 0 || snapshotIndex + 1 === pendingSnapshots.length) {
-      log(`Uploaded snapshots: ${snapshotIndex + 1}/${pendingSnapshots.length}`);
-    }
-  }
-
-  // Publish the release index before v1/versions.json so readers never see a
-  // version whose change list is missing.
-  const releaseKey = `${RELEASE_PREFIX}/${versionIndex}.json.gz`;
-  await r2PutValue(releaseKey, release, { gzip: true });
-  log(`Uploaded ${releaseKey} (${releaseTotals.a + releaseTotals.m + releaseTotals.r} entries).`);
-
-  const entryDatesFile = path.join(TMP_DIR, 'uploads', `${sha256(ENTRY_DATES_KEY)}.bin.gz`);
-  try {
-    mkdirSync(path.dirname(entryDatesFile), { recursive: true });
-    writeFileSync(entryDatesFile, gzipSync(encodeEntryDates(entryDates), { level: 9 }));
-    r2PutFile(ENTRY_DATES_KEY, entryDatesFile, {
-      gzip: true,
-      contentType: 'application/octet-stream',
-    });
-    log(`Uploaded ${ENTRY_DATES_KEY} (${entryDates.tables.size} tables).`);
-  } finally {
-    rmSync(entryDatesFile, { force: true });
-  }
-
-  // Commit last: readers keep seeing the previous version until every table,
-  // bucket, snapshot, release index, and entry-date index are durable.
-  index.schema = 1;
-  index.generatedAt = date;
-  index.versions.push(meta);
-  await r2PutValue(VERSIONS_KEY, index, { gzip: false });
-
-  log(
-    `Committed ${VERSIONS_KEY}. ${summary}, ${totals.bucketWrites} bucket writes, ` +
-      `${pendingSnapshots.length} snapshots; ${Date.now() - startedAt}ms total.`,
-  );
+    counts,
+  });
+  await commitIndex();
+  await recordCheck(manifest.version);
+  return `Recorded ${summary}, in ${Math.round((Date.now() - startedAt) / 1000)}s`;
 }
 
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-try {
+async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
     help();
-  } else {
-    await update(options);
+    return;
   }
-} catch (error) {
-  console.error(`[update-live-manifest] ${error?.stack ?? errorMessage(error)}`);
-  process.exitCode = 1;
-} finally {
-  rmSync(TMP_DIR, { recursive: true, force: true });
+  const store = options.storeDir
+    ? createDirectoryStore(path.resolve(options.storeDir))
+    : createWorkerStore({
+        url: process.env.HISTORY_STORE_URL,
+        getToken: createGitHubTokenSource(),
+      });
+  const summary = await update({ store, dryRun: options.dryRun });
+  log(summary);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    await main();
+  } catch (error) {
+    console.error(`[update-live-manifest] ${error?.stack ?? errorMessage(error)}`);
+    process.exitCode = 1;
+  }
 }

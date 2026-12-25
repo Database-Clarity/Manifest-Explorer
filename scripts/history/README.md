@@ -108,10 +108,52 @@ metadata from the removal revision's stored old values, so historical entries
 keep real names, icons, and tiers. A full 321-version run takes roughly 30–45
 seconds and writes about 27 MB of gzip.
 
-Incremental updates are automatic: when `update-live-manifest.mjs` records a
-new Bungie version it writes `v1/releases/{nextVersionIndex}.json.gz` from the
-same definitions it just diffed and adds `counts` to the new version entry,
-before committing `v1/versions.json`.
+Incremental updates write the same file for each new version; see below.
+
+## Hourly updates
+
+`.github/workflows/update-manifest-history.yml` runs `update-live-manifest.mjs`,
+which compares Bungie's live manifest with the newest recorded version and
+records a new one when it differs.
+
+**Access.** No Cloudflare token is stored anywhere. GitHub signs a short-lived
+OIDC token for each run, and `/api/history/store/{key}` on the Worker
+(`worker/historyStore.ts`) accepts it only from this repository, this workflow
+file, and `main`. The route reads and writes known history keys, cannot delete,
+and refuses to change a committed version. After renaming the repository, the
+workflow file, or the branch, update the constants there and deploy the Worker.
+
+**Commit point.** Everything is computed first and uploaded second, and
+`v1/versions.json` is written last. Its `snapshots` map names the version whose
+snapshot is current for each table (`null`: `v1/latest-snapshot/`). An update
+interrupted at any point is therefore simply repeated by the next run. Working
+data lives under `updater/`, which the site never reads:
+
+| Key | Content |
+|---|---|
+| `updater/snapshots/{version}/{table}.json.gz` | Definitions of a table as of that version |
+| `updater/entry-dates/{version}.bin.gz` | Entry dates before the following update |
+| `updater/pending.json` | Buckets written by the latest update |
+| `updater/last-check.json` | Time and result of the latest successful run |
+
+**Missing baselines.** Bungie's SQLite file lacks 15 tables that the JSON
+manifest has, so a full build stores no snapshot for them. The updater adds
+those while the newest recorded version is still live. Without one, a table is
+taken as it is and named in the run summary, not reported as entirely new.
+This also happens after every full rebuild, so run the workflow once after
+uploading one.
+
+**When it breaks.** Every run writes `updater/last-check.json`, so a broken
+write path fails the next run instead of the next game update. A failed run is
+red and opens an issue that closes itself after the next success. A second
+issue warns when `main` has had no commit for 45 days, because GitHub disables
+schedules in public repositories after 60 days without activity.
+
+**Rehearsal** against a local copy of the bucket, without any production access:
+
+```powershell
+node .\scripts\history\update-live-manifest.mjs --store-dir <copy> [--dry-run]
+```
 
 ## Lossless diffs
 

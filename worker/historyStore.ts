@@ -71,7 +71,10 @@ const PLAIN_KEYS = [
   /^updater\/entry-dates\/\d{1,6}\.bin\.gz$/,
   /^updater\/(?:pending|last-check)\.json$/,
 ];
-const READ_ONLY_KEYS = [new RegExp(`^v1/latest-snapshot/${TABLE}\\.json\\.gz$`)];
+const READ_ONLY_KEYS = [
+  new RegExp(`^v1/latest-snapshot/${TABLE}\\.json\\.gz$`),
+  /^updater\/trigger\.json$/,
+];
 const VERSIONED_KEYS = [
   /^v1\/releases\/(\d{1,6})\.json\.gz$/,
   new RegExp(`^updater/snapshots/(\\d{1,6})/${TABLE}\\.json\\.gz$`),

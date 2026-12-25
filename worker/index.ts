@@ -19,6 +19,7 @@
  */
 
 import { handleStoreRequest, isStorePath, type StoreBucket } from './historyStore';
+import { triggerUpdateIfNeeded, type TriggerEnv } from './updateTrigger';
 
 // ---------------------------------------------------------------------------
 // Minimal Workers runtime types
@@ -49,8 +50,8 @@ interface EdgeCache {
   put(request: Request, response: Response): Promise<void>;
 }
 
-export interface Env {
-  MANIFEST_HISTORY: R2Bucket & StoreBucket;
+export interface Env extends TriggerEnv {
+  MANIFEST_HISTORY: R2Bucket & StoreBucket & TriggerEnv['MANIFEST_HISTORY'];
   ASSETS: Fetcher;
 }
 
@@ -222,6 +223,7 @@ async function serveHistoryPage(
 
 export default {
   fetch: handleFetch,
+  scheduled: (_event: unknown, env: Env): Promise<void> => triggerUpdateIfNeeded(env),
 };
 
 // ---------------------------------------------------------------------------

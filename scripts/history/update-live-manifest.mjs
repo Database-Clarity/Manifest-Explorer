@@ -18,6 +18,7 @@
  *   updater/entry-dates/{versionIndex}.bin.gz     Entry dates as of that version
  *   updater/pending.json                          Buckets the running update writes
  *   updater/last-check.json                       Written by every successful run
+ *   updater/trigger.json                          Written by worker/updateTrigger.ts
  *
  * Writing v1/versions.json is the single commit point. Its `snapshots` map
  * says which snapshot is current for each table (null: the one from the last
@@ -54,6 +55,8 @@ const VERSIONS_KEY = 'v1/versions.json';
 const ENTRY_DATES_KEY = 'v1/entry-dates.bin.gz';
 const PENDING_KEY = 'updater/pending.json';
 const LAST_CHECK_KEY = 'updater/last-check.json';
+const TRIGGER_KEY = 'updater/trigger.json';
+const TRIGGER_SILENT_AFTER_MS = 6 * 60 * 60 * 1000;
 
 const bucketKey = (table, bucketHex) => `v1/buckets/${table}/${bucketHex}.json.gz`;
 const releaseKey = (versionIndex) => `v1/releases/${versionIndex}.json.gz`;
@@ -926,6 +929,19 @@ function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * What is wrong with the Worker's cron trigger, or an empty string. It has no
+ * state before it is first switched on, which is not a problem.
+ */
+export async function describeTriggerProblem(store, now = Date.now()) {
+  const state = await readJson(store, TRIGGER_KEY);
+  if (!state) return '';
+  if (!(now - Date.parse(state.checkedAt) < TRIGGER_SILENT_AFTER_MS)) {
+    return `It last ran at ${state.checkedAt}.`;
+  }
+  return state.error ? `Its last check failed: ${state.error}.` : '';
+}
+
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   if (options.help) {
@@ -942,6 +958,10 @@ async function main() {
   log(summary);
   if (process.env.GITHUB_STEP_SUMMARY) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
+  }
+  if (process.env.GITHUB_OUTPUT) {
+    const problem = (await describeTriggerProblem(store)).replace(/\s+/g, ' ');
+    appendFileSync(process.env.GITHUB_OUTPUT, `trigger_problem=${problem}\n`);
   }
 }
 

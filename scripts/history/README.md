@@ -135,6 +135,7 @@ data lives under `updater/`, which the site never reads:
 | `updater/entry-dates/{version}.bin.gz` | Entry dates before the following update |
 | `updater/pending.json` | Buckets written by the latest update |
 | `updater/last-check.json` | Time and result of the latest successful run |
+| `updater/trigger.json` | Time and result of the latest cron check in the Worker |
 
 **Missing baselines.** Bungie's SQLite file lacks 15 tables that the JSON
 manifest has, so a full build stores no snapshot for them. The updater adds
@@ -148,6 +149,13 @@ write path fails the next run instead of the next game update. A failed run is
 red and opens an issue that closes itself after the next success. A second
 issue warns when `main` has had no commit for 45 days, because GitHub disables
 schedules in public repositories after 60 days without activity.
+
+**Fast start.** `worker/updateTrigger.ts` compares versions every 10 minutes and
+starts the workflow when Bungie publishes a new one. It needs the Worker secret
+`GITHUB_DISPATCH_TOKEN`, a fine-grained GitHub token for this repository with
+only "Actions: write", and stays off without it. The organization must allow
+that token's lifetime. The GitHub schedule remains the safety net: it catches
+what the trigger misses, and opens an issue when the trigger stops working.
 
 **Rehearsal** against a local copy of the bucket, without any production access:
 

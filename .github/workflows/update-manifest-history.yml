@@ -64,6 +64,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           UPDATE_OUTCOME: ${{ steps.update.outcome }}
           IDLE_DAYS: ${{ steps.idle.outputs.days }}
+          TRIGGER_PROBLEM: ${{ steps.update.outputs.trigger_problem }}
         run: |
           # sync_issue <title> <body>: an empty body means the problem is gone.
           sync_issue() {
@@ -91,3 +92,14 @@ jobs:
             problem="The last commit on main is $IDLE_DAYS days old. After 60 days without activity GitHub disables the hourly manifest history update. Push any commit to main to prevent that. This issue closes itself afterwards."
           fi
           sync_issue 'Manifest history update will be paused by GitHub soon' "$problem"
+
+          # Unknown while the update itself fails, so leave that issue alone then.
+          if [ "$UPDATE_OUTCOME" = success ]; then
+            problem=''
+            if [ -n "$TRIGGER_PROBLEM" ]; then
+              problem="The Cloudflare cron trigger that starts updates right after a game update is not working. $TRIGGER_PROBLEM
+
+          Updates still arrive through GitHub's slower schedule. If GitHub rejects the token, replace the Worker secret GITHUB_DISPATCH_TOKEN. This issue closes itself once the trigger works again."
+            fi
+            sync_issue 'Manifest history cron trigger is not working' "$problem"
+          fi

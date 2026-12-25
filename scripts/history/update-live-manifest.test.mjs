@@ -3,7 +3,7 @@ import { gunzipSync, gzipSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeEntryDates, encodeEntryDates } from './entry-dates-codec.mjs';
 import { createWorkerStore } from './history-store.mjs';
-import { update } from './update-live-manifest.mjs';
+import { describeTriggerProblem, update } from './update-live-manifest.mjs';
 
 const DATE = '2026-01-01T00:00:00.000Z';
 const item = (name, extra) => ({ displayProperties: { name }, index: 1, ...extra });
@@ -184,6 +184,22 @@ describe('update', () => {
     objects.delete('v1/latest-snapshot/Old.json.gz');
     expect(await update({ store: memoryStore() })).toMatch(/\+1 ~1 -1.*not compared, no baseline: Old/);
     expect(read('v1/versions.json').snapshots.Old).toBe(1);
+  });
+});
+
+describe('describeTriggerProblem', () => {
+  const now = Date.parse('2027-01-01T12:00:00Z');
+  it.each([
+    ['is fine before the trigger is switched on', null, ''],
+    ['is fine after a recent check', { checkedAt: '2027-01-01T11:50:00Z', error: null }, ''],
+    ['reports a failing check', { checkedAt: '2027-01-01T11:50:00Z', error: 'HTTP 401' }, 'HTTP 401'],
+    ['reports a silent trigger', { checkedAt: '2027-01-01T05:00:00Z', error: null }, 'last ran at'],
+    ['reports an unreadable time', { error: null }, 'last ran at'],
+  ])('%s', async (_name, state, expected) => {
+    if (state) seedJson('updater/trigger.json', state);
+    const problem = await describeTriggerProblem(memoryStore(), now);
+    if (expected) expect(problem).toContain(expected);
+    else expect(problem).toBe('');
   });
 });
 

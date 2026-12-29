@@ -358,9 +358,10 @@ try {
       timeout: 60_000,
     });
     await page.waitForFunction(
+      // The full item table is about 200 MB, which takes minutes on a busy machine.
       () => !document.querySelector('[class*="liteTag"]'),
       null,
-      { timeout: 120_000 },
+      { timeout: 400_000 },
     );
     console.log('Sunshot inspector opened.');
     await explorerSearch.fill('Rampage');

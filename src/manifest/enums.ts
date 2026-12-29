@@ -372,6 +372,7 @@ export const DestinyActivityModeType: EnumMap = {
   90: 'IronBannerRift',
   91: 'IronBannerZoneControl',
   92: 'Relic',
+  93: 'LawlessFrontier',
 };
 
 export const DestinyActivityModeCategory: EnumMap = {
@@ -525,7 +526,7 @@ export const DestinyCollectibleState: EnumMap = {
 export const DestinyItemSortType: EnumMap = {
   0: 'ItemId',
   1: 'Timestamp',
-  2: 'DisplayName',
+  2: 'StackSize',
 };
 
 export const DestinyVendorItemRefundPolicy: EnumMap = {
@@ -536,8 +537,22 @@ export const DestinyVendorItemRefundPolicy: EnumMap = {
 
 export const DestinyActivityNavPointType: EnumMap = {
   0: 'Inactive',
-  1: 'Primary',
-  2: 'Secondary',
+  1: 'PrimaryObjective',
+  2: 'SecondaryObjective',
+  3: 'TravelObjective',
+  4: 'PublicEventObjective',
+  5: 'AmmoCache',
+  6: 'PointTypeFlag',
+  7: 'CapturePoint',
+  8: 'DefensiveEncounter',
+  9: 'GhostInteraction',
+  10: 'KillAi',
+  11: 'QuestItem',
+  12: 'PatrolMission',
+  13: 'Incoming',
+  14: 'ArenaObjective',
+  15: 'AutomationHint',
+  16: 'TrackedQuest',
 };
 
 export const DestinyRewardSourceCategory: EnumMap = {
@@ -545,6 +560,15 @@ export const DestinyRewardSourceCategory: EnumMap = {
   1: 'Activity',
   2: 'Vendor',
   3: 'Aggregate',
+};
+
+export const DestinyMilestoneType: EnumMap = {
+  0: 'Unknown',
+  1: 'Tutorial',
+  2: 'OneTime',
+  3: 'Weekly',
+  4: 'Daily',
+  5: 'Special',
 };
 
 export const DestinyRace: EnumMap = {
@@ -586,18 +610,21 @@ export const EquipFailureReason: EnumMap = {
   2: 'ItemUniqueEquipRestricted',
   4: 'ItemFailedUnlockCheck',
   8: 'ItemFailedLevelCheck',
-  16: 'ItemWornOut',
-  32: 'ItemNotOnCharacter',
+  16: 'ItemWrapped',
+  32: 'ItemNotLoaded',
+  64: 'ItemEquipBlocklisted',
+  128: 'ItemLoadoutRequirementNotMet',
 };
 
 /** Flags: reasons an activity join is closed. */
 export const DestinyJoinClosedReasons: EnumMap = {
   0: 'None',
   1: 'InMatchmaking',
-  2: 'LoadingDisallowed',
-  4: 'SolosDisallowed',
-  8: 'ReachedMaxFireteamSize',
-  16: 'ReachedMaxNumMembers',
+  2: 'Loading',
+  4: 'SoloMode',
+  8: 'InternalReasons',
+  16: 'DisallowedByGameState',
+  32768: 'Offline',
 };
 
 export const DestinyVendorFilter: EnumMap = {
@@ -609,7 +636,10 @@ export const BungieMembershipType: EnumMap = {
   0: 'None',
   1: 'TigerXbox',
   2: 'TigerPsn',
+  3: 'TigerSteam',
   4: 'TigerBlizzard',
+  5: 'TigerStadia',
+  6: 'TigerEgs',
   10: 'TigerDemon',
   254: 'BungieNext',
   [-1]: 'All',
@@ -642,7 +672,7 @@ export const DestinyTalentNodeStepImpactEffects: EnumMap = {
   4: 'Flinch',
   8: 'CollateralDamage',
   16: 'Disorient',
-  32: 'HighlightEnemy',
+  32: 'HighlightTarget',
   63: 'All',
 };
 
@@ -682,6 +712,162 @@ export const DestinyTalentNodeStepDamageTypes: EnumMap = {
   15: 'All',
 };
 
+export const DestinyActivityDifficultyTierType: EnumMap = {
+  0: 'Default',
+  1: 'Training',
+};
+
+export const DestinyActivityDifficultyId: EnumMap = {
+  0: 'Trivial',
+  1: 'Easy',
+  2: 'Normal',
+  3: 'Challenging',
+  4: 'Hard',
+  5: 'Brave',
+  6: 'AlmostImpossible',
+  7: 'Impossible',
+};
+
+export const DestinyActivityModifierConnotation: EnumMap = {
+  0: 'Neutral',
+  1: 'Positive',
+  2: 'Negative',
+  3: 'Affix',
+  4: 'Informational',
+  5: 'Reward',
+  6: 'Event',
+};
+
+export const DestinyActivityModifierDisplayCategory: EnumMap = {
+  0: 'None',
+  1: 'ModeRules',
+  2: 'SelfBuildcraft',
+  3: 'EnemyAdjustment',
+  4: 'EnemyBuildcraft',
+  5: 'Seasonal',
+  6: 'Fun',
+};
+
+export const DestinyActivitySkullDynamicUse: EnumMap = {
+  0: 'Unknown',
+  1: 'Allowed',
+  2: 'Disallowed',
+};
+
+export const DestinyActivityTreeChildSortMode: EnumMap = {
+  0: 'Investment',
+  1: 'FocusFirst',
+  2: 'BonusAndFocusFirst',
+};
+
+export const DestinyActivityTreeType: EnumMap = {
+  0: 'FireteamFinder',
+  1: 'Curator',
+  2: 'EventHome',
+  3: 'SeasonHome',
+};
+
+export const DestinyVendorProgressionType: EnumMap = {
+  0: 'Default',
+  1: 'Ritual',
+  2: 'NoSeasonalRefresh',
+};
+
+export const VendorInteractionType: EnumMap = {
+  0: 'Unknown',
+  1: 'Undefined',
+  2: 'QuestComplete',
+  3: 'QuestContinue',
+  4: 'ReputationPreview',
+  5: 'RankUpReward',
+  6: 'TokenTurnIn',
+  7: 'QuestAccept',
+  8: 'ProgressTab',
+  9: 'End',
+  10: 'Start',
+};
+
+export const ItemPerkVisibility: EnumMap = {
+  0: 'Visible',
+  1: 'Disabled',
+  2: 'Hidden',
+};
+
+export const SocketTypeActionType: EnumMap = {
+  0: 'InsertPlug',
+  1: 'InfuseItem',
+  2: 'ReinitializeSocket',
+};
+
+export const FireteamFinderCodeOptionType: EnumMap = {
+  0: 'None',
+  1: 'ApplicationOnly',
+  2: 'OnlineOnly',
+  3: 'PlayerCount',
+  4: 'Title',
+  5: 'Tags',
+  6: 'FinderActivityGraph',
+  7: 'MicrophoneRequired',
+};
+
+export const FireteamFinderLabelFieldType: EnumMap = {
+  0: 'Title',
+  1: 'Label',
+};
+
+export const FireteamFinderOptionAvailability: EnumMap = {
+  0: 'None',
+  1: 'CreateListingBuilder',
+  2: 'SearchListingBuilder',
+  4: 'ListingViewer',
+  8: 'LobbyViewer',
+};
+
+export const FireteamFinderOptionControlType: EnumMap = {
+  0: 'None',
+  1: 'ValueCollection',
+  2: 'RadioButton',
+};
+
+export const FireteamFinderOptionDisplayFormat: EnumMap = {
+  0: 'Text',
+  1: 'Integer',
+  2: 'Bool',
+  3: 'FormatString',
+};
+
+export const FireteamFinderOptionSearchFilterType: EnumMap = {
+  0: 'None',
+  1: 'All',
+  2: 'Any',
+  3: 'InRangeInclusive',
+  4: 'InRangeExclusive',
+  5: 'GreaterThan',
+  6: 'GreaterThanOrEqualTo',
+  7: 'LessThan',
+  8: 'LessThanOrEqualTo',
+};
+
+export const FireteamFinderOptionValueFlags: EnumMap = {
+  0: 'None',
+  1: 'CreateListingDefaultValue',
+  2: 'SearchFilterDefaultValue',
+};
+
+export const FireteamFinderOptionValueProviderType: EnumMap = {
+  0: 'None',
+  1: 'Values',
+  2: 'PlayerCount',
+  3: 'FireteamFinderLabels',
+  4: 'FireteamFinderActivityGraph',
+  5: 'FireteamFinderUIActivityTree',
+};
+
+export const FireteamFinderOptionVisibility: EnumMap = {
+  0: 'Always',
+  1: 'ShowWhenChangedFromDefault',
+};
+
 /* -------------------------------------------------------------------------- */
 /* Annotation lookup                                                          */
 /* -------------------------------------------------------------------------- */
@@ -700,12 +886,21 @@ const ANNOTATION_FIELDS: Readonly<Record<string, EnumDefinition>> = {
   damagetype: definition('DamageType', DamageType),
   defaultdamagetype: definition('DamageType', DamageType),
   damagetypehashes: definition('DamageType', DamageType),
+  damagetypes: definition('DamageType', DamageType),
+  huddamagetype: definition('DamageType', DamageType),
+  weapontype: definition('DestinyItemSubType', DestinyItemSubType),
+  grantdestinyitemtype: definition('DestinyItemType', DestinyItemType),
+  grantdestinysubtype: definition('DestinyItemSubType', DestinyItemSubType),
+  grantdestinybreakertype: definition('DestinyBreakerType', DestinyBreakerType),
+  grantdestinyclass: definition('DestinyClass', DestinyClass),
   ammunitiontype: definition('DestinyAmmunitionType', DestinyAmmunitionType),
   ammotype: definition('DestinyAmmunitionType', DestinyAmmunitionType),
   breakertype: definition('DestinyBreakerType', DestinyBreakerType),
   energytype: definition('DestinyEnergyType', DestinyEnergyType),
   scope: definition('DestinyScope', DestinyScope),
   gatingscope: definition('DestinyGatingScope', DestinyGatingScope),
+  purchasablescope: definition('DestinyGatingScope', DestinyGatingScope),
+  visibilityscope: definition('DestinyGatingScope', DestinyGatingScope),
   stataggregationtype: definition('DestinyStatAggregationType', DestinyStatAggregationType),
   statcategory: definition('DestinyStatCategory', DestinyStatCategory),
   plugsources: definition('SocketPlugSources', SocketPlugSources, true),
@@ -731,6 +926,8 @@ const ANNOTATION_FIELDS: Readonly<Record<string, EnumDefinition>> = {
   toaststyle: definition('DestinyRecordToastStyle', DestinyRecordToastStyle),
   activitymodetype: definition('DestinyActivityModeType', DestinyActivityModeType),
   modetype: definition('DestinyActivityModeType', DestinyActivityModeType),
+  activitymodetypes: definition('DestinyActivityModeType', DestinyActivityModeType),
+  directactivitymodetype: definition('DestinyActivityModeType', DestinyActivityModeType),
   activitymodecategory: definition('DestinyActivityModeCategory', DestinyActivityModeCategory),
   modecategory: definition('DestinyActivityModeCategory', DestinyActivityModeCategory),
   bucketscope: definition('BucketScope', BucketScope),
@@ -748,9 +945,15 @@ const ANNOTATION_FIELDS: Readonly<Record<string, EnumDefinition>> = {
     true,
   ),
   equippingattributes: definition('EquippingItemBlockAttributes', EquippingItemBlockAttributes, true),
+  inprogressvaluestyle: definition('DestinyUnlockValueUIStyle', DestinyUnlockValueUIStyle),
+  completedvaluestyle: definition('DestinyUnlockValueUIStyle', DestinyUnlockValueUIStyle),
   unlockvalueuistyle: definition('DestinyUnlockValueUIStyle', DestinyUnlockValueUIStyle),
   progressionscope: definition('DestinyProgressionScope', DestinyProgressionScope),
   destinyprogressionscope: definition('DestinyProgressionScope', DestinyProgressionScope),
+  displayeffecttype: definition(
+    'DestinyProgressionStepDisplayEffect',
+    DestinyProgressionStepDisplayEffect,
+  ),
   stepdisplayeffect: definition('DestinyProgressionStepDisplayEffect', DestinyProgressionStepDisplayEffect),
   progressionstepdisplayeffect: definition(
     'DestinyProgressionStepDisplayEffect',
@@ -758,6 +961,30 @@ const ANNOTATION_FIELDS: Readonly<Record<string, EnumDefinition>> = {
   ),
   displaycategorysortorder: definition('VendorDisplayCategorySortOrder', VendorDisplayCategorySortOrder),
   sortorder: definition('VendorDisplayCategorySortOrder', VendorDisplayCategorySortOrder),
+  itemrewardsselection: definition(
+    'DestinyVendorInteractionRewardSelection',
+    DestinyVendorInteractionRewardSelection,
+  ),
+  vendorprogressiontype: definition('DestinyVendorProgressionType', DestinyVendorProgressionType),
+  interactiontype: definition('VendorInteractionType', VendorInteractionType),
+  exclusivity: definition('BungieMembershipType', BungieMembershipType),
+  sortitemsby: definition('DestinyItemSortType', DestinyItemSortType),
+  perkvisibility: definition('ItemPerkVisibility', ItemPerkVisibility),
+  mindisplaydifficultyid: definition('DestinyActivityDifficultyId', DestinyActivityDifficultyId),
+  activitymodifierconnotation: definition(
+    'DestinyActivityModifierConnotation',
+    DestinyActivityModifierConnotation,
+  ),
+  activitymodifierdisplaycategory: definition(
+    'DestinyActivityModifierDisplayCategory',
+    DestinyActivityModifierDisplayCategory,
+  ),
+  dynamicuse: definition('DestinyActivitySkullDynamicUse', DestinyActivitySkullDynamicUse),
+  activitytreechildsortmode: definition(
+    'DestinyActivityTreeChildSortMode',
+    DestinyActivityTreeChildSortMode,
+  ),
+  enabledontreetypeslistenum: definition('DestinyActivityTreeType', DestinyActivityTreeType),
   rewardselection: definition(
     'DestinyVendorInteractionRewardSelection',
     DestinyVendorInteractionRewardSelection,
@@ -771,6 +998,7 @@ const ANNOTATION_FIELDS: Readonly<Record<string, EnumDefinition>> = {
   visibility: definition('DestinySocketVisibility', DestinySocketVisibility),
   socketvisibility: definition('DestinySocketVisibility', DestinySocketVisibility),
   grantstyle: definition('DestinyObjectiveGrantStyle', DestinyObjectiveGrantStyle),
+  milestonetype: definition('DestinyMilestoneType', DestinyMilestoneType),
   objectivegrantstyle: definition('DestinyObjectiveGrantStyle', DestinyObjectiveGrantStyle),
   objectiveuistyle: definition('DestinyObjectiveUiStyle', DestinyObjectiveUiStyle),
   aggregationtype: definition('DestinyStatAggregationType', DestinyStatAggregationType),
@@ -852,6 +1080,51 @@ const ANNOTATION_FIELDS: Readonly<Record<string, EnumDefinition>> = {
   ),
 };
 
+/**
+ * Fields that mean something else in one table than their name does elsewhere.
+ * `null` marks numbers that Bungie has never explained.
+ */
+const TABLE_FIELDS: Readonly<Record<string, Readonly<Record<string, EnumDefinition | null>>>> = {
+  activitydifficultytiercollection: {
+    tiertype: definition('DestinyActivityDifficultyTierType', DestinyActivityDifficultyTierType),
+  },
+  activitygraph: { state: definition('DestinyGraphNodeState', DestinyGraphNodeState) },
+  breakertype: { enumvalue: definition('DestinyBreakerType', DestinyBreakerType) },
+  damagetype: { enumvalue: definition('DamageType', DamageType) },
+  energytype: { enumvalue: definition('DestinyEnergyType', DestinyEnergyType) },
+  fireteamfinderlabel: {
+    allowinfields: definition('FireteamFinderLabelFieldType', FireteamFinderLabelFieldType),
+  },
+  fireteamfinderoption: {
+    availability: definition(
+      'FireteamFinderOptionAvailability',
+      FireteamFinderOptionAvailability,
+      true,
+    ),
+    codeoptiontype: definition('FireteamFinderCodeOptionType', FireteamFinderCodeOptionType),
+    displayformattype: definition(
+      'FireteamFinderOptionDisplayFormat',
+      FireteamFinderOptionDisplayFormat,
+    ),
+    flags: definition('FireteamFinderOptionValueFlags', FireteamFinderOptionValueFlags, true),
+    searchfiltertype: definition(
+      'FireteamFinderOptionSearchFilterType',
+      FireteamFinderOptionSearchFilterType,
+    ),
+    visibility: definition('FireteamFinderOptionVisibility', FireteamFinderOptionVisibility),
+  },
+  inventorybucket: { scope: definition('BucketScope', BucketScope) },
+  objective: {
+    scope: definition('DestinyGatingScope', DestinyGatingScope),
+    style: definition('DestinyObjectiveGrantStyle', DestinyObjectiveGrantStyle),
+    valuestyle: definition('DestinyUnlockValueUIStyle', DestinyUnlockValueUIStyle),
+  },
+  progression: { scope: definition('DestinyProgressionScope', DestinyProgressionScope) },
+  sockettype: { actiontype: definition('SocketTypeActionType', SocketTypeActionType) },
+  unlock: { scope: null },
+  unlockvalue: { aggregationtype: null, scope: null },
+};
+
 function normalizeKey(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
@@ -896,12 +1169,25 @@ function annotate(definitionValue: EnumDefinition, value: number): EnumAnnotatio
     return { enumName: definitionValue.name, label, isBitmask: true };
   }
 
-  const label = definitionValue.values[value >>> 0];
+  const label = definitionValue.values[value] ?? definitionValue.values[value >>> 0];
   if (!label) return null;
   return { enumName: definitionValue.name, label };
 }
 
-function resolveContextualField(field: string, parent: string): EnumDefinition | null {
+function resolveContextualField(field: string, parent: string, table: string): EnumDefinition | null {
+  // The options of a finder setting say where they come from and how to pick them.
+  if (table === 'fireteamfinderoption' && field === 'type') {
+    if (parent === 'values') {
+      return definition(
+        'FireteamFinderOptionValueProviderType',
+        FireteamFinderOptionValueProviderType,
+      );
+    }
+    if (parent === 'control') {
+      return definition('FireteamFinderOptionControlType', FireteamFinderOptionControlType);
+    }
+  }
+
   if (field === 'uistyle' || field === 'uilabelstyle') {
     if (parent.includes('objective')) return definition('DestinyObjectiveUiStyle', DestinyObjectiveUiStyle);
     if (parent.includes('plug') || parent.includes('socket')) {
@@ -914,6 +1200,12 @@ function resolveContextualField(field: string, parent: string): EnumDefinition |
     if (parent.includes('socketcategory')) {
       return definition('SocketCategoryStyle', SocketCategoryStyle);
     }
+    return null;
+  }
+
+  if (parent === 'objective') {
+    if (field === 'valuestyle') return definition('DestinyUnlockValueUIStyle', DestinyUnlockValueUIStyle);
+    if (field === 'scope') return definition('DestinyGatingScope', DestinyGatingScope);
     return null;
   }
 
@@ -959,21 +1251,28 @@ function resolveContextualField(field: string, parent: string): EnumDefinition |
 }
 
 /**
- * Annotate a numeric enum field for the JSON inspector. Returns null when the
- * field is not a known enum or the value is outside the known range.
+ * Name the value of a numeric enum field. Returns null when the field is not a
+ * known enum or the value is outside the known range. `table` settles fields
+ * whose name several enums share; both its full and its short name work.
  */
 export function annotateEnumField(
   fieldName: string,
   value: number,
   parentKey?: string,
+  table?: string,
 ): EnumAnnotation | null {
-  const field = normalizeKey(fieldName);
+  // The entries of a list are what the list is called.
+  const isPosition = parentKey !== undefined && /^\d+$/.test(fieldName);
+  const field = normalizeKey(isPosition ? parentKey : fieldName);
   if (!field || field === 'hash' || field.endsWith('hash')) return null;
 
-  const parent = parentKey ? normalizeKey(parentKey) : '';
+  const owner = table ? normalizeKey(table.replace(/^Destiny|Definition$/g, '')) : '';
+  const own = TABLE_FIELDS[owner]?.[field];
+  if (own !== undefined) return own && annotate(own, value);
 
+  const parent = parentKey ? normalizeKey(parentKey) : owner;
   if (parent) {
-    const contextual = resolveContextualField(field, parent);
+    const contextual = resolveContextualField(field, parent, owner);
     if (contextual) return annotate(contextual, value);
   }
 

@@ -67,6 +67,7 @@ import {
   referencesCache,
   variantsCache,
 } from './utils/inspectorCache';
+import { useOverviewData } from './components/inspector/useOverviewData';
 import { isDeepSearchActive, stripDeepSearchPrefix } from './utils/queryTokens';
 import styles from './App.module.scss';
 
@@ -1929,6 +1930,21 @@ export function App(): ReactNode {
     detailReloadCounter,
   ]);
 
+  const hasAllItems = useExplorerStore((s) =>
+    s.tables.some(({ name, hasFullData }) => name === 'DestinyInventoryItemDefinition' && hasFullData),
+  );
+  const overviewData = useOverviewData({
+    target: currentRef,
+    enabled: activeTab === 'overview' && !isHistoryRoute,
+    ready: manifestReady && !manifestSwitching,
+    loadedTableCount: manifestLoadedTableCount,
+    isPartial: detail === null || detail.isLite === true,
+    hasAllItems,
+    detail,
+    showClarity: showClarityDescriptions,
+    scope: `${locale}:${manifestVersionSignature ?? ''}:${detailReloadCounter}`,
+  });
+
   const activeBaseKey = diffBaseKey ?? '';
   const activeTargetKey = diffTargetKey ?? '';
 
@@ -2287,9 +2303,11 @@ export function App(): ReactNode {
   const handleNavigateRef = useCallback(
     (ref: DefinitionRef, inNewTab = false) => {
       flushActiveInspectorDomScroll();
+      // Following links in the Overview keeps showing overviews.
+      const tab = useExplorerStore.getState().activeTab === 'overview' ? 'overview' : undefined;
 
       if (inNewTab) {
-        openInNewTab(ref, true);
+        openInNewTab(ref, true, undefined, tab);
         syncBrowserHistory('replace');
         return;
       }
@@ -2312,7 +2330,7 @@ export function App(): ReactNode {
         }
       }
 
-      navigateInTab(ref);
+      navigateInTab(ref, undefined, tab);
 
       const nextState = useExplorerStore.getState();
       const nextActive =
@@ -2794,6 +2812,7 @@ export function App(): ReactNode {
                   variantsLoading={variantsLoading}
                   references={references}
                   referencesLoading={referencesLoading}
+                  overviewData={overviewData}
                   baseDetail={
                     baseDetailState.key === activeBaseKey
                       ? baseDetailState.detail

@@ -21,6 +21,8 @@ export interface CollectorState {
   items: CollectedItem[];
   toggleCollectMode: () => void;
   addItem: (item: NewCollectedItem) => void;
+  /** Add many entries at once; returns how many were not collected yet. */
+  addItems: (items: NewCollectedItem[]) => number;
   removeItem: (table: string, hash: number) => void;
   toggleItem: (item: NewCollectedItem) => void;
   hasItem: (table: string, hash: number) => boolean;
@@ -131,6 +133,18 @@ export const useCollectorStore = create<CollectorState>()(
       items: [],
 
       toggleCollectMode: () => set((state) => ({ collectMode: !state.collectMode })),
+
+      addItems: (items) => {
+        const known = new Set(get().items.map((item) => `${item.table}:${item.hash}`));
+        const added = items.flatMap((item) => {
+          const key = `${item.table}:${item.hash}`;
+          if (known.has(key)) return [];
+          known.add(key);
+          return [{ ...item, addedAt: item.addedAt ?? Date.now() }];
+        });
+        if (added.length > 0) set((state) => ({ items: [...state.items, ...added] }));
+        return added.length;
+      },
 
       addItem: (item) =>
         set((state) => {

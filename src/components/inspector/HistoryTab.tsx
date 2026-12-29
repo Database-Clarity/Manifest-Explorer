@@ -175,6 +175,7 @@ function ModeButtons<T extends string>({
 }
 
 function SnapshotFormatted({
+  table,
   snapshot,
   diffBefore,
   toolbarLeading,
@@ -183,6 +184,7 @@ function SnapshotFormatted({
   onNavigateRef,
   onCopy,
 }: {
+  table: string;
   snapshot: unknown;
   diffBefore?: unknown;
   toolbarLeading?: ReactNode;
@@ -200,6 +202,7 @@ function SnapshotFormatted({
   }
   return (
     <JsonTree
+      table={table}
       data={snapshotIsRecord ? (snapshot as Record<string, unknown>) : {}}
       diffBefore={diffBefore}
       resolvedRefs={resolvedRefs}
@@ -214,6 +217,7 @@ function SnapshotFormatted({
 }
 
 const RevisionCard = memo(function RevisionCard({
+  table,
   revision,
   expanded,
   onToggle,
@@ -227,6 +231,7 @@ const RevisionCard = memo(function RevisionCard({
   filenameStem,
   onOpenRelease,
 }: {
+  table: string;
   revision: ResolvedItemRevision;
   expanded: boolean;
   onToggle: (version: number) => void;
@@ -351,6 +356,7 @@ const RevisionCard = memo(function RevisionCard({
             />
           ) : mode === 'formatted' ? (
             <SnapshotFormatted
+              table={table}
               snapshot={after}
               diffBefore={before}
               toolbarLeading={modeToggle}
@@ -689,6 +695,7 @@ export const HistoryTab = memo(function HistoryTab({
               return (
                 <div className={styles.historyTimelineEntry} key={revision.v}>
                   <RevisionCard
+                    table={table}
                     revision={revision}
                     expanded={expandedVersion === revision.v}
                     onToggle={toggleRevision}
@@ -757,6 +764,7 @@ export const HistoryTab = memo(function HistoryTab({
             />
           ) : (
             <SnapshotFormatted
+              table={table}
               snapshot={compareSnapshots.to}
               diffBefore={compareSnapshots.from}
               toolbarLeading={compareModeToggle}

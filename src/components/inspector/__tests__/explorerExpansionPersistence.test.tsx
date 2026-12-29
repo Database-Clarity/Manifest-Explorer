@@ -129,7 +129,9 @@ const details: Record<string, DefinitionDetailPayload> = {
   [`${refB.table}:${refB.hash}`]: detailB,
 };
 
-function InspectorHarness(): ReactNode {
+function InspectorHarness({
+  references = null,
+}: Partial<Pick<ComponentProps<typeof DefinitionInspector>, 'references'>>): ReactNode {
   const history = useExplorerStore((state) => state.history);
   const historyIndex = useExplorerStore((state) => state.historyIndex);
   const switchSession = useExplorerStore((state) => state.switchSession);
@@ -151,7 +153,7 @@ function InspectorHarness(): ReactNode {
     error: null,
     variants: [],
     variantsLoading: false,
-    references: null,
+    references,
     referencesLoading: false,
     baseDetail: null,
     targetDetail: null,
@@ -253,6 +255,29 @@ describe('Explorer formatted JSON expansion persistence', () => {
     expect([raw().scrollTop, raw().scrollLeft]).toEqual([214, 542]);
     clickSessionTab(host, 'Ace of Spades');
     expect([raw().scrollTop, raw().scrollLeft]).toEqual([80, 125]);
+  });
+
+  it('names every view in full, with its count apart so only that can drop out', () => {
+    const reference = {
+      sourceTable: refB.table,
+      sourceHash: refB.hash,
+      sourceName: 'Ace of Spades',
+      sourceSubtitle: '',
+      paths: [],
+    };
+    const host = mount(createElement(InspectorHarness, {
+      references: {
+        references: [reference, { ...reference, sourceHash: 333 }],
+        scannedTables: [],
+        unloadedPriorityTables: [],
+        durationMs: 0,
+      },
+    }));
+    const tabs = Array.from(host.querySelectorAll('[aria-label="Inspector views"] [role="tab"]'));
+    expect(tabs.map((tab) => tab.textContent)).toEqual([
+      'Formatted', 'Overview', 'Variants', 'References (2)', 'Raw', 'History',
+    ]);
+    expect(tabs[3]!.querySelector('[data-label]')!.textContent).toBe('References');
   });
 
   it('roves keyboard focus in both tab strips and keeps selection until activation', () => {

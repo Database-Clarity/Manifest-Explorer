@@ -14,6 +14,12 @@
   // in their own module so their `field` padding can never win the cascade.
   padding-inline-end: 1.75rem;
 
+  // An empty field has no clear button, so its hint gets that room.
+  &:placeholder-shown {
+    padding-inline-end: 0.5rem;
+    text-overflow: ellipsis;
+  }
+
   // Native Chromium search affordances are disabled app-wide; this is the
   // component-local guard for fields that do not use the shared wrapper.
   &::-webkit-search-cancel-button,

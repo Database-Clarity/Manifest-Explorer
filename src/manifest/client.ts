@@ -9,11 +9,13 @@
 import type {
   ClarityDescriptionEntry,
   DefinitionDetailPayload,
+  DefinitionUsage,
   FilterCatalog,
   FuzzySearchOptions,
   GroupBy,
   ManifestSource,
   ManifestStatus,
+  OverviewContext,
   QueryPrecedence,
   ResolvedSummaryEntry,
   ReverseReferenceResponse,
@@ -31,8 +33,11 @@ import type {
   DeepSearchRequest,
   GetCacheStatsRequest,
   GetClarityDescriptionRequest,
+  GetClarityDescriptionsRequest,
   GetDefinitionRequest,
+  GetDefinitionUsageRequest,
   GetFilterCatalogRequest,
+  GetOverviewContextRequest,
   GetReverseReferencesRequest,
   GetVariantsRequest,
   InitRequest,
@@ -240,6 +245,28 @@ export function getReverseReferences(
   return send<GetReverseReferencesRequest, ReverseReferenceResponse>(request);
 }
 
+/** Text and breadcrumbs for the definitions this one links to. */
+export function getOverviewContext(table: string, hash: number): Promise<OverviewContext> {
+  const request: GetOverviewContextRequest = {
+    type: 'getOverviewContext',
+    id: ++nextId,
+    table,
+    hash,
+  };
+  return send<GetOverviewContextRequest, OverviewContext>(request);
+}
+
+/** Everything that points at this definition, plus gear that can carry it. */
+export function getDefinitionUsage(table: string, hash: number): Promise<DefinitionUsage> {
+  const request: GetDefinitionUsageRequest = {
+    type: 'getDefinitionUsage',
+    id: ++nextId,
+    table,
+    hash,
+  };
+  return send<GetDefinitionUsageRequest, DefinitionUsage>(request);
+}
+
 export function getClarityDescription(
   hash: number,
 ): Promise<ClarityDescriptionEntry | undefined> {
@@ -249,6 +276,19 @@ export function getClarityDescription(
     hash,
   };
   return send<GetClarityDescriptionRequest, ClarityDescriptionEntry | undefined>(request);
+}
+
+export function getClarityDescriptions(
+  hashes: number[],
+  itemHash?: number,
+): Promise<Record<number, ClarityDescriptionEntry>> {
+  const request: GetClarityDescriptionsRequest = {
+    type: 'getClarityDescriptions',
+    id: ++nextId,
+    hashes,
+    ...(itemHash !== undefined ? { itemHash } : {}),
+  };
+  return send<GetClarityDescriptionsRequest, Record<number, ClarityDescriptionEntry>>(request);
 }
 
 export function checkForUpdates(): Promise<UpdateCheckResult> {

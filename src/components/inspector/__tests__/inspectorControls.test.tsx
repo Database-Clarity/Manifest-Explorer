@@ -3,6 +3,37 @@
 import { act, createElement, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+/** Node exposes its own localStorage accessor; install an in-memory storage before stores load. */
+vi.hoisted(() => {
+  const values = new Map<string, string>();
+  const storage: Storage = {
+    get length() {
+      return values.size;
+    },
+    clear() {
+      values.clear();
+    },
+    getItem(key) {
+      return values.get(key) ?? null;
+    },
+    key(index) {
+      return [...values.keys()][index] ?? null;
+    },
+    removeItem(key) {
+      values.delete(key);
+    },
+    setItem(key, value) {
+      values.set(key, String(value));
+    },
+  };
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: storage,
+    writable: true,
+  });
+});
+
 import type { DefinitionDetailPayload } from '../../../types/manifest';
 import { useDiffBucketStore } from '../../../stores/diffBucket';
 import { useExplorerStore } from '../../../stores/explorer';
@@ -240,6 +271,41 @@ describe('Inspector JSON controls', () => {
     expect(press('Enter', true)).toBe(true);
     expect(active()).toBe('entries[1].value');
     expect(saveExpansion).not.toHaveBeenCalled();
+  });
+
+  it('keeps the way to a jumped field open while its surroundings are toggled', () => {
+    const onExpandedChange = vi.fn();
+    const onJumpComplete = vi.fn();
+    const onFilterChange = vi.fn();
+    const host = mount(treeProps({
+      blocks: { sockets: { entries: [{ plug: 1 }, { plug: 2 }], intro: { text: 'a' } } },
+    }, undefined, {
+      jumpToPath: 'blocks.sockets.entries', initialFilter: 'nothing', onExpandedChange, onJumpComplete,
+      onFilterChange,
+    }));
+    const shown = () => Array.from(host.querySelectorAll<HTMLElement>('[data-json-row-path]'))
+      .map((row) => row.dataset.jsonRowPath);
+    const toggle = (path: string) => act(() =>
+      host.querySelector(`[data-json-row-path="${path}"]`)!.querySelector('button')!.click());
+    const opened = [
+      'blocks', 'blocks.sockets', 'blocks.sockets.entries', 'blocks.sockets.entries[0]',
+      'blocks.sockets.entries[1]', 'blocks.sockets.intro',
+    ];
+    expect(onJumpComplete).toHaveBeenCalledWith('blocks.sockets.entries');
+    expect(shown()).toEqual(opened);
+    expect(onExpandedChange).toHaveBeenLastCalledWith({
+      blocks: true, 'blocks.sockets': true, 'blocks.sockets.entries': true,
+    });
+    expect(host.querySelector('input')!.value).toBe('');
+
+    toggle('blocks.sockets.entries');
+    expect(shown()).toEqual(['blocks', 'blocks.sockets', 'blocks.sockets.entries', 'blocks.sockets.intro']);
+    toggle('blocks.sockets.entries');
+    expect(shown()).toEqual(opened);
+    toggle('blocks.sockets.entries[1]');
+    expect(shown()).toContain('blocks.sockets.entries[1].plug');
+    toggle('blocks.sockets');
+    expect(shown()).toEqual(['blocks', 'blocks.sockets']);
   });
 
   it('bounds the number of mounted expanded rows on large snapshots', () => {
@@ -593,7 +659,7 @@ describe('Overview navigation', () => {
     };
   }
 
-  it('reveals a socket description in place and keeps definition navigation explicit', () => {
+  it('shows a fixed perk description in place and keeps definition navigation explicit', () => {
     const onNavigateRef = vi.fn();
     const detail: DefinitionDetailPayload = {
       table: 'DestinyInventoryItemDefinition',
@@ -613,44 +679,48 @@ describe('Overview navigation', () => {
               name: 'Sunburn',
               itemTypeDisplayName: '',
               description: 'This weapon fires explosive rounds.',
+              category: 'intrinsics',
             }],
           }],
         }],
       },
     };
     const host = mount(createElement(OverviewTab, overviewProps(detail, onNavigateRef)));
-    const toggle = clickButton(host, /^Sunburn/);
-    const description = document.getElementById(toggle.getAttribute('aria-controls')!);
-    expect(toggle.getAttribute('aria-expanded')).toBe('true');
-    expect(description?.hidden).toBe(false);
-    expect(description?.textContent).toContain('explosive rounds');
+    expect(host.textContent).toContain('explosive rounds');
     expect(onNavigateRef).not.toHaveBeenCalled();
-    act(() => toggle.click());
-    expect(description?.hidden).toBe(true);
-    const open = host.querySelector<HTMLButtonElement>('[aria-label="Open Sunburn definition"]')!;
+    const open = host.querySelector<HTMLAnchorElement>('a[title="Open Sunburn"]')!;
+    expect(open).not.toBeNull();
     act(() => open.click());
     expect(onNavigateRef).toHaveBeenCalledWith(
-      expect.objectContaining({ table: 'DestinyInventoryItemDefinition', hash: 2 }),
+      expect.objectContaining({
+        table: 'DestinyInventoryItemDefinition',
+        hash: 2,
+        label: 'Sunburn',
+      }),
       false,
     );
   });
 
-  it('opens both reusable and randomized PlugSets from every socket and expands all socket pools', () => {
+  it('links PlugSets from perk columns and mod pools, and expands or collapses every pool', () => {
     const onNavigateRef = vi.fn();
-    const plugs = Array.from({ length: 22 }, (_, index) => ({
-      hash: 1000 + index,
-      name: `Perk ${index}`,
-      itemTypeDisplayName: 'Weapon Perk',
-      description: '',
-    }));
+    const plugsOf = (prefix: string, start: number, count: number, category: string) =>
+      Array.from({ length: count }, (_, index) => ({
+        hash: start + index,
+        name: `${prefix} ${index}`,
+        itemTypeDisplayName: prefix,
+        description: '',
+        category,
+      }));
     const detail: DefinitionDetailPayload = {
       table: 'DestinyInventoryItemDefinition',
       hash: 1,
       data: {
+        itemType: 3,
         sockets: {
           socketEntries: [
             { reusablePlugSetHash: 10, randomizedPlugSetHash: 20 },
             { randomizedPlugSetHash: 30 },
+            { reusablePlugSetHash: 40, randomizedPlugSetHash: 41 },
           ],
         },
       },
@@ -664,43 +734,81 @@ describe('Overview navigation', () => {
             sockets: [
               {
                 socketIndex: 0,
-                socketTypeName: 'Perk Slot',
-                plugs,
+                socketTypeName: 'Barrel',
+                plugs: plugsOf('Barrel', 1000, 2, 'barrels'),
                 plugSetHash: 10,
                 isRandomized: true,
               },
               {
                 socketIndex: 1,
-                socketTypeName: 'Randomized Slot',
-                plugs,
+                socketTypeName: 'Magazine',
+                plugs: plugsOf('Magazine', 1100, 2, 'magazines'),
+                plugSetHash: 30,
                 isRandomized: true,
               },
             ],
+          },
+          {
+            categoryHash: 6,
+            name: 'Armor Mods',
+            sockets: [{
+              socketIndex: 2,
+              socketTypeName: 'Mod',
+              plugs: plugsOf('Armor Mod', 1200, 13, 'enhancements.v2_head'),
+            }],
           },
         ],
       },
     };
     const host = mount(createElement(OverviewTab, overviewProps(detail, onNavigateRef)));
+    const byTitlePrefix = (root: ParentNode, prefix: string) => {
+      const link = Array.from(root.querySelectorAll('a')).find(
+        (candidate) => candidate.title.startsWith(prefix),
+      );
+      if (!link) throw new Error(`Could not find link titled ${prefix}`);
+      return link;
+    };
 
-    const plugSet20 = Array.from(host.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === 'PlugSet 20',
-    );
-    const plugSet30 = Array.from(host.querySelectorAll('button')).find(
-      (button) => button.textContent?.trim() === 'PlugSet 30',
-    );
-    expect(plugSet20).not.toBeUndefined();
-    expect(plugSet30).not.toBeUndefined();
-    act(() => plugSet20?.click());
-    expect(onNavigateRef).toHaveBeenCalledWith(
+    const barrelColumn = host.querySelector<HTMLElement>('[role="group"][aria-label="Barrel"]')!;
+    const magazineColumn = host.querySelector<HTMLElement>('[role="group"][aria-label="Magazine"]')!;
+    act(() => byTitlePrefix(barrelColumn, 'Open Plug Set 20,').click());
+    expect(onNavigateRef).toHaveBeenLastCalledWith(
       { table: 'DestinyPlugSetDefinition', hash: 20 },
       false,
     );
+    act(() => byTitlePrefix(magazineColumn, 'Open Plug Set 30,').click());
+    expect(onNavigateRef).toHaveBeenLastCalledWith(
+      { table: 'DestinyPlugSetDefinition', hash: 30 },
+      false,
+    );
 
-    clickButton(host, 'Expand all');
-    const expandedSlots = Array.from(host.querySelectorAll('button[aria-expanded="true"]'));
-    expect(expandedSlots.length).toBe(3);
-    clickButton(host, 'Collapse all');
-    expect(host.querySelectorAll('button[aria-expanded="true"]')).toHaveLength(0);
+    const socketsSection = Array.from(host.querySelectorAll<HTMLElement>('section')).find(
+      (section) => section.querySelector('h3 button')?.textContent?.includes('Sockets'),
+    )!;
+    expect(byTitlePrefix(socketsSection, 'Open Plug Set 41,')).not.toBeUndefined();
+    const plugSet40 = byTitlePrefix(socketsSection, 'Open Plug Set 40,');
+    act(() => plugSet40.click());
+    expect(onNavigateRef).toHaveBeenLastCalledWith(
+      { table: 'DestinyPlugSetDefinition', hash: 40 },
+      false,
+    );
+
+    const headingToggles = () =>
+      Array.from(host.querySelectorAll<HTMLButtonElement>('h3 button[aria-expanded]'));
+    const poolToggle = () => Array.from(
+      socketsSection.querySelectorAll<HTMLButtonElement>('button[aria-expanded]'),
+    ).find((button) => button.textContent?.includes('Armor Mod'));
+    expect(poolToggle()?.getAttribute('aria-expanded')).toBe('false');
+    clickButton(host, 'Expand');
+    expect(headingToggles().length).toBeGreaterThan(0);
+    expect(headingToggles().every((button) => button.getAttribute('aria-expanded') === 'true')).toBe(true);
+    expect(poolToggle()?.getAttribute('aria-expanded')).toBe('true');
+
+    clickButton(host, 'Collapse');
+    expect(headingToggles().every((button) => button.getAttribute('aria-expanded') === 'false')).toBe(true);
+    const socketsHeading = headingToggles().find((button) => button.textContent?.includes('Sockets'))!;
+    act(() => socketsHeading.click());
+    expect(poolToggle()?.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('renders a searchable PlugSet summary and navigable resolved item rows', () => {
@@ -730,19 +838,18 @@ describe('Overview navigation', () => {
     };
     const host = mount(createElement(OverviewTab, overviewProps(detail, onNavigateRef)));
 
-    expect(host.textContent).toContain('PlugSet Overview');
-    expect(host.textContent).toContain('13 plugs');
-    expect(host.textContent).toContain('12 rollable');
-    expect(host.textContent).toContain('1 retired');
-    const filter = host.querySelector<HTMLInputElement>(
-      'input[aria-label="Filter PlugSet 811071122 plugs"]',
-    );
-    expect(filter).not.toBeNull();
+    expect(host.textContent).not.toContain('PlugSet Overview');
+    expect(host.textContent).toContain('Plugs13, 1 retired');
     expect(host.textContent).toContain('Retired');
+    const filter = host.querySelector<HTMLInputElement>('input[aria-label="Filter overview"]');
+    expect(filter).not.toBeNull();
+    typeQuery(filter!, 'Plug 2');
+    expect(host.textContent).toContain('Plug 2');
+    expect(host.textContent).not.toContain('Plug 0');
+    typeQuery(filter!, '');
 
-    const firstPlug = Array.from(host.querySelectorAll('button')).find(
-      (button) => button.textContent?.includes('Plug 0'),
-    );
+    const firstPlug = host.querySelector<HTMLAnchorElement>('a[title="Open Plug 0"]');
+    expect(firstPlug).not.toBeNull();
     act(() => firstPlug?.click());
     expect(onNavigateRef).toHaveBeenCalledWith(
       {

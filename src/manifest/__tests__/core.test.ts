@@ -289,8 +289,30 @@ describe('enum annotations', () => {
     expect(annotateEnumField('membershipType', 1)?.label).toBe('TigerXbox');
     expect(annotateEnumField('unlockStatus', 2)?.label).toBe('Unlocked');
     expect(annotateEnumField('itemSortType', 1)?.label).toBe('Timestamp');
-    expect(annotateEnumField('navPointType', 1)?.label).toBe('Primary');
+    expect(annotateEnumField('navPointType', 1)?.label).toBe('PrimaryObjective');
     expect(annotateEnumField('rewardSourceCategory', 2)?.label).toBe('Vendor');
+  });
+
+  it('settles by table what a shared field name means', () => {
+    const labelOf = (table: string, field: string, value: number, parent?: string) =>
+      annotateEnumField(field, value, parent, table)?.label;
+    expect(labelOf('DestinyInventoryBucketDefinition', 'scope', 1)).toBe('Account');
+    expect(labelOf('InventoryBucket', 'scope', 0)).toBe('Character');
+    expect(labelOf('DestinyProgressionDefinition', 'scope', 1)).toBe('Character');
+    expect(labelOf('DestinyObjectiveDefinition', 'valueStyle', 0)).toBe('Automatic');
+    expect(labelOf('DestinyRecordDefinition', 'valueStyle', 0)).toBe('Integer');
+    expect(labelOf('DestinyFireteamFinderOptionDefinition', 'visibility', 1)).toBe('ShowWhenChangedFromDefault');
+    expect(labelOf('DestinyFireteamFinderOptionDefinition', 'type', 2, 'control')).toBe('RadioButton');
+    expect(labelOf('DestinyActivityDifficultyTierCollectionDefinition', 'tierType', 1)).toBe('Training');
+    expect(labelOf('DestinyDamageTypeDefinition', 'enumValue', 3)).toBe('Solar');
+    // Bungie has never said what these numbers mean.
+    expect(labelOf('DestinyUnlockDefinition', 'scope', 1)).toBeUndefined();
+  });
+
+  it('names the entries of a list after the list', () => {
+    expect(annotateEnumField('0', 3, 'damageTypes')?.label).toBe('Solar');
+    expect(annotateEnumField('0', 3, 'counts')).toBeNull();
+    expect(annotateEnumField('exclusivity', -1)?.label).toBe('All');
   });
 
   it('annotates bitmask enums for records, collectibles, equips and talent nodes', () => {
@@ -359,6 +381,13 @@ describe('table metadata and summaries', () => {
     expect(resolveTableAlias('collect', tables)).toBe('DestinyCollectibleDefinition');
     expect(resolveTableAlias('nonsense', tables)).toBeNull();
     expect(resolveTableAlias('item', [LITE_TABLE])).toBe(LITE_TABLE);
+  });
+
+  it('takes the picture of a loadout icon or color as its icon', () => {
+    const iconOf = (table: string, raw: Record<string, unknown>) =>
+      extractTableEntrySummary(table, '1', raw).icon;
+    expect(iconOf('DestinyLoadoutIconDefinition', { iconImagePath: '/common/icon.png' })).toBe('/common/icon.png');
+    expect(iconOf('DestinyLoadoutColorDefinition', { colorImagePath: '/common/color.jpg' })).toBe('/common/color.jpg');
   });
 
   it('extracts Lite inventory summaries with normalized table and hash', () => {

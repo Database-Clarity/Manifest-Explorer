@@ -1,0 +1,532 @@
+@use '../../../styles/controls' as ctl;
+@use '../../../styles/variables' as theme;
+
+// Pane widths, as in Overview.module.scss.
+$medium: 38rem;
+
+@mixin plain-button {
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+
+  &:focus-visible {
+    @include ctl.focus-ring;
+  }
+}
+
+@mixin text-link {
+  @include plain-button;
+  padding: 0;
+  border-radius: 0.1875rem;
+
+  &:hover {
+    color: var(--link);
+    text-decoration: underline;
+  }
+}
+
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.sockets,
+.category {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.category {
+  // Room for the touch areas of the heading and of the sockets below it.
+  @include theme.mobile-or-coarse {
+    gap: 0.75rem;
+  }
+}
+
+.sockets {
+  gap: 1rem;
+}
+
+.groupHead {
+  margin: 0;
+  color: var(--text2);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.categoryLink {
+  @include text-link;
+  @include ctl.tap-area;
+}
+
+// The entries of the item behind a socket, and the definitions that feed it.
+.sources {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 0.5rem;
+  color: var(--text2);
+  font-size: 0.6875rem;
+  font-weight: 400;
+}
+
+.sourceIndex,
+.sourceLink {
+  @include text-link;
+
+  @include theme.mobile-or-coarse {
+    line-height: 1.75rem;
+  }
+}
+
+.sourceIndex {
+  font-family: var(--code-font-family);
+
+  @include theme.mobile-or-coarse {
+    min-width: 1.75rem;
+  }
+}
+
+.sourceLink {
+  color: var(--link);
+  white-space: nowrap;
+}
+
+.perkRows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: 0.625rem 1.25rem;
+}
+
+.perkRow {
+  display: flex;
+  gap: 0.625rem;
+  min-width: 0;
+}
+
+.perkBody {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 0.1875rem;
+  min-width: 0;
+}
+
+.perkHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 0.5rem;
+  font-size: 0.8125rem;
+
+  @include theme.mobile-or-coarse {
+    row-gap: 0.375rem;
+  }
+}
+
+.perkName {
+  @include text-link;
+  @include ctl.tap-area;
+  color: var(--link);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.perkType {
+  color: var(--text2);
+  font-size: 0.75rem;
+}
+
+.perkText,
+.cardText {
+  margin: 0;
+  color: var(--text2);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.effects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 0.75rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: var(--text2);
+  font-size: 0.75rem;
+
+  b {
+    font-variant-numeric: tabular-nums;
+  }
+
+  [data-tone='better'] b {
+    color: var(--ins);
+  }
+
+  [data-tone='worse'] b {
+    color: var(--del-text);
+  }
+}
+
+// --- Perk columns ----------------------------------------------------------
+
+.perkColumns {
+  // Room for the longest word of a name, such as “Demolitionist”.
+  --perk-width: 7.5rem;
+
+  display: grid;
+  // Side by side like the in-game screen; two at a time in a narrow pane.
+  grid-template-columns: repeat(
+    auto-fit,
+    minmax(min(100%, max(var(--perk-width), calc(50% - 0.125rem))), 1fr)
+  );
+  gap: 0.75rem 0.25rem;
+
+  @include theme.mobile-or-coarse {
+    --perk-width: 9rem;
+  }
+
+  // All of them in one row, unless that would break their names apart.
+  @container (min-width: 34rem) {
+    --count: var(--perk-columns-tight);
+    --share: calc((100% - (var(--count) - 1) * 0.25rem) / var(--count) - 0.01rem);
+    grid-template-columns: repeat(auto-fit, minmax(max(var(--perk-width), var(--share)), 1fr));
+  }
+
+  @container (min-width: 40.25rem) {
+    --count: var(--perk-columns);
+  }
+
+  // The buttons for enhanced perks are wider here.
+  @include theme.mobile-or-coarse {
+    @container (min-width: 34rem) and (max-width: 47.75rem) {
+      --count: var(--perk-columns-tight);
+    }
+  }
+}
+
+.perkColumn {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.columnHead {
+  margin-bottom: 0.25rem;
+  padding: 0 0.125rem 0.1875rem;
+  border-bottom: 1px solid var(--hair);
+  line-height: 1.35;
+
+  h5 {
+    margin: 0;
+    color: var(--text);
+    font-size: 0.75rem;
+    font-weight: 600;
+
+    span {
+      color: var(--text3);
+      font-weight: 400;
+      font-variant-numeric: tabular-nums;
+    }
+  }
+}
+
+.perkCell {
+  display: flex;
+  min-width: 0;
+  border-radius: 0.25rem;
+
+  &[data-retired] {
+    color: var(--text2);
+
+    .perkIcon {
+      opacity: 0.55;
+    }
+  }
+}
+
+.perkMain {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.perkButton,
+.enhancedButton {
+  @include plain-button;
+  @include ctl.contain-focus-rings;
+  border-radius: 0.25rem;
+
+  @media (hover: hover) {
+    &:hover {
+      background: var(--hover);
+      color: var(--link);
+    }
+  }
+}
+
+.perkButton {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 0.1875rem;
+  min-width: 0;
+  min-height: 2.125rem;
+  padding: 0.125rem 0 0.125rem 0.125rem;
+  font-size: 0.75rem;
+  line-height: 1.2;
+
+  @include theme.mobile-or-coarse {
+    min-height: 2.75rem;
+  }
+}
+
+.enhanced {
+  display: flex;
+  flex: 0 0 auto;
+}
+
+.enhancedButton {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 0.875rem;
+  padding: 0;
+  color: var(--enhanced);
+
+  @include theme.mobile-or-coarse {
+    width: 2.25rem;
+  }
+}
+
+.perkArt {
+  position: relative;
+  display: flex;
+  flex: 0 0 auto;
+
+  // On the art, so that it takes no room from the name.
+  .initialMark {
+    position: absolute;
+    top: -0.1875rem;
+    right: -0.1875rem;
+    width: 0.625rem;
+    height: 0.625rem;
+    border: 0.125rem solid var(--page);
+  }
+}
+
+.perkCellName {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.initialMark {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 0.375rem;
+  height: 0.375rem;
+  border-radius: 50%;
+  background: var(--accent-ink);
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.125rem 1rem;
+  margin: 0;
+  color: var(--text2);
+  font-size: 0.6875rem;
+
+  > span {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3125rem;
+  }
+
+  svg {
+    color: var(--enhanced);
+  }
+}
+
+// --- Pools -----------------------------------------------------------------
+
+.pool {
+  border-bottom: 1px solid var(--hair);
+}
+
+.poolHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+
+  // Lines up with the name when it does not fit next to it.
+  > :last-child {
+    padding-inline-start: 1.375rem;
+  }
+}
+
+.poolToggle {
+  @include plain-button;
+  @include ctl.contain-focus-rings;
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  gap: 0.375rem;
+  min-width: 0;
+  min-height: 1.875rem;
+  padding: 0 0.25rem;
+  color: var(--text2);
+  font-size: 0.8125rem;
+
+  > svg {
+    flex: 0 0 auto;
+  }
+
+  @media (hover: hover) {
+    &:hover {
+      background: var(--hover);
+    }
+  }
+
+  @include theme.mobile-or-coarse {
+    min-height: 2.5rem;
+  }
+}
+
+.poolLabel {
+  min-width: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.poolCount {
+  color: var(--text3);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.plugTiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 11.5rem), 1fr));
+  gap: 0.0625rem 0.5rem;
+  padding: 0 0 0.5rem;
+}
+
+.plugTile {
+  min-width: 0;
+}
+
+.plugButton {
+  @include plain-button;
+  @include ctl.contain-focus-rings;
+  display: flex;
+  align-items: center;
+  gap: 0.4375rem;
+  width: 100%;
+  min-height: 2.25rem;
+  padding: 0.125rem 0.25rem;
+  border-radius: 0.25rem;
+  color: var(--text);
+  font-size: 0.75rem;
+  line-height: 1.25;
+
+  @media (hover: hover) {
+    &:hover {
+      background: var(--hover);
+    }
+  }
+
+  @include theme.mobile-or-coarse {
+    min-height: 2.75rem;
+  }
+}
+
+.plugText {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+
+  small {
+    color: var(--text2);
+    font-size: 0.6875rem;
+  }
+}
+
+.poolMore {
+  @include ctl.button;
+  min-height: 1.75rem;
+  margin: 0 0 0.5rem;
+  padding: 0 0.625rem;
+  font-size: 0.75rem;
+
+  @include theme.mobile-or-coarse {
+    min-height: 2.5rem;
+  }
+}
+
+// --- Detail card -----------------------------------------------------------
+
+.card {
+  position: fixed;
+  // Above the inspector, which covers the page in a narrow window.
+  z-index: 85;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-width: calc(100vw - 1rem);
+  max-height: calc(100vh - 1rem);
+  padding: 0.625rem 0.75rem;
+  overflow: hidden;
+  border: 1px solid var(--pop-edge);
+  border-radius: 0.375rem;
+  background: var(--raised);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font-size: 0.8125rem;
+  // It repeats what a click reveals, so it never gets in the pointer's way.
+  pointer-events: none;
+}
+
+.cardHead {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+}
+
+.cardTitle {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+
+  span {
+    color: var(--text2);
+    font-size: 0.75rem;
+  }
+}
+
+.cardFoot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.125rem 0.75rem;
+  padding-top: 0.375rem;
+  border-top: 1px solid var(--line);
+  color: var(--text2);
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+}

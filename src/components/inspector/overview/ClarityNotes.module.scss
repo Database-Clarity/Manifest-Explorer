@@ -1,0 +1,226 @@
+@use '../../../styles/controls' as ctl;
+
+.notes {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+  max-width: 75ch;
+  color: var(--text);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+
+  p {
+    max-width: none;
+    margin: 0;
+  }
+
+  ul {
+    margin: 0;
+    padding-left: 1.125em;
+  }
+
+  li::marker {
+    color: var(--text3);
+  }
+}
+
+.compact {
+  position: relative;
+  gap: 0.375rem;
+  padding-inline-start: 1.125rem;
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.mark {
+  position: absolute;
+  top: 0.125rem;
+  left: 0;
+  display: flex;
+}
+
+.group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.icon {
+  display: inline-block;
+  width: 1.05em;
+  height: 1.05em;
+  margin-right: 0.2em;
+  background: var(--symbol-ink, var(--text));
+  mask: var(--symbol) center / var(--symbol-size, contain) no-repeat;
+  vertical-align: -0.16em;
+  forced-color-adjust: none;
+}
+
+.trailing {
+  margin: 0 0 0 0.2em;
+}
+
+/*
+ * Element colours are identical in both themes and too pale for a light surface,
+ * so the light theme deepens them to at least 3:1.
+ */
+.arc {
+  --symbol-ink: light-dark(color-mix(in srgb, var(--el-arc) 60%, var(--text)), var(--el-arc));
+}
+
+.solar {
+  --symbol-ink: light-dark(color-mix(in srgb, var(--el-solar) 78%, var(--text)), var(--el-solar));
+}
+
+.void {
+  --symbol-ink: light-dark(color-mix(in srgb, var(--el-void) 75%, var(--text)), var(--el-void));
+}
+
+.stasis {
+  --symbol-ink: light-dark(color-mix(in srgb, var(--el-stasis) 80%, var(--text)), var(--el-stasis));
+}
+
+.strand {
+  --symbol-ink: light-dark(color-mix(in srgb, var(--el-strand) 58%, var(--text)), var(--el-strand));
+}
+
+/* These assets have wide transparent margins. */
+.primary,
+.special,
+.heavy {
+  --symbol-size: 1.5em;
+
+  width: 1.15em;
+}
+
+.special {
+  --symbol-ink: var(--tier-uncommon);
+}
+
+.heavy {
+  --symbol-ink: var(--tier-legendary);
+}
+
+.hunter,
+.titan,
+.warlock {
+  --symbol-size: 1.6em;
+}
+
+.enhanced {
+  display: inline;
+  width: 0.6em;
+  height: 0.85em;
+  margin-right: 0.15em;
+  color: var(--enhanced);
+  vertical-align: -0.06em;
+}
+
+.together {
+  white-space: nowrap;
+}
+
+/* Inline-block instead of absolute positioning, which would copy as a new line. */
+.spoken {
+  display: inline-block;
+  width: 1px;
+  height: 1px;
+  margin-right: -1px;
+  overflow: hidden;
+  white-space: pre;
+  vertical-align: bottom;
+}
+
+.uncopied {
+  user-select: none;
+}
+
+.pve {
+  color: var(--tier-rare);
+}
+
+.pvp {
+  color: var(--danger);
+}
+
+.tag {
+  font-size: 0.8em;
+}
+
+.bold {
+  font-weight: 600;
+}
+
+/* Exotic items, elements and other names keep the colours the notes give them. */
+.yellow {
+  color: var(--tier-exotic);
+}
+
+.blue {
+  color: var(--tier-rare);
+}
+
+.green {
+  color: var(--tier-uncommon);
+}
+
+.purple {
+  color: var(--tier-legendary);
+}
+
+.link {
+  color: var(--link);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, currentColor 50%, transparent);
+  text-underline-offset: 0.2em;
+
+  &:hover {
+    text-decoration-color: currentColor;
+  }
+
+  &:focus-visible {
+    @include ctl.focus-ring;
+    border-radius: 0.125rem;
+  }
+}
+
+.term {
+  text-decoration: underline dotted var(--text3);
+  text-underline-offset: 0.2em;
+  cursor: help;
+
+  &:hover,
+  &[aria-expanded='true'] {
+    text-decoration-color: currentColor;
+  }
+
+  &:focus-visible {
+    @include ctl.focus-ring;
+    border-radius: 0.125rem;
+  }
+}
+
+.hint {
+  display: block;
+  margin: 0.125rem 0 0.25rem;
+  padding-left: 0.5rem;
+  border-left: 2px solid var(--line);
+  color: var(--text2);
+  white-space: pre-line;
+}
+
+.footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 0.5rem;
+  color: var(--text3);
+  font-size: 0.6875rem;
+
+  .link {
+    @include ctl.tap-area;
+  }
+}

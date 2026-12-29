@@ -1,55 +1,67 @@
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { ItemHistoryResult } from '../../manifest/history';
+import { describeTable } from '../../manifest/docs';
+import { buildGearSockets, filterCategories } from '../../manifest/gearSockets';
+import { bungieAssetUrl } from '../../manifest/hash';
 import {
-  lazy,
-  Suspense,
-  memo,
-  useCallback,
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-  type MouseEvent,
-  type ReactNode,
-  type RefObject,
-} from 'react';
+  buildOverviewModel,
+  listedStats,
+  SET_BONUSES,
+  type OverviewLink,
+  type OverviewSection,
+} from '../../manifest/overviewModel';
+import { getFriendlyTableName, getShortTableName } from '../../manifest/tables';
+import { useCollectorStore } from '../../stores/collector';
+import { buildDefinitionUrl, useExplorerStore } from '../../stores/explorer';
+import { EMPTY_TABLE_PREFS, orderSections, useOverviewPrefsStore } from '../../stores/overviewPrefs';
 import type {
   ClarityDescriptionEntry,
   DefinitionDetailPayload,
   DefinitionRef,
+  DefinitionUsage,
   ImageScalingMode,
-  OverviewLinkedEntity,
-  OverviewLore,
-  OverviewPerk,
-  OverviewSocket,
-  OverviewSocketCategory,
-  OverviewSocketPlug,
-  OverviewStat,
+  OverviewContext,
 } from '../../types/manifest';
-import { bungieAssetUrl } from '../../manifest/hash';
-import { getShortTableName } from '../../manifest/tables';
-import { BungieIcon } from '../BungieIcon';
+import { createLruCache } from '../../utils/inspectorCache';
+import { ChevronDownIcon, ChevronRightIcon, ClarityLogoMark, CopyIcon, PlusIcon } from '../../ui/Icons';
 import { Skeleton } from '../../ui/Skeleton';
+import { ClarityNotes } from './overview/ClarityNotes';
+import { FieldButton, FieldCardProvider } from './overview/FieldCard';
+import { OverviewActionsProvider, RefLink, toRef, type NavigateRef, type OverviewActions } from './overview/links';
+import styles from './overview/Overview.module.scss';
+import { OverviewToolbar } from './overview/OverviewToolbar';
+import { RowList } from './overview/RowList';
+import { PlugCardProvider, type ClarityNotesByHash } from './overview/PlugCard';
+import { SocketsSection } from './overview/SocketsSection';
+import { StatsSection } from './overview/StatsSection';
+import { StepTrack } from './overview/StepTrack';
+import { FactGrid, MediaStrip, RawFields, splitMedia, Texts, Trails } from './overview/Summary';
 import {
-  ArrowRightIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
-  ClarityLogoMark,
-  ExternalLinkIcon,
-} from '../../ui/Icons';
-import { getTierColorVar } from '../../ui/rarity';
-import { ClearSearchInput } from '../../ui/ClearSearchInput';
-import { activateOnMiddleClick, preventMiddleClickAutoScroll } from '../middleClick';
-import styles from './InspectorTabs.module.scss';
+  factMatches,
+  filterSection,
+  linksOf,
+  rowMatches,
+  toGearRows,
+  toHistoryFacts,
+  toUsageGroups,
+} from './overview/viewModel';
 
 const LazyImageLightbox = lazy(() =>
   import('./ImageLightbox').then((module) => ({ default: module.ImageLightbox })),
 );
 
-export type NavigateRef = (ref: DefinitionRef, inNewTab?: boolean) => void;
+export type { NavigateRef } from './overview/links';
 
 export interface OverviewTabProps {
   detail: DefinitionDetailPayload;
   loadingFull: boolean;
+  /** Text and breadcrumbs of linked definitions; arrives after `detail`. */
+  context?: OverviewContext;
+  usage?: DefinitionUsage;
+  usageLoading?: boolean;
+  history?: ItemHistoryResult;
+  /** Clarity notes for this item's perks, by plug hash. */
+  perkNotes?: ClarityNotesByHash;
   clarityEntry: ClarityDescriptionEntry | null;
   clarityLoading: boolean;
   showClarity: boolean;
@@ -57,830 +69,55 @@ export interface OverviewTabProps {
   onNavigateRef: NavigateRef;
   onCopy: (text: string, label: string) => void;
   onLoadFullItem: () => void;
+  /** Reveal a field of this definition in the Formatted tab. */
+  onShowPath?: (path: string) => void;
+  /** Open another definition with one of its fields revealed. */
+  onShowReferencePath?: (ref: DefinitionRef, path: string, inNewTab?: boolean) => void;
+  onOpenTab?: (tab: 'references' | 'history') => void;
 }
 
-const ELEMENT_TOKEN_BY_ENUM: Record<number, string> = {
-  1: 'var(--el-kinetic)',
-  2: 'var(--el-arc)',
-  3: 'var(--el-solar)',
-  4: 'var(--el-void)',
-  6: 'var(--el-stasis)',
-  7: 'var(--el-strand)',
-};
+/** Fills the last line of a grid with two, three, or four columns. */
+const GRID_PAGE = 12;
+const OTHER_FIELDS = 'technical';
+/** A longer list of other fields starts collapsed. */
+const OPEN_FIELD_COUNT = 12;
+/** “Used by” lists this short stay open even if they add nothing new. */
+const SHORT_USAGE = 4;
+const WEAPON_ITEM_TYPE = 3;
+const NO_NOTES: ClarityNotesByHash = {};
 
-/** Categories that are core to combat stay open even when their pools are large. */
-const CORE_SOCKET_CATEGORY_PATTERN =
-  /intrinsic|trait|masterwork|weapon perks?|armor perks?|armor mods?|weapon mods?|abilities|aspects|fragments|subclass/i;
+/** Filter text and opened pages, so going back returns to the same view. */
+interface ViewState {
+  query: string;
+  limits: Record<string, number>;
+}
+const NEW_VIEW: ViewState = { query: '', limits: {} };
+const viewStates = createLruCache<ViewState>(60);
 
-const LARGE_CATEGORY_PLUG_COUNT = 40;
-const LARGE_SOCKET_PLUG_COUNT = 6;
-const FILTERED_POOL_PLUG_COUNT = 10;
-const DEFAULT_ICON_SIZE = 28;
-
-type OverviewWithParentArtifact = NonNullable<DefinitionDetailPayload['overview']> & {
-  parentArtifact?: { hash: number; name: string; icon?: string };
-};
-
-type OverviewDisplayProps = { name?: string; description?: string };
-
-interface DerivedOverviewStat extends OverviewStat {
-  percent: number;
+interface SectionView {
+  id: string;
+  title: string;
+  count?: number;
+  summary?: string;
+  /** Definitions listed in the section, for copying and collecting. */
+  links: OverviewLink[];
+  /** Field that the section shows. */
+  path?: string;
+  startsCollapsed?: boolean;
+  body: ReactNode;
 }
 
-interface OverviewDerived {
-  overview: OverviewWithParentArtifact | undefined;
-  displayProps: OverviewDisplayProps | undefined;
-  tierColor: string | undefined;
-  socketCategories: OverviewSocketCategory[];
-  perks: OverviewPerk[];
-  stats: DerivedOverviewStat[];
-  lore: OverviewLore | null;
-  collectible: { hash: number; sourceString: string; name: string } | null;
-  parentArtifact: { hash: number; name: string; icon?: string } | null;
-  categories: { hash: number; name: string }[];
-  linkedEntities: OverviewLinkedEntity[];
-  hasOverviewContent: boolean;
-}
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null;
 
-interface RefButtonProps {
-  ref: DefinitionRef;
-  className: string | undefined;
-  title?: string;
-  ariaLabel?: string;
-  stopPropagation?: boolean;
-  onNavigate: NavigateRef;
-  openInNewTabLabel?: string;
-  children: ReactNode;
-}
-
-/**
- * Every definition link opens in place on a plain click and in a new inspector
- * tab on Ctrl/Cmd+Click or middle-click. Rows can additionally expose an
- * explicit new-tab action for touch users.
- */
-function RefButton({
-  ref,
-  className,
-  title,
-  ariaLabel,
-  stopPropagation = false,
-  onNavigate,
-  openInNewTabLabel,
-  children,
-}: RefButtonProps): ReactNode {
-  const mainButton = (
-    <button
-      type="button"
-      className={className}
-      title={title}
-      aria-label={ariaLabel}
-      onClick={(event: MouseEvent<HTMLButtonElement>) => {
-        if (stopPropagation) event.stopPropagation();
-        onNavigate(ref, event.ctrlKey || event.metaKey);
-      }}
-      onMouseDown={preventMiddleClickAutoScroll}
-      onAuxClick={(event: MouseEvent<HTMLButtonElement>) => {
-        if (stopPropagation) event.stopPropagation();
-        activateOnMiddleClick(event, () => onNavigate(ref, true));
-      }}
-    >
-      {children}
-    </button>
-  );
-
-  if (!openInNewTabLabel) {
-    return mainButton;
-  }
-
-  return (
-    <div className={styles.refActionRow}>
-      {mainButton}
-      <button
-        type="button"
-        className={styles.openInNewTabBtn}
-        aria-label={`Open ${openInNewTabLabel} in new tab`}
-        title={`Open ${openInNewTabLabel} in new tab`}
-        onClick={() => onNavigate(ref, true)}
-        onMouseDown={preventMiddleClickAutoScroll}
-        onAuxClick={(event) => activateOnMiddleClick(event, () => onNavigate(ref, true))}
-      >
-        <ExternalLinkIcon size={14} />
-      </button>
-    </div>
-  );
-}
-
-function tierStyle(tierType?: number): { color: string } | undefined {
-  const color = getTierColorVar(tierType);
-  return color ? { color } : undefined;
-}
-
-/**
- * Stable navigation callback so memoized sections (Sockets/pools) are not
- * invalidated by a fresh parent arrow function on every render.
- */
-function useStableNavigate(navigate: NavigateRef): NavigateRef {
-  const navigateRef = useRef(navigate);
-  useEffect(() => {
-    navigateRef.current = navigate;
-  }, [navigate]);
-  return useCallback(
-    (ref: DefinitionRef, inNewTab?: boolean) => navigateRef.current(ref, inNewTab),
-    [],
-  );
-}
-
-function itemRef(hash: number, label?: string, icon?: string): DefinitionRef {
-  return {
-    table: 'DestinyInventoryItemDefinition',
-    hash,
-    ...(label ? { label } : {}),
-    ...(icon ? { icon } : {}),
-  };
-}
-
-function totalPlugs(category: OverviewSocketCategory): number {
-  return category.sockets.reduce((sum, socket) => sum + socket.plugs.length, 0);
-}
-
-interface PlugSetOverviewItem {
-  hash: number;
-  name: string;
-  subtitle: string;
-  icon?: string;
-  tierType?: number;
-  currentlyCanRoll?: boolean;
-}
-
-function getPlugSetOverviewItems(detail: DefinitionDetailPayload): PlugSetOverviewItem[] {
-  const rawItems = detail.data.reusablePlugItems;
-  if (!Array.isArray(rawItems)) return [];
-  return rawItems.flatMap((rawItem) => {
-    if (typeof rawItem !== 'object' || rawItem === null) return [];
-    const item = rawItem as Record<string, unknown>;
-    const hash = item.plugItemHash;
-    if (typeof hash !== 'number' || !Number.isSafeInteger(hash) || hash <= 0) {
-      return [];
-    }
-    const summary =
-      detail.resolvedRefs[`DestinyInventoryItemDefinition:${hash}`] ??
-      detail.resolvedRefs[String(hash)];
-    return [
-      {
-        hash,
-        name: summary?.name || `Item ${hash}`,
-        subtitle:
-          summary?.subtitle ||
-          (typeof item.itemTypeDisplayName === 'string'
-            ? item.itemTypeDisplayName
-            : 'Inventory Item'),
-        ...(summary?.icon ? { icon: summary.icon } : {}),
-        ...(summary?.tierType !== undefined ? { tierType: summary.tierType } : {}),
-        ...(typeof item.currentlyCanRoll === 'boolean'
-          ? { currentlyCanRoll: item.currentlyCanRoll }
-          : {}),
-      },
-    ];
-  });
-}
-
-function PlugSetOverview({
-  detail,
-  onNavigate,
-}: {
-  detail: DefinitionDetailPayload;
-  onNavigate: NavigateRef;
-}): ReactNode {
-  const [filter, setFilter] = useState('');
-  const items = useMemo(() => getPlugSetOverviewItems(detail), [detail]);
-  const needle = filter.trim().toLowerCase();
-  const visible = useMemo(
-    () =>
-      needle
-        ? items.filter((item) =>
-            `${item.name} ${item.subtitle} ${item.hash}`.toLowerCase().includes(needle),
-          )
-        : items,
-    [items, needle],
-  );
-  const hasRollStatus = items.some((item) => item.currentlyCanRoll !== undefined);
-  const rollableCount = items.filter((item) => item.currentlyCanRoll === true).length;
-  const retiredCount = items.filter((item) => item.currentlyCanRoll === false).length;
-
-  return (
-    <section className={`${styles.section} ${styles.plugSetOverview}`}>
-      <div className={styles.sectionHead}>
-        <h3 className={styles.sectionTitle}>PlugSet Overview</h3>
-        <span className={styles.plugSetSummary}>
-          {items.length.toLocaleString()} {items.length === 1 ? 'plug' : 'plugs'}
-          {hasRollStatus
-            ? ` · ${rollableCount.toLocaleString()} rollable · ${retiredCount.toLocaleString()} retired`
-            : ''}
-        </span>
-      </div>
-      {items.length > 12 ? (
-        <ClearSearchInput
-          className={styles.poolFilter}
-          wrapperClassName={styles.plugSetFilter}
-          value={filter}
-          onValueChange={setFilter}
-          placeholder={`Filter ${items.length.toLocaleString()} plugs…`}
-          aria-label={`Filter PlugSet ${detail.hash} plugs`}
-          clearLabel="Clear PlugSet filter"
-          autoComplete="off"
-          spellCheck={false}
-        />
-      ) : null}
-      {visible.length === 0 ? (
-        <p className={styles.poolEmpty}>
-          {items.length === 0
-            ? 'This PlugSet contains no reusable plug items.'
-            : `No plugs match “${filter.trim()}”.`}
-        </p>
-      ) : (
-        <div className={styles.entityList}>
-          {visible.map((item) => (
-            <RefButton
-              key={item.hash}
-              ref={itemRef(item.hash, item.name, item.icon)}
-              className={styles.entityRow}
-              title={`Open ${item.name}`}
-              onNavigate={onNavigate}
-            >
-              <BungieIcon icon={item.icon} size={28} />
-              <span className={styles.entityText}>
-                <span className={styles.entityName}>
-                  {item.name}
-                  {item.currentlyCanRoll === false ? (
-                    <span className={styles.plugSetRetired}>Retired</span>
-                  ) : null}
-                </span>
-                <span className={styles.entitySub} style={tierStyle(item.tierType)}>
-                  {item.subtitle || 'Inventory Item'}
-                </span>
-              </span>
-              <span className={styles.entityHash}>{item.hash}</span>
-            </RefButton>
-          ))}
-        </div>
-      )}
-    </section>
-  );
-}
-
-function categoryStartsExpanded(category: OverviewSocketCategory): boolean {
-  if (CORE_SOCKET_CATEGORY_PATTERN.test(category.name)) {
-    return true;
-  }
-  return totalPlugs(category) <= LARGE_CATEGORY_PLUG_COUNT;
-}
-
-interface PlugPoolProps {
-  plugs: OverviewSocketPlug[];
-  onNavigate: NavigateRef;
-}
-
-function SocketPlug({
-  plug,
-  onNavigate,
-  showHash = false,
-  children,
-}: {
-  plug: OverviewSocketPlug;
-  onNavigate: NavigateRef;
-  showHash?: boolean;
-  children?: ReactNode;
-}): ReactNode {
-  const [open, setOpen] = useState(false);
-  const descriptionId = useId();
-  const name = plug.name || `Item ${plug.hash}`;
-  const description = plug.description?.trim();
-  const definition = itemRef(plug.hash, plug.name, plug.icon);
-  const label = (
-    <>
-      <BungieIcon icon={plug.icon} isEnhanced={plug.isEnhanced} size={DEFAULT_ICON_SIZE} />
-      <span className={styles.entityText}>
-        <span className={styles.entityName}>
-          {name}
-          {plug.isDefault ? <span className={styles.tagMuted}> (default)</span> : null}
-          {plug.currentlyCanRoll === false ? (
-            <span className={styles.tagMuted}> (retired)</span>
-          ) : null}
-        </span>
-        {plug.itemTypeDisplayName ? (
-          <span className={styles.entitySub} style={tierStyle(plug.tierType)}>
-            {plug.itemTypeDisplayName}
-          </span>
-        ) : null}
-      </span>
-      {showHash ? <span className={styles.entityHash}>{plug.hash}</span> : null}
-    </>
-  );
-  const rowClassName = `${styles.entityRow} ${styles.socketPlugMain}`;
-
-  return (
-    <div className={showHash ? styles.socketPlug : styles.plugCell}>
-      <div className={styles.socketPlugRow}>
-        {description ? (
-          <>
-            <button type="button" className={rowClassName} aria-expanded={open}
-              aria-controls={descriptionId} onClick={() => setOpen((value) => !value)}>
-              {label}
-              {open ? <ChevronDownIcon size={13} /> : <ChevronRightIcon size={13} />}
-            </button>
-            <RefButton ref={definition} className={styles.socketPlugNav}
-              ariaLabel={`Open ${name} definition`} title={`Open ${name} definition`}
-              onNavigate={onNavigate}>
-              <ArrowRightIcon size={15} />
-            </RefButton>
-          </>
-        ) : (
-          <RefButton ref={definition} className={rowClassName} title={`Open ${name} definition`}
-            onNavigate={onNavigate}>
-            {label}
-          </RefButton>
-        )}
-        {children}
-      </div>
-      {description ? (
-        <p id={descriptionId} className={styles.socketPlugDescription} hidden={!open}>
-          {description}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-function PlugPool({ plugs, onNavigate }: PlugPoolProps): ReactNode {
-  const [filter, setFilter] = useState('');
-  const needle = filter.trim().toLowerCase();
-  const visible = useMemo(
-    () =>
-      needle.length === 0
-        ? plugs
-        : plugs.filter(
-            (plug) =>
-              plug.name.toLowerCase().includes(needle) ||
-              plug.itemTypeDisplayName.toLowerCase().includes(needle),
-          ),
-    [plugs, needle],
-  );
-
-  return (
-    <div className={styles.socketPool}>
-      {plugs.length > FILTERED_POOL_PLUG_COUNT ? (
-        <ClearSearchInput
-          className={styles.poolFilter}
-          wrapperClassName={styles.poolFilterField}
-          value={filter}
-          onValueChange={setFilter}
-          placeholder={`Filter ${plugs.length} plugs…`}
-          aria-label={`Filter ${plugs.length} plugs`}
-          clearLabel="Clear plug filter"
-          autoComplete="off"
-          spellCheck={false}
-        />
-      ) : null}
-
-      {visible.length === 0 ? (
-        <p className={styles.poolEmpty}>No plugs match “{filter.trim()}”.</p>
-      ) : (
-        <div className={styles.plugGrid}>
-          {visible.map((plug, index) => (
-            <SocketPlug
-              key={`${plug.hash}-${index}`}
-              plug={plug}
-              onNavigate={onNavigate}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-interface SocketSlotProps {
-  socket: OverviewSocket;
-  open: boolean;
-  plugSetHashes: number[];
-  onToggle: () => void;
-  onNavigate: NavigateRef;
-}
-
-function PlugSetLinks({
-  hashes,
-  onNavigate,
-}: {
-  hashes: number[];
-  onNavigate: NavigateRef;
-}): ReactNode {
-  if (hashes.length === 0) return null;
-  return (
-    <span className={styles.plugSetLinks}>
-      {hashes.map((hash) => (
-        <RefButton
-          key={hash}
-          ref={{ table: 'DestinyPlugSetDefinition', hash }}
-          className={styles.inlineLink}
-          title={`Open PlugSet ${hash}`}
-          stopPropagation
-          onNavigate={onNavigate}
-        >
-          PlugSet {hash}
-        </RefButton>
-      ))}
-    </span>
-  );
-}
-
-function SocketSlot({
-  socket,
-  open,
-  plugSetHashes,
-  onToggle,
-  onNavigate,
-}: SocketSlotProps): ReactNode {
-  const plugs = socket.plugs;
-  const primaryPlug =
-    socket.singleInitialPlug ?? plugs.find((plug) => plug.isDefault) ?? plugs[0];
-
-  if (plugs.length <= 1) {
-    return (
-      <div className={styles.socketSlot}>
-        {primaryPlug ? (
-          <SocketPlug plug={primaryPlug} onNavigate={onNavigate} showHash>
-            <PlugSetLinks hashes={plugSetHashes} onNavigate={onNavigate} />
-          </SocketPlug>
-        ) : (
-          <div className={styles.socketEmptyRow}>
-            <span>{socket.socketTypeName || `Socket ${socket.socketIndex}`}</span>
-            <PlugSetLinks hashes={plugSetHashes} onNavigate={onNavigate} />
-          </div>
-        )}
-      </div>
-    );
-  }
-
-  const slotLabel =
-    primaryPlug?.name || socket.socketTypeName || `Socket ${socket.socketIndex}`;
-
-  return (
-    <div className={styles.socketSlot}>
-      <div className={styles.socketSlotHeader}>
-        <button
-          type="button"
-          className={styles.slotToggle}
-          aria-expanded={open}
-          onClick={onToggle}
-        >
-          {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-          <BungieIcon
-            icon={primaryPlug?.icon}
-            isEnhanced={primaryPlug?.isEnhanced}
-            size={24}
-          />
-          <span className={styles.slotLabel}>{slotLabel}</span>
-          <span className={styles.slotMeta}>
-            {plugs.length} plugs
-            {socket.isRandomized ? (
-              <span className={styles.slotTag}>Randomized</span>
-            ) : null}
-          </span>
-        </button>
-        <PlugSetLinks hashes={plugSetHashes} onNavigate={onNavigate} />
-      </div>
-
-      {open ? <PlugPool plugs={plugs} onNavigate={onNavigate} /> : null}
-    </div>
-  );
-}
-
-function socketPlugSetHashesForSocket(
-  socket: OverviewSocket,
-  socketEntries: unknown[],
-): number[] {
-  const rawSocket = socketEntries[socket.socketIndex];
-  const rawSocketRecord =
-    typeof rawSocket === 'object' && rawSocket !== null
-      ? (rawSocket as Record<string, unknown>)
-      : {};
-  const rawHash = (value: unknown): number | undefined =>
-    typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-      ? value
-      : undefined;
-  const hashes = [
-    rawHash(rawSocketRecord.reusablePlugSetHash) ?? socket.plugSetHash,
-    rawHash(rawSocketRecord.randomizedPlugSetHash),
-  ];
-  return hashes.filter(
-    (hash, index): hash is number =>
-      hash !== undefined && hashes.indexOf(hash) === index,
-  );
-}
-
-interface SocketsSectionProps {
-  categories: OverviewSocketCategory[];
-  socketEntries: unknown[];
-  onNavigate: NavigateRef;
-  headingRef: RefObject<HTMLHeadingElement | null>;
-}
-
-const SocketsSection = memo(function SocketsSection({
-  categories,
-  socketEntries,
-  onNavigate,
-  headingRef,
-}: SocketsSectionProps): ReactNode {
-  const [overrides, setOverrides] = useState<Record<number, boolean>>({});
-  const [socketOverrides, setSocketOverrides] = useState<Record<string, boolean>>({});
-
-  const isExpanded = (category: OverviewSocketCategory): boolean =>
-    overrides[category.categoryHash] ?? categoryStartsExpanded(category);
-
-  const setAll = (expanded: boolean): void => {
-    const next: Record<number, boolean> = {};
-    const nextSockets: Record<string, boolean> = {};
-    for (const category of categories) {
-      next[category.categoryHash] = expanded;
-      for (const socket of category.sockets) {
-        nextSockets[`${category.categoryHash}:${socket.socketIndex}`] = expanded;
-      }
-    }
-    setOverrides(next);
-    setSocketOverrides(nextSockets);
-  };
-
-  return (
-    <section className={styles.section}>
-      <div className={styles.sectionHead}>
-        <h3 ref={headingRef} className={styles.sectionTitle} tabIndex={-1}>Sockets</h3>
-        <div className={styles.sectionActions}>
-          <button type="button" className={styles.smallBtn} onClick={() => setAll(true)}>
-            Expand all
-          </button>
-          <button type="button" className={styles.smallBtn} onClick={() => setAll(false)}>
-            Collapse all
-          </button>
-        </div>
-      </div>
-
-      <div className={styles.socketCategories}>
-        {categories.map((category) => {
-          const expanded = isExpanded(category);
-          const socketCount = category.sockets.length;
-          const plugCount = totalPlugs(category);
-
-          return (
-            <section key={category.categoryHash} className={styles.socketCategory}>
-              <div className={styles.socketCatHeader}>
-                <button
-                  type="button"
-                  className={styles.catToggle}
-                  aria-expanded={expanded}
-                  aria-label={`${expanded ? 'Collapse' : 'Expand'} ${category.name}`}
-                  onClick={() =>
-                    setOverrides((current) => ({
-                      ...current,
-                      [category.categoryHash]: !expanded,
-                    }))
-                  }
-                >
-                  {expanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-                </button>
-                <RefButton
-                  ref={{
-                    table: 'DestinySocketCategoryDefinition',
-                    hash: category.categoryHash,
-                    label: category.name || undefined,
-                  }}
-                  className={styles.inlineLink}
-                  onNavigate={onNavigate}
-                >
-                  {category.name}
-                </RefButton>
-                <span className={styles.socketCatCount}>
-                  {socketCount} {socketCount === 1 ? 'socket' : 'sockets'} · {plugCount}{' '}
-                  {plugCount === 1 ? 'plug' : 'plugs'}
-                </span>
-              </div>
-
-              {expanded ? (
-                <div className={styles.socketList}>
-                  {category.sockets.map((socket) => {
-                    const socketKey = `${category.categoryHash}:${socket.socketIndex}`;
-                    const socketOpen =
-                      socketOverrides[socketKey] ??
-                      socket.plugs.length <= LARGE_SOCKET_PLUG_COUNT;
-                    return (
-                      <SocketSlot
-                        key={`${socket.socketIndex}:${socket.plugs.length}`}
-                        socket={socket}
-                        open={socketOpen}
-                        plugSetHashes={socketPlugSetHashesForSocket(
-                          socket,
-                          socketEntries,
-                        )}
-                        onToggle={() =>
-                          setSocketOverrides((current) => ({
-                            ...current,
-                            [socketKey]: !socketOpen,
-                          }))
-                        }
-                        onNavigate={onNavigate}
-                      />
-                    );
-                  })}
-                </div>
-              ) : null}
-            </section>
-          );
-        })}
-      </div>
-    </section>
-  );
-});
-
-interface SandboxPerksSectionProps {
-  perks: OverviewPerk[];
-  onNavigate: NavigateRef;
-}
-
-function SandboxPerksSection({ perks, onNavigate }: SandboxPerksSectionProps): ReactNode {
-  const [open, setOpen] = useState(perks.length <= 8);
-  const [filter, setFilter] = useState('');
-  const needle = filter.trim().toLowerCase();
-  const visible =
-    needle.length === 0
-      ? perks
-      : perks.filter(
-          (perk) =>
-            perk.name.toLowerCase().includes(needle) ||
-            perk.description.toLowerCase().includes(needle) ||
-            String(perk.perkHash).includes(needle),
-        );
-
-  return (
-    <section className={styles.section}>
-      <button
-        type="button"
-        className={styles.collapsibleToggle}
-        aria-expanded={open}
-        aria-label={`${open ? 'Collapse' : 'Expand'} Sandbox perks (${perks.length})`}
-        onClick={() => setOpen((current) => !current)}
-      >
-        {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-        <span className={styles.collapsibleTitle}>Sandbox perks</span>
-        <span className={styles.collapsibleCount}>({perks.length})</span>
-      </button>
-      {open ? (
-        <div className={styles.collapsibleContent}>
-          {perks.length > FILTERED_POOL_PLUG_COUNT ? (
-            <ClearSearchInput
-              className={styles.poolFilter}
-              wrapperClassName={styles.poolFilterField}
-              value={filter}
-              onValueChange={setFilter}
-              placeholder={`Filter ${perks.length} perks…`}
-              aria-label={`Filter ${perks.length} perks`}
-              clearLabel="Clear perk filter"
-              autoComplete="off"
-              spellCheck={false}
-            />
-          ) : null}
-          {visible.length === 0 ? (
-            <p className={styles.poolEmpty}>No perks match “{filter.trim()}”.</p>
-          ) : (
-            <div className={styles.entityList}>
-              {visible.map((perk) => (
-                <RefButton
-                  key={perk.perkHash}
-                  ref={{
-                    table: 'DestinySandboxPerkDefinition',
-                    hash: perk.perkHash,
-                    label: perk.name || undefined,
-                    icon: perk.icon,
-                  }}
-                  className={styles.entityRow}
-                  onNavigate={onNavigate}
-                >
-                  <BungieIcon icon={perk.icon} size={28} />
-                  <span className={styles.entityText}>
-                    <span className={styles.entityName}>
-                      {perk.name || `Perk ${perk.perkHash}`}
-                    </span>
-                    {perk.description && (
-                      <span className={styles.entitySub}>{perk.description}</span>
-                    )}
-                  </span>
-                  <span className={styles.entityHash}>{perk.perkHash}</span>
-                </RefButton>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
-interface LinkedDefinitionsSectionProps {
-  linkedEntities: OverviewLinkedEntity[];
-  onNavigate: NavigateRef;
-}
-
-function LinkedDefinitionsSection({
-  linkedEntities,
-  onNavigate,
-}: LinkedDefinitionsSectionProps): ReactNode {
-  const [open, setOpen] = useState(linkedEntities.length <= FILTERED_POOL_PLUG_COUNT);
-  const [filter, setFilter] = useState('');
-  const needle = filter.trim().toLowerCase();
-  const visible =
-    needle.length === 0
-      ? linkedEntities
-      : linkedEntities.filter((entity) =>
-          [
-            entity.name,
-            entity.relation,
-            entity.subtitle,
-            getShortTableName(entity.table),
-            String(entity.hash),
-          ]
-            .join(' ')
-            .toLowerCase()
-            .includes(needle),
-        );
-
-  return (
-    <section className={styles.section}>
-      <button
-        type="button"
-        className={styles.collapsibleToggle}
-        aria-expanded={open}
-        aria-label={`${open ? 'Collapse' : 'Expand'} Linked definitions (${linkedEntities.length})`}
-        onClick={() => setOpen((current) => !current)}
-      >
-        {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-        <span className={styles.collapsibleTitle}>Linked definitions</span>
-        <span className={styles.collapsibleCount}>({linkedEntities.length})</span>
-      </button>
-      {open ? (
-        <div className={styles.collapsibleContent}>
-          {linkedEntities.length > FILTERED_POOL_PLUG_COUNT ? (
-            <ClearSearchInput
-              className={styles.poolFilter}
-              wrapperClassName={styles.poolFilterField}
-              value={filter}
-              onValueChange={setFilter}
-              placeholder={`Filter ${linkedEntities.length} definitions…`}
-              aria-label={`Filter ${linkedEntities.length} definitions`}
-              clearLabel="Clear definition filter"
-              autoComplete="off"
-              spellCheck={false}
-            />
-          ) : null}
-          {visible.length === 0 ? (
-            <p className={styles.poolEmpty}>No definitions match “{filter.trim()}”.</p>
-          ) : (
-            <div className={styles.entityList}>
-              {visible.map((entity, idx) => (
-                <RefButton
-                  key={`${entity.table}-${entity.hash}-${idx}`}
-                  ref={{
-                    table: entity.table,
-                    hash: entity.hash,
-                    label: entity.name || undefined,
-                    icon: entity.icon,
-                  }}
-                  className={styles.entityRow}
-                  onNavigate={onNavigate}
-                  openInNewTabLabel={
-                    entity.name || `${getShortTableName(entity.table)} ${entity.hash}`
-                  }
-                >
-                  <BungieIcon icon={entity.icon} size={28} />
-                  <span className={styles.entityText}>
-                    <span className={styles.entityName}>
-                      {entity.name || `${getShortTableName(entity.table)} ${entity.hash}`}
-                    </span>
-                    <span className={styles.entitySub}>
-                      {entity.relation} · {entity.subtitle || getShortTableName(entity.table)}
-                    </span>
-                  </span>
-                  <span className={styles.entityHash}>{entity.hash}</span>
-                </RefButton>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : null}
-    </section>
-  );
-}
-
-export const OverviewTab = memo(function OverviewTab({
+function OverviewContent({
   detail,
   loadingFull,
+  context,
+  usage,
+  usageLoading = false,
+  history,
+  perkNotes = NO_NOTES,
   clarityEntry,
   clarityLoading,
   showClarity,
@@ -888,401 +125,572 @@ export const OverviewTab = memo(function OverviewTab({
   onNavigateRef,
   onCopy,
   onLoadFullItem,
+  onShowPath,
+  onShowReferencePath,
+  onOpenTab,
 }: OverviewTabProps): ReactNode {
+  const viewKey = `${detail.table}:${detail.hash}`;
+  const table = getShortTableName(detail.table);
+  const [view, setView] = useState<ViewState>(() => viewStates.get(viewKey) ?? NEW_VIEW);
+  // Remounting resets every pool, so one click always reaches all of them.
+  const [sockets, setSockets] = useState<{ round: number; startOpen?: boolean }>({ round: 0 });
   const [lightbox, setLightbox] = useState<string | null>(null);
-  const handleNavigateRef = useStableNavigate(onNavigateRef);
+  useEffect(() => viewStates.set(viewKey, view), [viewKey, view]);
 
-  // Overview data is rebuilt from the full definition payload. Cache the
-  // extracted collections and per-stat bar percentages so inspector chrome
-  // updates never re-walk categories, perks, stats, or linked entities.
-  const {
-    overview,
-    displayProps,
-    tierColor,
-    socketCategories,
-    perks,
-    stats,
-    lore,
-    collectible,
-    parentArtifact,
-    categories,
-    linkedEntities,
-    hasOverviewContent,
-  } = useMemo<OverviewDerived>(() => {
-    const nextOverview = detail.overview as OverviewWithParentArtifact | undefined;
-    const nextDisplayProps = detail.data.displayProperties as
-      | OverviewDisplayProps
-      | undefined;
-    const nextStats = nextOverview?.stats ?? [];
-    return {
-      overview: nextOverview,
-      displayProps: nextDisplayProps,
-      tierColor: getTierColorVar(
-        typeof detail.data.tierType === 'number' ? detail.data.tierType : undefined,
-      ),
-      socketCategories: nextOverview?.socketCategories ?? [],
-      perks: nextOverview?.perks ?? [],
-      stats: nextStats.map((stat) => ({
-        ...stat,
-        percent:
-          stat.maximumValue > 0
-            ? Math.max(0, Math.min(100, (stat.value / stat.maximumValue) * 100))
-            : 0,
-      })),
-      lore: nextOverview?.lore ?? null,
-      collectible: nextOverview?.collectible ?? null,
-      parentArtifact: nextOverview?.parentArtifact ?? null,
-      categories: nextOverview?.categories ?? [],
-      linkedEntities: nextOverview?.linkedEntities ?? [],
-      hasOverviewContent:
-        Boolean(nextDisplayProps?.description) ||
-        Boolean(nextOverview?.flavorText) ||
-        Boolean(nextOverview?.displaySource) ||
-        Boolean(nextOverview?.screenshot) ||
-        nextStats.length > 0 ||
-        Boolean(nextOverview?.socketCategories?.length) ||
-        Boolean(nextOverview?.perks?.length) ||
-        Boolean(nextOverview?.lore) ||
-        Boolean(nextOverview?.collectible) ||
-        Boolean(nextOverview?.parentArtifact) ||
-        Boolean(nextOverview?.linkedEntities?.length),
-    };
-  }, [detail]);
+  const showTableInfo = useOverviewPrefsStore((state) => state.showTableInfo);
+  const showDescriptions = useOverviewPrefsStore((state) => state.showDescriptions);
+  const showHashes = useOverviewPrefsStore((state) => state.showHashes);
+  const prefs = useOverviewPrefsStore((state) => state.tables[table]) ?? EMPTY_TABLE_PREFS;
+  const setCollapsed = useOverviewPrefsStore((state) => state.setCollapsed);
+  const versionIndex = useExplorerStore((state) => state.selectedVersionIndex);
+  const addToCollector = useCollectorStore((state) => state.addItems);
+  const pushNotice = useExplorerStore((state) => state.pushNotice);
 
-  const hasContent = hasOverviewContent || Boolean(clarityEntry);
-  const isPlugSetDefinition = detail.table === 'DestinyPlugSetDefinition';
+  // Handlers change with every inspector render; rows should not.
+  const handlers = useRef({ onNavigateRef, onCopy, onShowPath, onShowReferencePath });
+  useEffect(() => {
+    handlers.current = { onNavigateRef, onCopy, onShowPath, onShowReferencePath };
+  });
+  const canShowPath = onShowPath !== undefined;
+  const canShowReferencePath = onShowReferencePath !== undefined;
+  const actions = useMemo<OverviewActions>(
+    () => ({
+      navigate: (ref, inNewTab) => handlers.current.onNavigateRef(ref, inNewTab),
+      hrefOf: (ref) => buildDefinitionUrl(ref, versionIndex),
+      copy: (text, label) => handlers.current.onCopy(text, label),
+      ...(canShowPath ? { showPath: (path: string) => handlers.current.onShowPath?.(path) } : {}),
+      ...(canShowReferencePath
+        ? {
+            showReferencePath: (ref: DefinitionRef, path: string, inNewTab?: boolean) =>
+              handlers.current.onShowReferencePath?.(ref, path, inNewTab),
+          }
+        : {}),
+    }),
+    [canShowPath, canShowReferencePath, versionIndex],
+  );
+
+  const model = useMemo(() => buildOverviewModel(detail, context), [detail, context]);
+  const gearRows = useMemo(() => toGearRows(usage?.foundOn ?? []), [usage]);
+  const usageGroups = useMemo(() => toUsageGroups(usage?.direct ?? []), [usage]);
   const socketEntries = useMemo(() => {
-    const sockets = detail.data.sockets;
-    if (typeof sockets !== 'object' || sockets === null) return [];
-    const rawEntries = (sockets as Record<string, unknown>).socketEntries;
-    return Array.isArray(rawEntries) ? rawEntries : [];
+    const entries = isRecord(detail.data.sockets) ? detail.data.sockets.socketEntries : undefined;
+    return Array.isArray(entries) ? entries : [];
   }, [detail.data.sockets]);
-  const socketsHeading = useRef<HTMLHeadingElement>(null);
+
+  const needle = view.query.trim().toLowerCase();
+  const { overview } = detail;
+  const tableSummary = describeTable(detail.table);
+  const isWeapon = detail.data.itemType === WEAPON_ITEM_TYPE;
+  const gear = useMemo(
+    () => buildGearSockets(overview?.socketCategories ?? [], socketEntries, { isWeapon }),
+    [overview, socketEntries, isWeapon],
+  );
+  const notes = useMemo(() => {
+    // The database files catalysts under their own perk and names the weapon.
+    const catalystNote = Object.values(perkNotes).find(
+      ({ itemHash, type }) => itemHash === detail.hash && /catalyst/i.test(type ?? ''),
+    );
+    const plugs = gear.categories
+      .flatMap(({ fixed }) => fixed)
+      .filter(({ role }) => role === 'catalyst')
+      .flatMap(({ options }) => options.map(({ plug }) => plug));
+    if (!catalystNote || plugs.length !== 1 || perkNotes[plugs[0]!.hash]) return perkNotes;
+    return { ...perkNotes, [plugs[0]!.hash]: catalystNote };
+  }, [perkNotes, gear, detail.hash]);
+  const setLimit = (id: string) => (limit: number) =>
+    setView((state) => ({ ...state, limits: { ...state.limits, [id]: limit } }));
+  const listProps = { showDescriptions, showHashes };
+
+  const { side: sideMedia, gallery } = needle
+    ? { side: [], gallery: [] }
+    : splitMedia(model.media, model.texts.length + (context?.trails.length ?? 0) > 0);
+
+  const sections: SectionView[] = [];
+  if (gallery.length > 0) {
+    sections.push({
+      id: 'images',
+      title: 'Images',
+      count: gallery.length,
+      links: [],
+      body: <MediaStrip media={gallery} onOpen={setLightbox} isGallery />,
+    });
+  }
+  const plugNotes = getShortTableName(detail.table) === 'SandboxPerk' ? Object.values(perkNotes) : [];
+  const clarityNote =
+    clarityEntry ?? plugNotes.find(({ type }) => !/enhanced/i.test(type ?? '')) ?? plugNotes[0];
+  const clarityLines = clarityNote?.lines ?? [];
+  if (
+    showClarity &&
+    (clarityLoading || clarityLines.length > 0) &&
+    (!needle || clarityLines.some((line) => line.toLowerCase().includes(needle)))
+  ) {
+    sections.push({
+      id: 'clarity',
+      title: 'Clarity notes',
+      links: [],
+      body: clarityLoading ? (
+        <div className={styles.loading}>
+          <Skeleton height="0.875rem" width="85%" />
+          <Skeleton height="0.875rem" width="65%" />
+        </div>
+      ) : (
+        clarityNote && <ClarityNotes entry={clarityNote} />
+      ),
+    });
+  }
+
+  const stats = listedStats(overview?.stats).filter(
+    ({ name }) => !needle || 'stats'.includes(needle) || name.toLowerCase().includes(needle),
+  );
+  if (stats.length > 0) {
+    const block = detail.data.stats;
+    const statGroupHash = isRecord(block) ? Number(block.statGroupHash) || undefined : undefined;
+    sections.push({
+      id: 'stats',
+      title: 'Stats',
+      count: stats.length,
+      links: stats.map(({ statHash, name }) => ({
+        table: 'DestinyStatDefinition',
+        hash: statHash,
+        label: name,
+      })),
+      path: 'stats.stats',
+      body: <StatsSection stats={stats} statGroupHash={statGroupHash} />,
+    });
+  }
+
+  const addModelSection = (source: OverviewSection): void => {
+    const section = filterSection(source, needle);
+    if (!section) return;
+    sections.push({
+      id: section.id,
+      title: section.title,
+      count: section.rows.length,
+      ...(section.summary && !needle ? { summary: section.summary } : {}),
+      links: linksOf(section.rows),
+      path: section.path,
+      startsCollapsed: section.isSecondary,
+      body: section.track && !needle ? (
+        <StepTrack steps={section.track} />
+      ) : (
+        <RowList
+          rows={section.rows}
+          limit={view.limits[section.id]}
+          onLimitChange={setLimit(section.id)}
+          {...listProps}
+        />
+      ),
+    });
+  };
+  model.sections.filter(({ id }) => id === SET_BONUSES).forEach(addModelSection);
+
+  const categories = filterCategories(gear.categories, 'sockets'.includes(needle) ? '' : needle);
+  if (categories.length > 0) {
+    sections.push({
+      id: 'sockets',
+      title: 'Sockets',
+      count: categories
+        .flatMap(({ fixed, columns, pools }) => [...fixed, ...columns, ...pools])
+        .reduce((sum, { indexes }) => sum + indexes.length, needle ? 0 : gear.emptyIndexes.length),
+      links: [],
+      path: 'sockets.socketEntries',
+      body: (
+        <SocketsSection
+          key={sockets.round}
+          startOpen={sockets.startOpen}
+          categories={categories}
+          emptyIndexes={gear.emptyIndexes}
+          isFiltered={needle !== ''}
+          showDescriptions={showDescriptions}
+        />
+      ),
+    });
+  }
+
+  model.sections.filter(({ id }) => id !== SET_BONUSES).forEach(addModelSection);
+
+  const carriers = needle ? gearRows.filter((row) => rowMatches(row, needle)) : gearRows;
+  const carrierTotal = (usage?.foundOn ?? []).reduce((sum, group) => sum + group.total, 0);
+  const hasMoreCarriers = carrierTotal > gearRows.length;
+  if (carriers.length > 0 || (needle && hasMoreCarriers)) {
+    sections.push({
+      id: 'foundOn',
+      title: 'Found on',
+      count: needle ? carriers.length : carrierTotal,
+      links: linksOf(carriers),
+      body: (
+        <>
+          <RowList
+            rows={carriers}
+            pageSize={GRID_PAGE}
+            limit={view.limits.foundOn}
+            onLimitChange={setLimit('foundOn')}
+            {...listProps}
+          />
+          {hasMoreCarriers ? (
+            <p className={styles.quietNote}>
+              {needle ? 'Searched' : 'Listing'} the first {gearRows.length.toLocaleString()} of{' '}
+              {carrierTotal.toLocaleString()}.
+            </p>
+          ) : null}
+        </>
+      ),
+    });
+  }
+
+  // A long list that only repeats links from above can wait for a click.
+  const isUsageKnown = useMemo(() => {
+    const known = new Set(
+      [
+        ...model.sections.flatMap(({ rows }) => rows).flatMap(({ link, links }) => (link ? [link, ...links] : links)),
+        ...model.facts.flatMap(({ links = [] }) => links),
+        ...(context?.trails ?? []).flat(),
+      ].map(({ table: linkTable, hash }) => `${linkTable}:${hash}`),
+    );
+    const count = usageGroups.reduce((sum, { total }) => sum + total, 0);
+    return count > SHORT_USAGE && usageGroups.every(({ rows, total }) =>
+      total === rows.length && rows.every(({ link }) => link && known.has(`${link.table}:${link.hash}`)),
+    );
+  }, [model, context, usageGroups]);
+  const usageViews = usageGroups.flatMap((group) => {
+    const isPartial = group.total > group.rows.length;
+    const headings = [group.title, ...group.fields.map(({ path }) => path)];
+    if (headings.some((heading) => heading.toLowerCase().includes(needle))) {
+      return [{ ...group, isPartial, count: group.total, visible: group.rows }];
+    }
+    const rows = group.rows.filter((row) => rowMatches(row, needle));
+    // A long list could still match further down than what is here to search.
+    return rows.length > 0 || isPartial
+      ? [{ ...group, isPartial, count: rows.length, visible: rows }]
+      : [];
+  });
+  const isUnused = usage !== undefined && usageGroups.length + gearRows.length === 0;
+  if (usageViews.length > 0 || ((usageLoading || isUnused) && !needle)) {
+    sections.push({
+      id: 'usedBy',
+      title: 'Used by',
+      startsCollapsed: !usageLoading && isUsageKnown,
+      ...(usageLoading ? {} : { count: usageViews.reduce((sum, { count }) => sum + count, 0) }),
+      links: linksOf(usageViews.flatMap(({ visible: rows }) => rows)),
+      body: usageLoading ? (
+        <div className={styles.loading} aria-label="Finding what uses this entry">
+          <Skeleton height="1.75rem" width="100%" />
+          <Skeleton height="1.75rem" width="100%" />
+        </div>
+      ) : isUnused ? (
+        <p className={styles.quietNote}>
+          {usage.itemsIncluded
+            ? 'Nothing in the loaded tables links to this entry.'
+            : 'Nothing found yet. Items join this list once the full item table has loaded.'}
+        </p>
+      ) : (
+        <div className={styles.usage}>
+          {usageViews.map((group) => (
+            <section key={group.table} className={styles.usageGroup}>
+              {group.title ? (
+                <h4 className={styles.groupTitle}>
+                  {group.title}
+                  <span className={styles.groupCount}>{group.count.toLocaleString()}</span>
+                  {group.fields.map(({ path, total }) => (
+                    <span key={path} className={styles.usageField}>
+                      <FieldButton table={group.table} path={path} />
+                      {group.fields.length > 1 && !needle ? (
+                        <span className={styles.groupCount}>{total.toLocaleString()}</span>
+                      ) : null}
+                    </span>
+                  ))}
+                </h4>
+              ) : null}
+              <RowList
+                rows={group.visible}
+                pageSize={GRID_PAGE}
+                limit={view.limits[`usedBy:${group.table}`]}
+                onLimitChange={setLimit(`usedBy:${group.table}`)}
+                {...(canShowReferencePath
+                  ? {
+                      onShowRowPath: (row) => {
+                        if (row.link) actions.showReferencePath?.(toRef(row.link), row.path);
+                      },
+                    }
+                  : {})}
+                {...listProps}
+              />
+              {group.isPartial && onOpenTab ? (
+                <p className={styles.quietNote}>
+                  {needle
+                    ? `Searched the first ${group.rows.length.toLocaleString()} of ${group.total.toLocaleString()}. `
+                    : null}
+                  <button
+                    type="button"
+                    className={styles.inlineLink}
+                    onClick={() => onOpenTab('references')}
+                  >
+                    {needle ? 'Search' : 'See'} all in References
+                  </button>
+                </p>
+              ) : null}
+            </section>
+          ))}
+          {usage && !usage.itemsIncluded ? (
+            <p className={styles.quietNote}>Items join this list once the full item table has loaded.</p>
+          ) : null}
+        </div>
+      ),
+    });
+  }
+
+  const loreHash = typeof detail.data.loreHash === 'number' ? detail.data.loreHash >>> 0 : 0;
+  const loreRef = detail.resolvedRefs[`DestinyLoreDefinition:${loreHash}`];
+  const loreText =
+    overview?.lore?.description || context?.notes[`DestinyLoreDefinition:${loreHash}`]?.description;
+  const loreName = overview?.lore?.name || loreRef?.name;
+  if (loreText && (!needle || `lore ${loreName ?? ''} ${loreText}`.toLowerCase().includes(needle))) {
+    sections.push({
+      id: 'lore',
+      title: 'Lore',
+      links: [],
+      path: 'loreHash',
+      body: (
+        <div className={styles.lore}>
+          <RefLink
+            target={{
+              table: 'DestinyLoreDefinition',
+              hash: loreHash,
+              ...(loreName ? { label: loreName } : {}),
+            }}
+            className={styles.inlineLink}
+          >
+            {loreName || `Lore ${loreHash}`}
+          </RefLink>
+          {overview?.lore?.subtitle ? <p className={styles.flavor}>{overview.lore.subtitle}</p> : null}
+          <p className={styles.loreText}>{loreText}</p>
+        </div>
+      ),
+    });
+  }
+
+  const shown = new Set(sections.map(({ path }) => path?.split('.')[0]));
+  const otherFacts = model.technical.filter((fact) => factMatches(fact, needle));
+  const unlisted = model.unlisted.filter(
+    (path) => !shown.has(path) && (!needle || path.toLowerCase().includes(needle)),
+  );
+  if (otherFacts.length + unlisted.length > 0) {
+    sections.push({
+      id: OTHER_FIELDS,
+      title: 'Other fields',
+      count: otherFacts.length + unlisted.length,
+      links: [],
+      startsCollapsed: otherFacts.length + unlisted.length > OPEN_FIELD_COUNT,
+      body: <RawFields facts={otherFacts} unlisted={unlisted} />,
+    });
+  }
+
+  const ordered = orderSections(sections, prefs.order);
+  const visible = ordered.filter(({ id }) => !prefs.hidden.includes(id));
+  const isOpen = (section: SectionView): boolean =>
+    needle !== '' || !(prefs.collapsed[section.id] ?? section.startsCollapsed === true);
+  const setAllOpen = (open: boolean): void => {
+    setCollapsed(table, Object.fromEntries(visible.map(({ id }) => [id, !open])));
+    setSockets(({ round }) => ({ round: round + 1, startOpen: open }));
+  };
+
+  const facts = model.facts.filter((fact) => factMatches(fact, needle));
+  const historyFacts = toHistoryFacts(history).filter(
+    ({ label, text }) => !needle || `${label} ${text}`.toLowerCase().includes(needle),
+  );
+  const texts = model.texts.filter(
+    ({ label, text }) => !needle || `${label ?? ''} ${text}`.toLowerCase().includes(needle),
+  );
+  const trails = needle ? [] : (context?.trails ?? []);
+  const hasProse = texts.length + trails.length > 0;
+  // A picture with icons below it is taller than most texts, which leaves room for the facts.
+  const hasFactsBeside = hasProse && sideMedia.length > 1 && facts.length > 0;
+  const hasSummary = hasProse || facts.length + historyFacts.length > 0;
+
+  const collect = (links: OverviewLink[]): void => {
+    const added = addToCollector(
+      links.map((link) => ({
+        table: link.table,
+        hash: link.hash,
+        name: link.label,
+        subtitle: link.subtitle ?? getFriendlyTableName(link.table),
+        ...(link.icon ? { icon: link.icon } : {}),
+      })),
+    );
+    pushNotice({
+      tone: 'info',
+      message:
+        added > 0
+          ? `Added ${added.toLocaleString()} ${added === 1 ? 'entry' : 'entries'} to the Collector`
+          : 'Everything here is already in the Collector',
+    });
+  };
 
   return (
-    <div className={styles.scrollBody} data-inspector-scroll="true">
-      {socketCategories.length > 0 && (
-        <div className={styles.overviewQuickLinks}>
-          <button type="button" className={styles.smallBtn} onClick={() => {
-            socketsHeading.current?.focus({ preventScroll: true });
-            socketsHeading.current?.scrollIntoView({ block: 'start', behavior: 'instant' });
-          }}>
-            Sockets <ChevronDownIcon size={13} />
-          </button>
-        </div>
-      )}
-      {detail.isLite && (
-        <div className={styles.noticeBanner}>
-          <span>
-            {loadingFull
-              ? 'Loading full item definition (sockets, stats, lore)…'
-              : 'Showing Lite definition. Load full item data for sockets and stats.'}
-          </span>
-          {!loadingFull && (
-            <button type="button" className={styles.smallBtn} onClick={onLoadFullItem}>
-              Load full item
-            </button>
-          )}
-        </div>
-      )}
-
-      {isPlugSetDefinition ? (
-        <PlugSetOverview detail={detail} onNavigate={handleNavigateRef} />
-      ) : null}
-
-      {overview?.screenshot && (
-        <button
-          type="button"
-          className={styles.screenshotBlock}
-          onClick={() => setLightbox(overview.screenshot ?? null)}
-          title="Open screenshot full size"
-          aria-label="Open screenshot full size"
-        >
-          <img
-            src={bungieAssetUrl(overview.screenshot)}
-            alt=""
-            className={styles.heroScreenshot}
-            loading="lazy"
-            decoding="async"
-          />
-        </button>
-      )}
-
-      {(displayProps?.description || overview?.flavorText || overview?.displaySource) && (
-        <section className={styles.section}>
-          {displayProps?.description && (
-            <p className={styles.prose}>{displayProps.description}</p>
-          )}
-          {overview?.flavorText && (
-            <p className={styles.flavor}>{overview.flavorText}</p>
-          )}
-          {overview?.displaySource && (
-            <p className={styles.metaLine}>
-              <span className={styles.metaLabel}>Source:</span> {overview.displaySource}
-            </p>
-          )}
-        </section>
-      )}
-
-      {overview &&
-        (overview.tierName ||
-          overview.damageType ||
-          overview.className ||
-          overview.ammoType ||
-          parentArtifact ||
-          categories.length > 0) && (
-        <section className={styles.section}>
-          <h3 className={styles.sectionTitle}>Attributes</h3>
-          <dl className={styles.kvGrid}>
-            {overview.tierName && (
-              <>
-                <dt>Tier</dt>
-                <dd style={tierColor ? { color: tierColor } : undefined}>
-                  {overview.tierName}
-                </dd>
-              </>
-            )}
-            {overview.damageType && (
-              <>
-                <dt>Damage</dt>
-                <dd className={styles.elementValue}>
-                  <span
-                    className={styles.elementDot}
-                    style={{
-                      backgroundColor:
-                        ELEMENT_TOKEN_BY_ENUM[overview.damageType.enumValue] ??
-                        'var(--text2)',
-                    }}
-                  />
-                  <RefButton
-                    ref={{
-                      table: 'DestinyDamageTypeDefinition',
-                      hash: overview.damageType.hash,
-                      label: overview.damageType.name || undefined,
-                      icon: overview.damageType.icon,
-                    }}
-                    className={styles.inlineLink}
-                    onNavigate={handleNavigateRef}
-                  >
-                    {overview.damageType.name}
-                  </RefButton>
-                </dd>
-              </>
-            )}
-            {overview.ammoType && (
-              <>
-                <dt>Ammo</dt>
-                <dd>{overview.ammoType}</dd>
-              </>
-            )}
-            {parentArtifact ? (
-              <>
-                <dt>Artifact</dt>
-                <dd>
-                  <RefButton
-                    ref={{
-                      table: 'DestinyInventoryItemDefinition',
-                      hash: parentArtifact.hash,
-                      label: parentArtifact.name,
-                      icon: parentArtifact.icon,
-                    }}
-                    className={styles.entityRow}
-                    onNavigate={handleNavigateRef}
-                  >
-                    <BungieIcon icon={parentArtifact.icon} size={18} />
-                    <span className={styles.entityName}>{parentArtifact.name}</span>
-                  </RefButton>
-                </dd>
-              </>
-            ) : null}
-            {overview.className && (
-              <>
-                <dt>Class</dt>
-                <dd>{overview.className}</dd>
-              </>
-            )}
-            {categories.length > 0 && (
-              <>
-                <dt>Categories</dt>
-                <dd className={styles.inlineList}>
-                  {categories.map((cat) => (
-                    <RefButton
-                      key={cat.hash}
-                      ref={{
-                        table: 'DestinyItemCategoryDefinition',
-                        hash: cat.hash,
-                        label: cat.name || undefined,
-                      }}
-                      className={styles.inlineLink}
-                      onNavigate={handleNavigateRef}
-                    >
-                      {cat.name}
-                    </RefButton>
-                  ))}
-                </dd>
-              </>
-            )}
-          </dl>
-        </section>
-      )}
-
-      {showClarity && (clarityLoading || clarityEntry) && (
-        <section className={styles.section}>
-          <h3 className={styles.sectionTitle}>
-            <ClarityLogoMark
-              size={14}
-              style={{ marginRight: '0.375rem', verticalAlign: '-0.1875rem' }}
+    <OverviewActionsProvider value={actions}>
+      <FieldCardProvider table={detail.table} data={detail.data}>
+        <PlugCardProvider notes={notes}>
+          <div className={styles.overview}>
+            <OverviewToolbar
+              table={table}
+              tableLabel={getFriendlyTableName(detail.table)}
+              query={view.query}
+              onQueryChange={(query) => setView((state) => ({ ...state, query }))}
+              sections={ordered.map(({ id, title }) => ({ id, title }))}
+              onSetAllOpen={setAllOpen}
             />
-            Clarity community notes
-          </h3>
-          {clarityLoading ? (
-            <div className={styles.stackGap}>
-              <Skeleton height="0.875rem" width="85%" />
-              <Skeleton height="0.875rem" width="65%" />
-            </div>
-          ) : clarityEntry ? (
-            <div className={styles.clarityBox}>
-              {clarityEntry.lines.map((line, i) => (
-                <p key={i} className={styles.clarityLine}>
-                  {line}
-                </p>
-              ))}
-              {clarityEntry.uploadedBy && (
-                <div className={styles.clarityFoot}>
-                  Updated by {clarityEntry.uploadedBy}
-                </div>
-              )}
-            </div>
-          ) : null}
-        </section>
-      )}
 
-      {stats.length > 0 && (
-        <section className={styles.section}>
-          <h3 className={styles.sectionTitle}>Stats</h3>
-          <div className={styles.statList}>
-            {stats.map((stat) => (
-              <div key={stat.statHash} className={styles.statRow}>
-                <RefButton
-                  ref={{
-                    table: 'DestinyStatDefinition',
-                    hash: stat.statHash,
-                    label: stat.name || undefined,
-                  }}
-                  className={styles.statName}
-                  title={stat.description}
-                  onNavigate={handleNavigateRef}
-                >
-                  {stat.name}
-                </RefButton>
-                <span className={styles.statVal}>{stat.value}</span>
-                {stat.isBar ? (
-                  <div className={styles.statBarTrack} aria-hidden="true">
-                    <div
-                      className={styles.statBarFill}
-                      style={{ width: `${stat.percent}%` }}
-                    />
-                  </div>
-                ) : (
-                  <span className={styles.statPlain} />
+            {showTableInfo && tableSummary && !needle ? (
+              <p className={styles.tableInfo}>
+                <FieldButton className={styles.tableName}>{getFriendlyTableName(detail.table)}</FieldButton>
+                {tableSummary}
+              </p>
+            ) : null}
+
+            {detail.isLite ? (
+              <div className={styles.notice}>
+                <span>
+                  {loadingFull
+                    ? 'Loading full item definition (sockets, stats, lore)…'
+                    : 'Showing Lite definition. Load full item data for sockets and stats.'}
+                </span>
+                {loadingFull ? null : (
+                  <button type="button" className={styles.smallBtn} onClick={onLoadFullItem}>
+                    Load full item
+                  </button>
                 )}
               </div>
-            ))}
+            ) : null}
+
+            {hasProse ? (
+              <div
+                className={styles.lead}
+                data-media={sideMedia.length > 0 ? 'true' : undefined}
+                data-facts={hasFactsBeside ? 'true' : undefined}
+              >
+                <div className={styles.leadText}>
+                  {trails.length > 0 ? <Trails trails={trails} /> : null}
+                  {texts.length > 0 ? <Texts texts={texts} /> : null}
+                </div>
+                {sideMedia.length > 0 ? <MediaStrip media={sideMedia} onOpen={setLightbox} /> : null}
+                {hasFactsBeside ? <FactGrid facts={facts} /> : null}
+              </div>
+            ) : null}
+            {facts.length > 0 && !hasFactsBeside ? <FactGrid facts={facts} /> : null}
+            {model.hasPlayerValues && !needle ? (
+              <p className={styles.quietNote}>“?” stands for a number that differs per player.</p>
+            ) : null}
+            {historyFacts.length > 0 ? (
+              <p className={styles.historyLine}>
+                {historyFacts.map(({ label, text }) => (
+                  <span key={label} className={styles.historyFact}>
+                    <span>{label} </span>
+                    {onOpenTab ? (
+                      <button
+                        type="button"
+                        className={styles.inlineLink}
+                        title="Open the History tab"
+                        onClick={() => onOpenTab('history')}
+                      >
+                        {text}
+                      </button>
+                    ) : (
+                      text
+                    )}
+                  </span>
+                ))}
+              </p>
+            ) : null}
+
+            {visible.map((section) => {
+              const open = isOpen(section);
+              return (
+                <section key={section.id} className={styles.section}>
+                  <div className={styles.sectionHead}>
+                    <div className={styles.sectionLead}>
+                      <h3 className={styles.sectionTitle}>
+                        <button
+                          type="button"
+                          className={styles.sectionToggle}
+                          aria-expanded={open}
+                          disabled={needle !== ''}
+                          onClick={() => setCollapsed(table, { [section.id]: open })}
+                        >
+                          {open ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+                          {section.id === 'clarity' ? <ClarityLogoMark size={14} /> : null}
+                          <span>{section.title}</span>
+                          {section.summary ? (
+                            <span className={styles.sectionCount}>{section.summary}</span>
+                          ) : section.count !== undefined ? (
+                            <span className={styles.sectionCount}>{section.count.toLocaleString()}</span>
+                          ) : null}
+                        </button>
+                      </h3>
+                      {section.path ? <FieldButton path={section.path} /> : null}
+                    </div>
+                    {open && section.links.length > 1 ? (
+                      <span className={styles.sectionActions}>
+                        <button
+                          type="button"
+                          className={styles.sectionAction}
+                          title={`Copy ${section.links.length.toLocaleString()} hashes`}
+                          aria-label={`Copy hashes from ${section.title}`}
+                          onClick={() =>
+                            onCopy(
+                              section.links.map(({ hash }) => hash).join('\n'),
+                              `Copied ${section.links.length.toLocaleString()} hashes`,
+                            )
+                          }
+                        >
+                          <CopyIcon size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className={styles.sectionAction}
+                          title={`Add ${section.links.length.toLocaleString()} entries to the Collector`}
+                          aria-label={`Add ${section.title} to the Collector`}
+                          onClick={() => collect(section.links)}
+                        >
+                          <PlusIcon size={14} />
+                        </button>
+                      </span>
+                    ) : null}
+                  </div>
+                  {open ? <div className={styles.sectionBody}>{section.body}</div> : null}
+                </section>
+              );
+            })}
+
+            {needle && !hasSummary && visible.length === 0 ? (
+              <p className={styles.empty}>Nothing in this overview matches “{view.query.trim()}”.</p>
+            ) : null}
+            {!needle && visible.length === 0 && ordered.length > 0 && !hasSummary ? (
+              <p className={styles.empty}>Every section is hidden. Turn some on in Overview options.</p>
+            ) : null}
           </div>
-        </section>
-      )}
 
-      {socketCategories.length > 0 && (
-        <SocketsSection
-          key={`sockets:${detail.table}:${detail.hash}`}
-          categories={socketCategories}
-          socketEntries={socketEntries}
-          headingRef={socketsHeading}
-          onNavigate={handleNavigateRef}
-        />
-      )}
+          {lightbox ? (
+            <Suspense fallback={null}>
+              <LazyImageLightbox
+                url={bungieAssetUrl(lightbox)}
+                path={lightbox}
+                defaultScaling={imageScaling}
+                onClose={() => setLightbox(null)}
+                onCopy={onCopy}
+              />
+            </Suspense>
+          ) : null}
+        </PlugCardProvider>
+      </FieldCardProvider>
+    </OverviewActionsProvider>
+  );
+}
 
-      {perks.length > 0 && (
-        <SandboxPerksSection
-          key={`perks:${detail.table}:${detail.hash}`}
-          perks={perks}
-          onNavigate={handleNavigateRef}
-        />
-      )}
-
-      {collectible && (
-        <section className={styles.section}>
-          <h3 className={styles.sectionTitle}>Collectible</h3>
-          <RefButton
-            ref={{
-              table: 'DestinyCollectibleDefinition',
-              hash: collectible.hash,
-              label: collectible.name || undefined,
-            }}
-            className={styles.entityRow}
-            onNavigate={handleNavigateRef}
-          >
-            <span className={styles.entityText}>
-              <span className={styles.entityName}>{collectible.name}</span>
-              {collectible.sourceString && (
-                <span className={styles.entitySub}>
-                  {collectible.sourceString}
-                </span>
-              )}
-            </span>
-            <span className={styles.entityHash}>{collectible.hash}</span>
-          </RefButton>
-        </section>
-      )}
-
-      {lore && (
-        <section className={styles.section}>
-          <h3 className={styles.sectionTitle}>
-            Lore —{' '}
-            <RefButton
-              ref={{
-                table: 'DestinyLoreDefinition',
-                hash: lore.loreHash,
-                label: lore.name || undefined,
-              }}
-              className={styles.inlineLink}
-              onNavigate={handleNavigateRef}
-            >
-              {lore.name || `Lore ${lore.loreHash}`}
-            </RefButton>
-          </h3>
-          {lore.subtitle && (
-            <p className={styles.flavor}>{lore.subtitle}</p>
-          )}
-          <div className={styles.loreText}>{lore.description}</div>
-        </section>
-      )}
-
-      {linkedEntities.length > 0 && (
-        <LinkedDefinitionsSection
-          key={`linked:${detail.table}:${detail.hash}`}
-          linkedEntities={linkedEntities}
-          onNavigate={handleNavigateRef}
-        />
-      )}
-
-      {!hasContent && !detail.isLite && !isPlugSetDefinition && (
-        <div className={styles.emptyState}>
-          No structured overview fields for this definition type. Inspect the Formatted JSON
-          tab for raw fields.
-        </div>
-      )}
-      {lightbox && (
-        <Suspense fallback={null}>
-          <LazyImageLightbox
-            url={bungieAssetUrl(lightbox)}
-            path={lightbox}
-            defaultScaling={imageScaling}
-            onClose={() => setLightbox(null)}
-            onCopy={onCopy}
-          />
-        </Suspense>
-      )}
+export const OverviewTab = memo(function OverviewTab(props: OverviewTabProps): ReactNode {
+  return (
+    <div className={styles.scroller} data-inspector-scroll="true">
+      {/* A new definition starts with its own filter, pages, and lightbox. */}
+      <OverviewContent key={`${props.detail.table}:${props.detail.hash}`} {...props} />
     </div>
   );
 });

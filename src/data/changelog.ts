@@ -28,6 +28,41 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.29-1',
+    date: 'Dec 29, 2026',
+    title: 'Rebuilt Overview tab & Inspector fixes',
+    summary:
+      'Rebuilt the Overview tab for every manifest table with real links, API field docs, reverse lookups, and saved layouts, plus fixes across the Inspector and Clarity notes.',
+    sections: [
+      {
+        heading: 'Overview for every table',
+        items: [
+          'Shows what the open table is for, the entry’s facts, artwork, and linked entries with names and icons, plus when it was added and last changed.',
+          'Linked definitions (perks, stats, items, vendors, and more) are real links: click to open one, or Ctrl/Cmd+Click or middle-click for a new tab. Hover a perk to see its description card.',
+          'Field names with a dotted underline open a short explanation from Bungie’s API docs, with “Show in JSON” and “Copy path”.',
+          'Weapons and armor show stats and sockets by category with the perks each socket can roll. Multi-step triumphs show goals, score, and rewards per step.',
+        ],
+      },
+      {
+        heading: 'Connections, fields & layout',
+        items: [
+          '“Used by” lists entries that point to the open one per table, with the linking field and exact totals. “Found on” lists gear that can have a perk or mod.',
+          '“Other fields” lists remaining fields under their JSON path, leaving out only unset values and fields that repeat another one. The signed number from the header is now listed here as “SQLite ID” with an explanation.',
+          'Filter the Overview, expand or collapse all sections, and hide or reorder sections per table in Options. Your layout is remembered.',
+        ],
+      },
+      {
+        heading: 'Inspector fixes',
+        items: [
+          'Clarity community notes show up again now that the site reads the current database format.',
+          'Opening a nested object in the Formatted tab no longer collapses the level above and makes the page jump.',
+          'Values in the JSON views are no longer labelled from the wrong list when a field name means something else in another table.',
+          'Tab names under an entry (Overview, Formatted, and the rest) are no longer cut off on phones and in narrow panes.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.07-1',
     date: 'Dec 7, 2026',
     title: 'Manifest version selector & archived manifests',

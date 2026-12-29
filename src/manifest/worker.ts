@@ -14,15 +14,22 @@ import type {
   DeepMatchSnippet,
   DefinitionDetailPayload,
   DefinitionOverview,
+  DefinitionUsage,
+  DefinitionUsageEntry,
+  DefinitionUsageGroup,
   FilterCatalog,
   FilterOption,
   FuzzySearchOptions,
   GroupBy,
   ManifestSource,
   ManifestStatus,
+  OverviewContext,
   OverviewLinkedEntity,
   OverviewLore,
   OverviewPerk,
+  OverviewPlugStat,
+  OverviewRefNote,
+  OverviewSetBonus,
   OverviewSocket,
   OverviewSocketCategory,
   OverviewSocketPlug,
@@ -52,9 +59,23 @@ import {
   getShortTableName,
   getTableGroup,
 } from './tables';
-import { bungieAssetUrl, getTargetTablesForField, getTargetTablesForObjectKey, toUnsignedHash } from './hash';
+import { parseClarityDatabase } from './clarity';
+import { toPlainText } from './overviewFormat';
+import {
+  bungieAssetUrl,
+  getTargetTablesForField,
+  getTargetTablesForObjectKey,
+  isTablelessField,
+  toUnsignedHash,
+} from './hash';
 import { SEASON_ALIASES, formatShortSeasonName, getD2aiMappings, refreshD2aiMappingsFromRemote } from './d2ai';
 import { annotateEnumField } from './enums';
+import {
+  createReferencePostings,
+  findReferences,
+  type FieldPath,
+  type ReferenceIndex,
+} from './referenceIndex';
 import {
   hasIndexableTextSearchTerms,
   invalidateTextSearchIndex,
@@ -100,7 +121,6 @@ import {
   putSearchIndex,
   putTableData,
   SEARCH_INDEX_SCHEMA_VERSION,
-  type FullItemReferenceIndex,
   type ManifestMeta,
   type SearchIndexCache,
 } from './idb';
@@ -232,6 +252,20 @@ export interface GetVariantsRequest {
   hash: number;
 }
 
+export interface GetOverviewContextRequest {
+  type: 'getOverviewContext';
+  id: number;
+  table: string;
+  hash: number;
+}
+
+export interface GetDefinitionUsageRequest {
+  type: 'getDefinitionUsage';
+  id: number;
+  table: string;
+  hash: number;
+}
+
 export interface GetReverseReferencesRequest {
   type: 'getReverseReferences';
   id: number;
@@ -244,6 +278,14 @@ export interface GetClarityDescriptionRequest {
   type: 'getClarityDescription';
   id: number;
   hash: number;
+}
+
+export interface GetClarityDescriptionsRequest {
+  type: 'getClarityDescriptions';
+  id: number;
+  hashes: number[];
+  /** Also find the notes about this item's exotic perk or catalyst. */
+  itemHash?: number;
 }
 
 export interface CheckForUpdatesRequest {
@@ -282,7 +324,10 @@ export type WorkerRequest =
   | LoadAllTablesRequest
   | GetVariantsRequest
   | GetReverseReferencesRequest
+  | GetOverviewContextRequest
+  | GetDefinitionUsageRequest
   | GetClarityDescriptionRequest
+  | GetClarityDescriptionsRequest
   | CheckForUpdatesRequest
   | ClearCacheRequest
   | GetCacheStatsRequest
@@ -399,8 +444,9 @@ const fullItemLru = new Map<number, Record<string, unknown>>();
 const categoryNameMap = new Map<number, string>();
 const loadingPromises = new Map<string, Promise<void>>();
 const reverseReferenceBlooms = new Map<string, HashBloomFilter>();
+const tableReferenceIndexes = new Map<string, Promise<ReferenceIndex | undefined>>();
 let fullItemCount = 0;
-let fullItemReferenceIndex: { key: string; promise: Promise<FullItemReferenceIndex | undefined> } | undefined;
+let fullItemReferenceIndex: { key: string; promise: Promise<ReferenceIndex | undefined> } | undefined;
 let rawCoverageGeneration = 0;
 let manifestGeneration = 0;
 /** Increments on every init request so late background checks can be ignored. */
@@ -561,6 +607,9 @@ function retainRawTable(
   retainedRawTableBytes = Math.max(0, retainedRawTableBytes - oldBytes);
   const bytes = estimateRawTableBytes(data);
   if (oldBytes > 0) reverseReferenceBlooms.delete(table);
+  // Reloading an evicted table brings back identical data; only a fresh
+  // download can change what the usage index has to say about it.
+  if (oldBytes > 0) tableReferenceIndexes.delete(table);
   tableDataBytes.set(table, bytes);
   retainedRawTableBytes += bytes;
   if (persisted) persistedRawTables.add(table);
@@ -1582,6 +1631,7 @@ function resetEngineState(): void {
   sourceStringPool.clear();
   loadingPromises.clear();
   reverseReferenceBlooms.clear();
+  tableReferenceIndexes.clear();
   fullItemCount = 0;
   fullEnrichmentPending = true;
   indexDirty = false;
@@ -2311,61 +2361,6 @@ export function requireCompleteInventoryBody(body: ReadableStream<Uint8Array>): 
   }));
 }
 
-type FullItemReferencePostings = Map<number, number | number[]>;
-
-export function addFullItemReferenceCandidates(
-  index: FullItemReferencePostings,
-  sourceHash: number,
-  raw: unknown,
-): void {
-  visitDefinitionNumbers(raw, (value) => {
-    const referencedHash = toUnsignedHash(value);
-    const sources = index.get(referencedHash);
-    if (sources === undefined) index.set(referencedHash, sourceHash);
-    else if (typeof sources === 'number') {
-      if (sources !== sourceHash) index.set(referencedHash, [sources, sourceHash]);
-    } else if (sources[sources.length - 1] !== sourceHash) {
-      sources.push(sourceHash);
-    }
-  });
-}
-
-export function packFullItemReferenceIndex(postings: FullItemReferencePostings): FullItemReferenceIndex {
-  const hashes = Uint32Array.from(postings.keys()).sort();
-  const offsets = new Uint32Array(hashes.length + 1);
-  let length = 0;
-  for (let i = 0; i < hashes.length; i += 1) {
-    offsets[i] = length;
-    const posting = postings.get(hashes[i]!)!;
-    length += typeof posting === 'number' ? 1 : posting.length;
-  }
-  offsets[hashes.length] = length;
-  const sources = new Uint32Array(length);
-  for (let i = 0; i < hashes.length; i += 1) {
-    const posting = postings.get(hashes[i]!)!;
-    if (typeof posting === 'number') sources[offsets[i]!] = posting;
-    else sources.set(posting, offsets[i]);
-  }
-  return { hashes, offsets, sources };
-}
-
-function findFullItemReferenceCandidates(
-  index: FullItemReferenceIndex | undefined,
-  target: number,
-): Uint32Array | undefined {
-  if (!index) return undefined;
-  let start = 0;
-  let end = index.hashes.length;
-  while (start < end) {
-    const middle = (start + end) >>> 1;
-    const hash = index.hashes[middle]!;
-    if (hash === target) return index.sources.subarray(index.offsets[middle]!, index.offsets[middle + 1]!);
-    if (hash < target) start = middle + 1;
-    else end = middle;
-  }
-  return undefined;
-}
-
 function fullInventoryKey(locale: string, version: string): string {
   return `${locale}:${version}`;
 }
@@ -2375,7 +2370,7 @@ async function streamIntoBuckets(body: ReadableStream<Uint8Array>): Promise<bool
   const signature = state.versionSignature;
   const generation = manifestGeneration;
   const cachedHashes = await getCachedFullItemHashes(locale, signature);
-  const references: FullItemReferencePostings = new Map();
+  const references = createReferencePostings();
   let pending: Array<readonly [number, string]> = [];
   let pendingBytes = 0;
   let writesSucceeded = true;
@@ -2401,7 +2396,7 @@ async function streamIntoBuckets(body: ReadableStream<Uint8Array>): Promise<bool
         const hash = toUnsignedHash(parsedKey);
         const parsed = asRecord(JSON.parse(raw));
         if (!parsed || Array.isArray(parsed)) throw new Error('Invalid full inventory definition');
-        addFullItemReferenceCandidates(references, hash, parsed);
+        references.add(hash, parsed);
         const waiters = fullItemWaiters.get(hash);
         if (waiters && waiters.length > 0) {
           fullItemWaiters.delete(hash);
@@ -2430,7 +2425,7 @@ async function streamIntoBuckets(body: ReadableStream<Uint8Array>): Promise<bool
   if (complete) {
     rawCoverageGeneration += 1;
     reverseReferenceCache.clear();
-    const index = packFullItemReferenceIndex(references);
+    const index = references.pack();
     fullItemReferenceIndex = {
       key: fullInventoryKey(locale, signature),
       promise: Promise.resolve(index),
@@ -3542,6 +3537,8 @@ function walkForRefs(
       continue;
     }
 
+    if (isTablelessField(key)) continue;
+
     // Resolve every numeric field that maps to a known target table — not just
     // fields ending in Hash/Hashes (covers `setItems`, hash arrays, ...).
     const targetTables = getTargetTablesForField(key, parentKey);
@@ -3608,6 +3605,18 @@ async function readDefinitionData(
     }
   }
   return (await getRawTableFromCache(table))?.[String(hash)];
+}
+
+type DefinitionReader = (hash: number) => Promise<Record<string, unknown> | undefined>;
+
+/**
+ * Reader for many definitions of one table. The largest tables do not stay in
+ * memory, so reading them entry by entry would load the whole table each time.
+ */
+async function openDefinitions(table: string): Promise<DefinitionReader> {
+  if (table === INVENTORY_ITEM_TABLE) return (hash) => readDefinitionData(table, hash);
+  const data = await getRawTableFromCache(table);
+  return async (hash) => data?.[String(hash)];
 }
 
 function displayName(definition: Record<string, unknown> | undefined, fallback: string): string {
@@ -3711,17 +3720,33 @@ async function buildStats(
   const stats = asRecord(asRecord(data.stats)?.stats);
   if (!stats) return undefined;
   const out: OverviewStat[] = [];
+  // The stat group lists the stats of the in-game panel in display order.
+  // Everything else on the item (aim assist, recoil, zoom, ...) is hidden there.
+  const statGroupHash = asUnsigned(asRecord(data.stats)?.statGroupHash);
+  const statGroup = statGroupHash
+    ? await readDefinitionData('DestinyStatGroupDefinition', statGroupHash)
+    : undefined;
+  const panel = new Map<number, { order: number; numeric: boolean }>();
+  asRecordArray(statGroup?.scaledStats)?.forEach((scaled, order) => {
+    const hash = asUnsigned(scaled.statHash);
+    if (hash !== undefined) panel.set(hash, { order, numeric: scaled.displayAsNumeric === true });
+  });
+  const investments = new Map<number, number>();
+  for (const { statHash, value, isConditional } of await readInvestmentStats(data)) {
+    if (!isConditional) investments.set(statHash, (investments.get(statHash) ?? 0) + value);
+  }
   for (const [key, raw] of Object.entries(stats)) {
     const stat = asRecord(raw);
     const hash = toUnsignedHash(Number(key));
     const value = asNumber(stat?.value) ?? 0;
-    const rawMax = asNumber(stat?.maximumValue) ?? 0;
+    const rawMax = asNumber(stat?.displayMaximum) || asNumber(stat?.maximum) || 0;
     const statDef = await readDefinitionData('DestinyStatDefinition', hash);
     const name = asString(asRecord(statDef?.displayProperties)?.name)?.trim();
     if (!name) continue;
     const description = asString(asRecord(statDef?.displayProperties)?.description);
     const effectiveMax = rawMax > 0 ? rawMax : 100;
-    const isBar = value > 0 && value <= effectiveMax && effectiveMax <= 100;
+    const isBar =
+      value > 0 && value <= effectiveMax && effectiveMax <= 100 && !panel.get(hash)?.numeric;
     const item: OverviewStat = {
       statHash: hash,
       name,
@@ -3730,9 +3755,39 @@ async function buildStats(
       isBar,
     };
     if (description) item.description = description;
+    if (panel.size > 0 && !panel.has(hash)) item.isHidden = true;
+    if (panel.has(hash)) item.investment = investments.get(hash) ?? 0;
     out.push(item);
   }
+  const order = (stat: OverviewStat): number =>
+    panel.get(stat.statHash)?.order ?? Number.MAX_SAFE_INTEGER;
+  out.sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name));
   return out.length > 0 ? out : undefined;
+}
+
+async function readInvestmentStats(
+  data: Record<string, unknown> | undefined,
+): Promise<OverviewPlugStat[]> {
+  const out: OverviewPlugStat[] = [];
+  for (const raw of asRecordArray(data?.investmentStats) ?? []) {
+    const statHash = asUnsigned(raw.statTypeHash);
+    const value = asNumber(raw.value);
+    if (statHash === undefined || !value) continue;
+    const isConditional = raw.isConditionallyActive === true;
+    const known = out.find((stat) => stat.statHash === statHash && !stat.isConditional === !isConditional);
+    if (known) {
+      known.value += value;
+      continue;
+    }
+    const name = displayName(await readDefinitionData('DestinyStatDefinition', statHash), '').trim();
+    out.push({
+      statHash,
+      name,
+      value,
+      ...(isConditional ? { isConditional: true } : {}),
+    });
+  }
+  return out;
 }
 
 async function buildSocketCategories(
@@ -3833,7 +3888,8 @@ async function buildSocket(
   }
 
   const singleHash = asUnsigned(entry.singleInitialItemHash);
-  if (singleHash !== undefined) {
+  // Zero means that nothing is in the socket.
+  if (singleHash) {
     singleInitialPlug = await buildPlug(singleHash, { isDefault: true });
   }
 
@@ -3867,7 +3923,7 @@ async function buildPlug(
     name: displayName(definition, entry?.name ?? String(hash)),
     itemTypeDisplayName:
       asString(definition?.itemTypeDisplayName) ?? entry?.subtitle ?? '',
-    description: asString(displayProperties?.description) ?? '',
+    description: toPlainText(asString(displayProperties?.description) ?? ''),
   };
   if (icon) plug.icon = bungieAssetUrl(icon);
   else if (entry?.icon) plug.icon = entry.icon;
@@ -3876,6 +3932,10 @@ async function buildPlug(
   if (entry?.isEnhanced !== undefined) plug.isEnhanced = entry.isEnhanced;
   if (options.isDefault !== undefined) plug.isDefault = options.isDefault;
   if (options.currentlyCanRoll !== undefined) plug.currentlyCanRoll = options.currentlyCanRoll;
+  const category = asString(asRecord(definition?.plug)?.plugCategoryIdentifier);
+  if (category) plug.category = category;
+  const stats = (await readInvestmentStats(definition)).filter(({ name }) => name);
+  if (stats.length > 0) plug.stats = stats;
   return plug;
 }
 
@@ -4160,11 +4220,37 @@ function groupReference(
   group.paths.push(...paths);
 }
 
-function loadFullItemReferenceIndex(locale: string, version: string): Promise<FullItemReferenceIndex | undefined> {
+/** The saved index of the full items, or a new one if it is missing or from an older app version. */
+function loadFullItemReferenceIndex(
+  locale: string,
+  version: string,
+  itemCount: number,
+): Promise<ReferenceIndex | undefined> {
   const key = fullInventoryKey(locale, version);
   if (fullItemReferenceIndex?.key === key) return fullItemReferenceIndex.promise;
-  const promise = getFullItemReferenceIndex(locale, version);
-  fullItemReferenceIndex = { key, promise };
+  const generation = manifestGeneration;
+  const promise = (async () => {
+    const saved = await getFullItemReferenceIndex(locale, version);
+    if (saved) return saved;
+    const references = createReferencePostings();
+    let scanned = 0;
+    const complete = await iterateFullItems(locale, version, (hash, rawJson) => {
+      scanned += 1;
+      references.add(hash, parseFullItemJson(rawJson));
+    });
+    if (!complete || scanned !== itemCount || generation !== manifestGeneration) return undefined;
+    const index = references.pack();
+    void putFullItemReferenceIndex(locale, version, index);
+    return index;
+  })();
+  const current = { key, promise };
+  fullItemReferenceIndex = current;
+  const forget = (): void => {
+    if (fullItemReferenceIndex === current) fullItemReferenceIndex = undefined;
+  };
+  void promise.then((index) => {
+    if (!index) forget();
+  }, forget);
   return promise;
 }
 
@@ -4235,9 +4321,10 @@ async function getReverseReferences(
   };
 
   const scanFullItemBuckets = async (): Promise<void> => {
-    const index = fullCount === undefined ? undefined : await loadFullItemReferenceIndex(locale, signature);
-    const candidates = findFullItemReferenceCandidates(index, target) ?? [];
-    const useRangeScan = candidates.length > Math.max(
+    const index =
+      fullCount === undefined ? undefined : await loadFullItemReferenceIndex(locale, signature, fullCount);
+    const candidates = new Set(findReferences(index, target).flatMap(({ sources }) => [...sources]));
+    const useRangeScan = candidates.size > Math.max(
       MIN_REVERSE_REFERENCE_POINT_READ_LIMIT,
       (fullCount ?? 0) / 2,
     );
@@ -4255,7 +4342,7 @@ async function getReverseReferences(
     };
 
     let complete = Boolean(index);
-    if (index && candidates.length > 0 && !useRangeScan) {
+    if (index && candidates.size > 0 && !useRangeScan) {
       // Match the lexicographic scan order of the existing IndexedDB keys.
       const ordered = Array.from(candidates, String).sort().map(Number);
       complete = await iterateFullItemHashes(locale, signature, ordered, scanCandidate);
@@ -4265,15 +4352,10 @@ async function getReverseReferences(
       for (const [key, reference] of groups) {
         if (reference.sourceTable === INVENTORY_ITEM_TABLE) groups.delete(key);
       }
-      const candidateSet = index && complete ? new Set(candidates) : undefined;
-      const hydrateIndex: FullItemReferencePostings | undefined =
-        fullCount !== undefined && !index ? new Map() : undefined;
+      const candidateSet = index && complete ? candidates : undefined;
       let scannedCount = 0;
       complete = await iterateFullItems(locale, signature, (sourceHash, rawJson) => {
         scannedCount += 1;
-        if (hydrateIndex) {
-          addFullItemReferenceCandidates(hydrateIndex, sourceHash, parseFullItemJson(rawJson));
-        }
         if (candidateSet ? candidateSet.has(sourceHash) : (
           rawJson.includes(unsignedNeedle) ||
           (unsignedNeedle !== signedNeedle && rawJson.includes(signedNeedle)) ||
@@ -4283,11 +4365,6 @@ async function getReverseReferences(
         }
       });
       complete &&= scannedCount === fullCount;
-      if (complete && hydrateIndex && generation === manifestGeneration) {
-        const index = packFullItemReferenceIndex(hydrateIndex);
-        fullItemReferenceIndex = { key: fullInventoryKey(locale, signature), promise: Promise.resolve(index) };
-        void putFullItemReferenceIndex(locale, signature, index);
-      }
     }
     if (complete) scannedTables.push(INVENTORY_ITEM_TABLE);
     else unloadedPriorityTables.push(INVENTORY_ITEM_TABLE);
@@ -4343,28 +4420,389 @@ async function getReverseReferences(
 }
 
 // ---------------------------------------------------------------------------
-// Clarity community descriptions
+// Overview context and usage
 // ---------------------------------------------------------------------------
 
-function extractClarityLines(entry: Record<string, unknown>): string[] {
-  const lines: string[] = [];
-  const descriptions = entry.descriptions;
-  if (!Array.isArray(descriptions)) return lines;
-  for (const description of descriptions) {
-    const record = asRecord(description);
-    if (!record) continue;
-    const title = asString(record.title);
-    const body = asString(record.simpleDescription) ?? asString(record.description);
-    if (title) lines.push(title);
-    if (body) {
-      for (const line of body.split('\n')) {
-        const trimmed = line.trim();
-        if (trimmed) lines.push(trimmed);
+const PLUG_SET_TABLE = 'DestinyPlugSetDefinition';
+const PRESENTATION_NODE_TABLE = 'DestinyPresentationNodeDefinition';
+const OVERVIEW_NOTE_LIMIT = 800;
+/** Items are point reads from IndexedDB, so they get a much lower limit. */
+const OVERVIEW_ITEM_NOTE_LIMIT = 96;
+const OVERVIEW_NOTE_LENGTH = 600;
+const OVERVIEW_TRAIL_LIMIT = 4;
+/** Shared parents multiply; this keeps the walk short. */
+const OVERVIEW_TRAIL_SEARCH_LIMIT = 40;
+/** Root of the badges in Collections. */
+const BADGES_NODE_HASH = 498_211_331;
+const OVERVIEW_TRAIL_DEPTH = 10;
+/** Hashes below this could be any number, so only a field for their table counts. */
+const MIN_DISTINCT_HASH = 65_536;
+/** FNV-1 offset basis: what Bungie writes when a hash field has no target. */
+const EMPTY_STRING_HASH = 2_166_136_261;
+/** The index leaves `displayProperties` out, apart from this one hash. */
+const ICON_HASH_FIELD = 'displayProperties.iconHash';
+const USAGE_ENTRY_LIMIT = 500;
+const FOUND_ON_ENTRY_LIMIT = 2_000;
+const USAGE_PERK_SEED_LIMIT = 80;
+const USAGE_TIME_SLICE_MS = 12;
+
+async function getOverviewContext(tableInput: string, hashInput: number): Promise<OverviewContext> {
+  const table = canonicalTableName(tableInput);
+  const data = await readDefinitionData(table, toUnsignedHash(hashInput));
+  if (!data) return { notes: {}, trails: [] };
+
+  // Socket plugs already carry their text, and render data links to nothing readable.
+  const { sockets: _sockets, translationBlock: _translationBlock, ...linked } = data;
+  const byTable = new Map<string, number[]>();
+  for (const [key, summary] of Object.entries(collectResolvedRefs(linked))) {
+    if (!key.includes(':')) continue;
+    const hashes = byTable.get(summary.table);
+    if (hashes) hashes.push(summary.hash);
+    else byTable.set(summary.table, [summary.hash]);
+  }
+
+  const notes: Record<string, OverviewRefNote> = {};
+  let remaining = OVERVIEW_NOTE_LIMIT;
+  for (const [refTable, hashes] of byTable) {
+    const isItem = refTable === INVENTORY_ITEM_TABLE;
+    if (isItem && hashes.length > OVERVIEW_ITEM_NOTE_LIMIT) continue;
+    if (remaining <= 0) break;
+    const read = await openDefinitions(refTable);
+    for (const hash of hashes) {
+      if (remaining <= 0) break;
+      const definition = await read(hash);
+      if (!definition) continue;
+      const note: OverviewRefNote = {};
+      const description = (
+        asString(asRecord(definition.displayProperties)?.description) ||
+        asString(definition.sourceString) ||
+        ''
+      ).trim();
+      if (description) {
+        note.description =
+          description.length > OVERVIEW_NOTE_LENGTH && refTable !== 'DestinyLoreDefinition'
+            ? `${description.slice(0, OVERVIEW_NOTE_LENGTH).replace(/\s+\S{0,30}$/, '')}…`
+            : description;
       }
+      if (refTable === 'DestinyObjectiveDefinition') {
+        const goal = asNumber(definition.completionValue);
+        if (goal !== undefined) note.goal = goal;
+        const goalStyle = asNumber(definition.inProgressValueStyle) || asNumber(definition.valueStyle);
+        if (goalStyle) note.goalStyle = goalStyle;
+      }
+      if (
+        refTable === 'DestinyActivityModifierDefinition' &&
+        definition.displayInActivitySelection === false
+      ) {
+        note.isHidden = true;
+      }
+      if (Object.keys(note).length === 0) continue;
+      notes[`${refTable}:${hash}`] = note;
+      remaining -= 1;
     }
   }
-  return lines;
+
+  let parents = asNumberArray(data.parentNodeHashes);
+  const collectibleHash = asUnsigned(data.collectibleHash);
+  if (parents.length === 0 && collectibleHash) {
+    const collectible = await readDefinitionData('DestinyCollectibleDefinition', collectibleHash);
+    parents = asNumberArray(collectible?.parentNodeHashes);
+  }
+  const context: OverviewContext = { notes, trails: await buildPresentationTrails(parents) };
+  const setBonuses = await readSetBonuses(data);
+  if (setBonuses.length > 0) context.setBonuses = setBonuses;
+  return context;
 }
+
+/** Armor only links to its set, which in turn links to the perks. */
+async function readSetBonuses(item: Record<string, unknown>): Promise<OverviewSetBonus[]> {
+  const setHash = asUnsigned(asRecord(item.equippingBlock)?.equipableItemSetHash);
+  const set = setHash ? await readDefinitionData('DestinyEquipableItemSetDefinition', setHash) : undefined;
+  const bonuses: OverviewSetBonus[] = [];
+  for (const raw of Array.isArray(set?.setPerks) ? set.setPerks : []) {
+    const entry = asRecord(raw);
+    const hash = asUnsigned(entry?.sandboxPerkHash);
+    const pieces = asNumber(entry?.requiredSetCount);
+    if (!hash || !pieces) continue;
+    const indexed = getIndexedEntry('DestinySandboxPerkDefinition', hash);
+    const perk = await readDefinitionData('DestinySandboxPerkDefinition', hash);
+    if (!indexed || !perk) continue;
+    bonuses.push({
+      perk: toSummary(indexed),
+      pieces,
+      description: asString(asRecord(perk.displayProperties)?.description)?.trim() ?? '',
+    });
+  }
+  return bonuses;
+}
+
+/**
+ * Walk every parent chain up to its root, e.g. Items > Weapons > Kinetic. Badges
+ * go last: they repeat, per class, what the other places already say.
+ */
+async function buildPresentationTrails(parents: number[]): Promise<ResolvedHashSummary[][]> {
+  if (parents.length === 0) return [];
+  const nodes = await getRawTableFromCache(PRESENTATION_NODE_TABLE);
+  if (!nodes) return [];
+  // Bungie lists some parents twice.
+  const trails = new Map<string, ResolvedHashSummary[]>();
+  const visit = (hash: number, below: ResolvedHashSummary[]): void => {
+    if (trails.size >= OVERVIEW_TRAIL_SEARCH_LIMIT) return;
+    const entry = getIndexedEntry(PRESENTATION_NODE_TABLE, hash);
+    const isLoop = below.some((node) => node.hash === hash);
+    const trail = entry && !isLoop ? [toSummary(entry), ...below] : below;
+    const above =
+      entry && !isLoop && trail.length < OVERVIEW_TRAIL_DEPTH
+        ? asNumberArray(nodes[String(hash)]?.parentNodeHashes)
+        : [];
+    if (above.length === 0) {
+      if (trail.length > 0) trails.set(trail.map((node) => node.hash).join('>'), trail);
+      return;
+    }
+    for (const parent of above) visit(parent, trail);
+  };
+  for (const parent of parents) visit(parent, []);
+  const isBadge = ([root]: ResolvedHashSummary[]): number => Number(root?.hash === BADGES_NODE_HASH);
+  return [...trails.values()]
+    .sort((a, b) => isBadge(a) - isBadge(b))
+    .slice(0, OVERVIEW_TRAIL_LIMIT);
+}
+
+/** Building an index reads the whole table once, so each table keeps its own. */
+function getTableReferenceIndex(table: string): Promise<ReferenceIndex | undefined> {
+  const existing = tableReferenceIndexes.get(table);
+  if (existing) return existing;
+  const generation = manifestGeneration;
+  const request = (async () => {
+    const data = await getRawTableFromCache(table);
+    if (!data || generation !== manifestGeneration) return undefined;
+    const references = createReferencePostings({ linksOnly: true });
+    let sliceStart = performance.now();
+    for (const key in data) {
+      // The largest tables take long enough to hold up a search.
+      if (performance.now() - sliceStart > USAGE_TIME_SLICE_MS) {
+        await yieldWorker();
+        if (generation !== manifestGeneration) return undefined;
+        sliceStart = performance.now();
+      }
+      const source = toUnsignedHash(Number(key));
+      const definition = data[key]!;
+      references.add(source, definition);
+      const iconHash = asUnsigned(asRecord(definition.displayProperties)?.iconHash);
+      if (iconHash) references.addField(source, ICON_HASH_FIELD, iconHash);
+    }
+    return references.pack();
+  })();
+  tableReferenceIndexes.set(table, request);
+  const forget = (): void => {
+    if (tableReferenceIndexes.get(table) === request) tableReferenceIndexes.delete(table);
+  };
+  void request.then((index) => {
+    if (!index) forget();
+  }, forget);
+  return request;
+}
+
+/** Definitions that use another one, with the fields that hold the link. */
+type Users = Map<number, FieldPath[]>;
+
+function toUsageGroup(key: string, table: string, users: Users, limit: number): DefinitionUsageGroup {
+  const totals = new Map<FieldPath, number>();
+  for (const field of [...users.values()].flat()) totals.set(field, (totals.get(field) ?? 0) + 1);
+  const ranked = [...totals]
+    .map(([path, total]) => ({ path, total }))
+    .sort((a, b) => b.total - a.total);
+  const all: DefinitionUsageEntry[] = [];
+  for (const [hash, fields] of users) {
+    const entry = getIndexedEntry(table, hash);
+    const field = ranked.find(({ path }) => fields.includes(path))?.path;
+    all.push({
+      ...(entry ? toSummary(entry) : { table, hash, name: '', subtitle: getFriendlyTableName(table) }),
+      ...(field ? { field } : {}),
+    });
+  }
+  all.sort(
+    (a, b) =>
+      Number(!a.name) - Number(!b.name) || a.name.localeCompare(b.name) || a.hash - b.hash,
+  );
+  return {
+    key,
+    total: all.length,
+    fields: ranked,
+    entries: all.slice(0, limit),
+  };
+}
+
+/** Holds an asset outside the manifest, which reuses the hash of an item. */
+const ART_FIELD = 'artArrangementHash';
+
+/**
+ * Whether a field that holds `target` means the inspected definition. Two tables
+ * can hold different definitions under one hash, and a small hash can be
+ * anything, so the name of the field has to settle it.
+ */
+function describeFieldTarget(
+  field: FieldPath,
+  table: string,
+  target: number,
+): 'inspected' | 'other' | 'unknown' {
+  const names = field.replace(/\[\]|\{\}/g, '').split('.');
+  const name = names.at(-1) ?? '';
+  if (name === ART_FIELD || isTablelessField(name)) return 'other';
+  const tables = getTargetTablesForField(name, names.at(-2));
+  if (tables.includes(table)) return 'inspected';
+  if (target < MIN_DISTINCT_HASH) return 'other';
+  if (tables.length === 0) return 'unknown';
+  return tables.some((other) => getIndexedEntry(other, target)) ? 'other' : 'inspected';
+}
+
+function findUsers(
+  index: ReferenceIndex | undefined,
+  source: string,
+  table: string,
+  target: number,
+): Users {
+  const users: Users = new Map();
+  for (const { field, sources } of findReferences(index, target)) {
+    const meaning = describeFieldTarget(field, table, target);
+    if (meaning === 'other') continue;
+    for (const hash of sources) {
+      // An unknown field that repeats the hash of its own entry means that entry.
+      if (hash === target && (source === table || meaning === 'unknown')) continue;
+      const fields = users.get(hash);
+      if (fields) fields.push(field);
+      else users.set(hash, [field]);
+    }
+  }
+  return users;
+}
+
+async function getDefinitionUsage(tableInput: string, hashInput: number): Promise<DefinitionUsage> {
+  const table = canonicalTableName(tableInput);
+  const target = toUnsignedHash(hashInput);
+  const generation = manifestGeneration;
+  const direct: DefinitionUsageGroup[] = [];
+  if (target === EMPTY_STRING_HASH) return { direct, foundOn: [], itemsIncluded: true };
+
+  let sliceStart = performance.now();
+  for (const [source, status] of [...tableStatuses]) {
+    if (!status.loaded || source === ARTIFACT_PERKS_TABLE) continue;
+    if (canonicalTableName(source) === INVENTORY_ITEM_TABLE) continue;
+    const users = findUsers(await getTableReferenceIndex(source), source, table, target);
+    if (generation !== manifestGeneration) throw new DOMException('Manifest changed', 'AbortError');
+    if (performance.now() - sliceStart > USAGE_TIME_SLICE_MS) {
+      await yieldWorker();
+      sliceStart = performance.now();
+    }
+    if (users.size > 0) direct.push(toUsageGroup(source, source, users, USAGE_ENTRY_LIMIT));
+  }
+
+  const itemCount = await getFullItemCompletion(state.locale, state.versionSignature);
+  const itemIndex =
+    itemCount === undefined
+      ? undefined
+      : await loadFullItemReferenceIndex(state.locale, state.versionSignature, itemCount);
+  const items = findUsers(itemIndex, INVENTORY_ITEM_TABLE, table, target);
+  let itemsIncluded = itemIndex !== undefined;
+  if (table === 'DestinyIconDefinition') {
+    const lite = await getRawTableFromCache(INVENTORY_ITEM_LITE_TABLE);
+    for (const key in lite) {
+      const iconHash = asUnsigned(asRecord(lite[key]!.displayProperties)?.iconHash);
+      if (iconHash === target) items.set(toUnsignedHash(Number(key)), [ICON_HASH_FIELD]);
+    }
+  } else if (table === CATEGORY_TABLE && !itemIndex) {
+    // The search index knows the categories before the full items arrive.
+    for (const entry of entriesByTableAndHash.get(INVENTORY_ITEM_TABLE)?.values() ?? []) {
+      if (entry.itemCategoryHashes?.includes(target)) items.set(entry.hash, ['itemCategoryHashes[]']);
+    }
+    itemsIncluded = true;
+  }
+
+  const carriers = await findSocketCarriers(table, target, items, itemIndex);
+  for (const hash of carriers) items.delete(hash);
+  if (items.size > 0) {
+    direct.push(toUsageGroup(INVENTORY_ITEM_TABLE, INVENTORY_ITEM_TABLE, items, USAGE_ENTRY_LIMIT));
+  }
+  const foundOn = groupCarriers(carriers);
+  for (const group of foundOn) await attachKinds(group);
+  if (generation !== manifestGeneration) throw new DOMException('Manifest changed', 'AbortError');
+  return { direct, foundOn, itemsIncluded };
+}
+
+/** Items whose sockets can hold this plug, or a plug that grants this perk. */
+async function findSocketCarriers(
+  table: string,
+  target: number,
+  users: Users,
+  itemIndex: ReferenceIndex | undefined,
+): Promise<Set<number>> {
+  const carriers = new Set<number>();
+  if (!itemIndex) return carriers;
+
+  const seeds: number[] = [];
+  const isPlug = async (hash: number): Promise<boolean> =>
+    asRecord((await readDefinitionData(INVENTORY_ITEM_TABLE, hash))?.plug) !== undefined;
+  if (table === INVENTORY_ITEM_TABLE) {
+    if (await isPlug(target)) seeds.push(target);
+  } else if (table === 'DestinySandboxPerkDefinition') {
+    for (const hash of [...users.keys()].slice(0, USAGE_PERK_SEED_LIMIT)) {
+      if (await isPlug(hash)) seeds.push(hash);
+    }
+  }
+  if (seeds.length === 0) return carriers;
+
+  const plugSetIndex = await getTableReferenceIndex(PLUG_SET_TABLE);
+  for (const seed of seeds) {
+    for (const plugSet of findReferences(plugSetIndex, seed).flatMap(({ sources }) => [...sources])) {
+      for (const { field, sources } of findReferences(itemIndex, plugSet)) {
+        if (/PlugSetHash$/.test(field)) sources.forEach((item) => carriers.add(item));
+      }
+    }
+    for (const { field, sources } of findReferences(itemIndex, seed)) {
+      if (field.startsWith('sockets.')) sources.forEach((item) => carriers.add(item));
+    }
+  }
+  carriers.delete(target);
+  for (const seed of seeds) carriers.delete(seed);
+  return carriers;
+}
+
+/**
+ * Name the kind of every item. The index only knows it together with the rarity
+ * ("Legendary Hunter Cloak"), so one item per such text is looked up. Types and
+ * subtypes are too coarse: cloaks, marks, and bonds share one.
+ */
+async function attachKinds(group: DefinitionUsageGroup): Promise<void> {
+  const kinds = new Map<string, string>();
+  for (const entry of group.entries) {
+    let kind = kinds.get(entry.subtitle);
+    if (kind === undefined) {
+      const definition = await readDefinitionData(INVENTORY_ITEM_TABLE, entry.hash);
+      kind = asString(definition?.itemTypeDisplayName)?.trim() ?? '';
+      kinds.set(entry.subtitle, kind);
+    }
+    if (kind) entry.kind = kind;
+  }
+}
+
+function groupCarriers(carriers: ReadonlySet<number>): DefinitionUsageGroup[] {
+  const buckets: Record<'weapons' | 'armor' | 'gear', Users> = {
+    weapons: new Map(),
+    armor: new Map(),
+    gear: new Map(),
+  };
+  for (const hash of carriers) {
+    const itemType = getIndexedEntry(INVENTORY_ITEM_TABLE, hash)?.itemType;
+    buckets[itemType === 3 ? 'weapons' : itemType === 2 ? 'armor' : 'gear'].set(hash, []);
+  }
+  return Object.entries(buckets)
+    .filter(([, users]) => users.size > 0)
+    .map(([key, users]) => toUsageGroup(key, INVENTORY_ITEM_TABLE, users, FOUND_ON_ENTRY_LIMIT));
+}
+
+// ---------------------------------------------------------------------------
+// Clarity community descriptions
+// ---------------------------------------------------------------------------
 
 async function loadClarityMap(): Promise<Map<number, ClarityDescriptionEntry>> {
   if (!clarityPromise) {
@@ -4372,22 +4810,7 @@ async function loadClarityMap(): Promise<Map<number, ClarityDescriptionEntry>> {
       try {
         const res = await fetch(CLARITY_URL);
         if (!res.ok) return new Map<number, ClarityDescriptionEntry>();
-        const json = (await res.json()) as Record<string, unknown>;
-        const map = new Map<number, ClarityDescriptionEntry>();
-        for (const [key, value] of Object.entries(json)) {
-          const record = asRecord(value);
-          if (!record) continue;
-          const hash = toUnsignedHash(Number(key));
-          map.set(hash, {
-            hash,
-            name: asString(record.name),
-            type: asString(record.type),
-            lastUpload: asNumber(record.lastUpload),
-            uploadedBy: asString(record.uploadedBy),
-            lines: extractClarityLines(record),
-          });
-        }
-        return map;
+        return parseClarityDatabase(await res.json());
       } catch {
         return new Map<number, ClarityDescriptionEntry>();
       }
@@ -4402,6 +4825,24 @@ async function getClarityDescription(
   const hash = toUnsignedHash(hashInput);
   const map = await loadClarityMap();
   return map.get(hash);
+}
+
+/** Clarity notes for many plugs at once, keyed by hash. */
+async function getClarityDescriptions(
+  hashes: readonly number[],
+  itemHash?: number,
+): Promise<Record<number, ClarityDescriptionEntry>> {
+  const map = await loadClarityMap();
+  const out: Record<number, ClarityDescriptionEntry> = {};
+  for (const input of hashes) {
+    const hash = toUnsignedHash(input);
+    const entry = map.get(hash);
+    if (entry) out[hash] = entry;
+  }
+  if (itemHash !== undefined) {
+    for (const entry of map.values()) if (entry.itemHash === itemHash) out[entry.hash] = entry;
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -4551,8 +4992,14 @@ async function dispatch(message: WorkerRequest): Promise<unknown> {
       return getVariants(message.table, message.hash);
     case 'getReverseReferences':
       return getReverseReferences(message.targetHash, message.targetTable, message.tablesToScan);
+    case 'getOverviewContext':
+      return getOverviewContext(message.table, message.hash);
+    case 'getDefinitionUsage':
+      return getDefinitionUsage(message.table, message.hash);
     case 'getClarityDescription':
       return getClarityDescription(message.hash);
+    case 'getClarityDescriptions':
+      return getClarityDescriptions(message.hashes, message.itemHash);
     case 'checkForUpdates':
       return checkForUpdates();
     case 'clearCache':

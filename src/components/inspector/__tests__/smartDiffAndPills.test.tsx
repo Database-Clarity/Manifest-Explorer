@@ -231,6 +231,30 @@ describe('smart JSON diff and context pills', () => {
     expect(pill?.textContent).not.toContain('Unnamed');
   });
 
+  it('names enum values by the table that they come from', () => {
+    const host = mount(
+      tree({ scope: 1 }, undefined, { table: 'DestinyInventoryBucketDefinition', initialFilter: 'account' }),
+    );
+    expect(host.textContent).toContain('BucketScope.Account');
+  });
+
+  it('does not take the position of a list entry for the hash of an item category', () => {
+    const host = mount(
+      tree(
+        { sockets: { socketEntries: [{ plugSources: 1 }, { plugSources: 2 }] } },
+        undefined,
+        {
+          resolvedRefs: {
+            '1': { table: 'DestinyItemCategoryDefinition', hash: 1, name: 'Weapon', subtitle: '' },
+          },
+          initialFilter: 'plugSources',
+        },
+      ),
+    );
+    expect(host.textContent).toContain('plugSources');
+    expect(host.textContent).not.toContain('Weapon');
+  });
+
   it('has parent-context targets for common generic hash reference objects', () => {
     expect(getTargetTablesForField('hash', 'plug')).toEqual([
       'DestinyInventoryItemDefinition',

@@ -150,3 +150,32 @@ describe('archived version selection (v parameter)', () => {
     expect(useExplorerStore.getState().selectedVersionIndex).toBe(200);
   });
 });
+
+describe('navigation target tab', () => {
+  it('starts navigateInTab and openInNewTab on the requested tab and defaults to pretty', () => {
+    useExplorerStore.getState().navigateInTab(
+      { table: 'DestinyInventoryItemDefinition', hash: 1 },
+      undefined,
+      'overview',
+    );
+    expect(useExplorerStore.getState().activeTab).toBe('overview');
+    expect(useExplorerStore.getState().history.at(-1)?.activeTab).toBe('overview');
+
+    useExplorerStore.getState().navigateInTab({ table: 'DestinyInventoryItemDefinition', hash: 2 });
+    expect(useExplorerStore.getState().activeTab).toBe('pretty');
+    expect(useExplorerStore.getState().history.at(-1)?.activeTab).toBe('pretty');
+
+    useExplorerStore.getState().openInNewTab(
+      { table: 'DestinyInventoryItemDefinition', hash: 3 },
+      true,
+      undefined,
+      'references',
+    );
+    expect(useExplorerStore.getState().activeTab).toBe('references');
+    expect(useExplorerStore.getState().sessions.at(-1)?.history[0]?.activeTab).toBe('references');
+
+    useExplorerStore.getState().openInNewTab({ table: 'DestinyInventoryItemDefinition', hash: 4 });
+    expect(useExplorerStore.getState().activeTab).toBe('pretty');
+    expect(useExplorerStore.getState().sessions.at(-1)?.history[0]?.activeTab).toBe('pretty');
+  });
+});

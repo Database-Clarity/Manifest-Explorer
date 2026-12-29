@@ -449,6 +449,7 @@ export const DiffTab = memo(function DiffTab({
           ) : (
             <JsonTree
               key={`${baseKey}:${targetKey}`}
+              table={targetDetail.table}
               data={targetDetail.data}
               diffBefore={baseDetail.data}
               resolvedRefs={mergedResolvedRefs}

@@ -72,6 +72,16 @@ export function extractAllHashesFromQuery(input: string): number[] {
 }
 
 /**
+ * Vendor, plug, and milestone reward categories have hashes but no table. A few
+ * of those hashes also belong to an unrelated definition, which is no link.
+ */
+const TABLELESS_FIELDS: ReadonlySet<string> = new Set(['categoryHash', 'plugCategoryHash']);
+
+export function isTablelessField(fieldName: string): boolean {
+  return TABLELESS_FIELDS.has(fieldName);
+}
+
+/**
  * Manifest field name -> Bungie tables that field hashes point at. Fields that
  * can refer to both a perk definition and the plug item get both targets.
  */
@@ -94,7 +104,6 @@ export const FIELD_TO_TARGET_TABLE: Record<string, string[]> = {
   itemCategoryHashes: ['DestinyItemCategoryDefinition'],
   parentCategoryHashes: ['DestinyItemCategoryDefinition'],
   groupedCategoryHashes: ['DestinyItemCategoryDefinition'],
-  categoryHash: ['DestinyItemCategoryDefinition'],
 
   statHash: ['DestinyStatDefinition'],
   statTypeHash: ['DestinyStatDefinition'],
@@ -187,6 +196,127 @@ export const FIELD_TO_TARGET_TABLE: Record<string, string[]> = {
   talentGridHash: ['DestinyTalentGridDefinition'],
   locationHash: ['DestinyLocationDefinition'],
   locationHashes: ['DestinyLocationDefinition'],
+  relatedLocationHashes: ['DestinyLocationDefinition'],
+
+  // Role-specific spellings. Each one was checked against the live manifest:
+  // the values resolve in the listed table.
+  displayItemHash: ['DestinyInventoryItemDefinition'],
+  outputItemHash: ['DestinyInventoryItemDefinition'],
+  recipeItemHash: ['DestinyInventoryItemDefinition'],
+  craftableItemHash: ['DestinyInventoryItemDefinition'],
+  questItemHash: ['DestinyInventoryItemDefinition'],
+  currencyItemHash: ['DestinyInventoryItemDefinition'],
+  ticketCurrencyItemHash: ['DestinyInventoryItemDefinition'],
+  eventCardCurrencyList: ['DestinyInventoryItemDefinition'],
+  reinitializationPossiblePlugHashes: ['DestinyInventoryItemDefinition'],
+
+  primaryBaseStatHash: ['DestinyStatDefinition'],
+  classHash: ['DestinyClassDefinition'],
+  raceHash: ['DestinyRaceDefinition'],
+  genderHash: ['DestinyGenderDefinition'],
+  artifactHash: ['DestinyArtifactDefinition'],
+  weaponPatternHash: ['DestinySandboxPatternDefinition'],
+  channelHash: ['DestinyArtDyeChannelDefinition'],
+  dyeHash: ['DestinyArtDyeReferenceDefinition'],
+
+  requiredSocketTypeHashes: ['DestinySocketTypeDefinition'],
+  loadoutPreviewFilterOutSocketTypeHashes: ['DestinySocketTypeDefinition'],
+  loadoutPreviewFilterOutSocketCategoryHashes: ['DestinySocketCategoryDefinition'],
+  armorArchetypePlugSetHash: ['DestinyPlugSetDefinition'],
+  acceptedInventoryBucketHash: ['DestinyInventoryBucketDefinition'],
+  destinationInventoryBucketHash: ['DestinyInventoryBucketDefinition'],
+  restrictedEquipmentSlotHashes: ['DestinyEquipmentSlotDefinition'],
+  restrictedItemFilterHash: ['DestinyItemFilterDefinition'],
+
+  materialRequirementHashes: ['DestinyMaterialRequirementSetDefinition'],
+  acquireMaterialRequirementHash: ['DestinyMaterialRequirementSetDefinition'],
+  insertionMaterialRequirementHash: ['DestinyMaterialRequirementSetDefinition'],
+  enabledMaterialRequirementHash: ['DestinyMaterialRequirementSetDefinition'],
+
+  trackingObjectiveHash: ['DestinyObjectiveDefinition'],
+  intervalObjectiveHash: ['DestinyObjectiveDefinition'],
+  challengeObjectiveHash: ['DestinyObjectiveDefinition'],
+  completionRecordHash: ['DestinyRecordDefinition'],
+  gildingTrackingRecordHash: ['DestinyRecordDefinition'],
+
+  previewVendorHash: ['DestinyVendorDefinition'],
+  ticketVendorHash: ['DestinyVendorDefinition'],
+  rewardVendorHash: ['DestinyVendorDefinition'],
+
+  progressionLevelRequirementHash: ['DestinyProgressionLevelRequirementDefinition'],
+  progressionMappingHash: ['DestinyProgressionMappingDefinition'],
+  rewardProgressionHash: ['DestinyProgressionDefinition'],
+  rewardProgressionHashList: ['DestinyProgressionDefinition'],
+  prestigeProgressionHash: ['DestinyProgressionDefinition'],
+  seasonPassProgressionHash: ['DestinyProgressionDefinition'],
+
+  availableMetricCategoryNodeHashes: ['DestinyPresentationNodeDefinition'],
+  triumphsPresentationNodeHash: ['DestinyPresentationNodeDefinition'],
+  weeklyChallengesPresentationNodeHash: ['DestinyPresentationNodeDefinition'],
+  rootNodeHash: ['DestinyPresentationNodeDefinition'],
+  allPathfinderRootNodeHashes: ['DestinyPresentationNodeDefinition'],
+  collectionsRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  collectionBadgesRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  activeTriumphsRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  activeSealsRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  legacyTriumphsRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  legacySealsRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  medalsRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  exoticCatalystsRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  loreRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  metricsRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  craftingRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  guardianRanksRootNodeHash: ['DestinyPresentationNodeDefinition'],
+  seasonalHubEventCardHash: ['DestinyEventCardDefinition'],
+
+  traits: ['DestinyTraitDefinition'],
+  requiredTraitHash: ['DestinyTraitDefinition'],
+  optionalRequiredTrait: ['DestinyTraitDefinition'],
+  currentReleaseTraitHash: ['DestinyTraitDefinition'],
+
+  parentHashes: ['DestinyActivityModeDefinition'],
+  defaultFreeroamActivityHash: ['DestinyActivityDefinition'],
+  relatedActivityHashes: ['DestinyActivityDefinition'],
+  allFireteamFinderActivityHashes: ['DestinyActivityDefinition'],
+  difficultyTierCollectionHash: ['DestinyActivityDifficultyTierCollectionDefinition'],
+  selectableSkullCollectionHash: ['DestinyActivitySelectableSkullCollectionDefinition'],
+  selectableSkullCollectionHashes: ['DestinyActivitySelectableSkullCollectionDefinition'],
+  skullSubcategoryHash: ['DestinyActivitySkullSubcategoryDefinition'],
+  skullSubcategoryHashes: ['DestinyActivitySkullSubcategoryDefinition'],
+  fixedSkullSubcategoryHashes: ['DestinyActivitySkullSubcategoryDefinition'],
+  parentSkullCategoryHash: ['DestinyActivitySkullCategoryDefinition'],
+  skullExclusionGroupHash: ['DestinyActivitySelectableSkullExclusionGroupDefinition'],
+  loadoutRestrictionHash: ['DestinyActivityLoadoutRestrictionDefinition'],
+  activityInteractableHash: ['DestinyActivityInteractableDefinition'],
+
+  parentHash: ['DestinyFireteamFinderActivityGraphDefinition'],
+  children: ['DestinyFireteamFinderActivityGraphDefinition'],
+  selfAndAllDescendantHashes: ['DestinyFireteamFinderActivityGraphDefinition'],
+  activityGraphHashes: [
+    'DestinyFireteamFinderActivityGraphDefinition',
+    'DestinyActivityGraphDefinition',
+  ],
+  fireteamFinderActivityGraphRootCategoryHashes: ['DestinyFireteamFinderActivityGraphDefinition'],
+  vanguardAlertsFireteamFinderActivityGraphRootNodeHash: [
+    'DestinyFireteamFinderActivityGraphDefinition',
+  ],
+  specificActivitySetHash: ['DestinyFireteamFinderActivitySetDefinition'],
+  relatedActivitySetHashes: ['DestinyFireteamFinderActivitySetDefinition'],
+  labelHashes: ['DestinyFireteamFinderLabelDefinition'],
+  optionHashes: ['DestinyFireteamFinderOptionDefinition'],
+  groupHash: [
+    'DestinyFireteamFinderLabelGroupDefinition',
+    'DestinyFireteamFinderOptionGroupDefinition',
+  ],
+
+  guardianRankHashes: ['DestinyGuardianRankDefinition'],
+  loadoutNameHashes: ['DestinyLoadoutNameDefinition'],
+  loadoutColorHashes: ['DestinyLoadoutColorDefinition'],
+  loadoutIconHashes: ['DestinyLoadoutIconDefinition'],
+  parentCommendationNodeHash: ['DestinySocialCommendationNodeDefinition'],
+  childCommendationNodeHashes: ['DestinySocialCommendationNodeDefinition'],
+  childCommendationHashes: ['DestinySocialCommendationDefinition'],
+  customizationCategoryHash: ['DestinyCharacterCustomizationCategoryDefinition'],
 };
 
 function normalizeFieldName(value: string): string {
@@ -200,6 +330,7 @@ const NORMALIZED_FIELD_LOOKUP: ReadonlyMap<string, string[]> = new Map(
 /** Contextual hints for a generic "hash" property nested inside a reference object. */
 const PARENT_CONTEXT_TABLE: ReadonlyArray<readonly [string, string]> = [
   ['questline', 'DestinyInventoryItemDefinition'],
+  ['skull', 'DestinyActivityModifierDefinition'],
   ['collectible', 'DestinyCollectibleDefinition'],
   ['lore', 'DestinyLoreDefinition'],
   ['objective', 'DestinyObjectiveDefinition'],

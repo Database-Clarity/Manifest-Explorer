@@ -580,7 +580,13 @@ export function extractTableEntrySummary(
   const nameLower = normalizeText(name);
   const subtitleLower = normalizeText(subtitle);
 
-  const icon = firstString(displayProperties?.icon, raw.icon);
+  // Loadout icons and colors are nothing but a picture.
+  const icon = firstString(
+    displayProperties?.icon,
+    raw.icon,
+    raw.iconImagePath,
+    raw.colorImagePath,
+  );
   const iconWatermark = firstString(
     displayProperties?.iconWatermark,
     raw.iconWatermark,

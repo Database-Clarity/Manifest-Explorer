@@ -1165,6 +1165,7 @@ export const EntryDiffPanel = memo(function EntryDiffPanel({
           {notices}
           <JsonTree
             key={`${entry.key}:${entry.versionIndex}`}
+            table={entry.table}
             data={treeData}
             resolvedRefs={resolvedRefs}
             onNavigateRef={handleNavigateRef}

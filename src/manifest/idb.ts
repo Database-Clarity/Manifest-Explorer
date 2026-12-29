@@ -7,6 +7,7 @@
  */
 
 import type { SearchIndexEntry } from '../types/manifest';
+import { isReferenceIndex, type ReferenceIndex } from './referenceIndex';
 
 const DB_NAME = 'clarity-manifest-v1';
 const DB_VERSION = 1;
@@ -17,12 +18,6 @@ const STORE_TABLES = 'tables';
 const STORE_FULL_ITEMS = 'fullItems';
 const FULL_ITEM_SCAN_BATCH = 512;
 const FULL_ITEM_LOOKUP_BATCH = 256;
-
-export interface FullItemReferenceIndex {
-  hashes: Uint32Array;
-  offsets: Uint32Array;
-  sources: Uint32Array;
-}
 
 interface FullItemRecord {
   key: IDBValidKey;
@@ -39,6 +34,10 @@ function fullItemPrefix(locale: string, version: string): string {
 
 function fullItemCompletionKey(locale: string, version: string): string {
   return `${locale}:${version}:full-items:v1`;
+}
+
+function fullItemReferencesKey(locale: string, version: string, format: 1 | 2): string {
+  return `${locale}:${version}:full-refs:v${format}`;
 }
 
 export interface ManifestMeta {
@@ -451,24 +450,15 @@ export async function markFullItemsComplete(
 export async function getFullItemReferenceIndex(
   locale: string,
   versionSignature: string,
-): Promise<FullItemReferenceIndex | undefined> {
+): Promise<ReferenceIndex | undefined> {
   const db = await openDb();
   if (!db) return undefined;
   try {
     const store = db.transaction(STORE_META, 'readonly').objectStore(STORE_META);
-    const value = await requestResult<Partial<FullItemReferenceIndex> | undefined>(
-      store.get(`${locale}:${versionSignature}:full-refs:v1`),
+    const value: unknown = await requestResult(
+      store.get(fullItemReferencesKey(locale, versionSignature, 2)),
     );
-    if (
-      value?.hashes instanceof Uint32Array &&
-      value.offsets instanceof Uint32Array &&
-      value.sources instanceof Uint32Array &&
-      value.offsets.length === value.hashes.length + 1 &&
-      value.offsets[value.hashes.length] === value.sources.length
-    ) {
-      return { hashes: value.hashes, offsets: value.offsets, sources: value.sources };
-    }
-    return undefined;
+    return isReferenceIndex(value) ? value : undefined;
   } catch {
     return undefined;
   }
@@ -477,13 +467,15 @@ export async function getFullItemReferenceIndex(
 export async function putFullItemReferenceIndex(
   locale: string,
   versionSignature: string,
-  index: FullItemReferenceIndex,
+  index: ReferenceIndex,
 ): Promise<void> {
   const db = await openDb();
   if (!db) return;
   try {
     const tx = db.transaction(STORE_META, 'readwrite');
-    tx.objectStore(STORE_META).put(index, `${locale}:${versionSignature}:full-refs:v1`);
+    const store = tx.objectStore(STORE_META);
+    store.put(index, fullItemReferencesKey(locale, versionSignature, 2));
+    store.delete(fullItemReferencesKey(locale, versionSignature, 1));
     await txComplete(tx);
   } catch {
     // The full inventory remains usable if the optional index cannot be saved.

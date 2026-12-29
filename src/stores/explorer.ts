@@ -158,12 +158,17 @@ export interface ExplorerState {
    * tab's history (trimming any forward branch beyond historyIndex) and opens
    * the new entry on the Pretty tab. Preserves the prior entry's saved state.
    */
-  navigateInTab: (ref: DefinitionRef, jsonFilter?: string) => void;
+  navigateInTab: (ref: DefinitionRef, jsonFilter?: string, tab?: InspectorTab) => void;
   /**
    * Always open in a new tab (or focus an existing tab already showing that
-   * exact definition) on the Pretty tab.
+   * exact definition) on the Pretty tab, unless `tab` names another one.
    */
-  openInNewTab: (ref: DefinitionRef, focus?: boolean, jsonFilter?: string) => void;
+  openInNewTab: (
+    ref: DefinitionRef,
+    focus?: boolean,
+    jsonFilter?: string,
+    tab?: InspectorTab,
+  ) => void;
   switchSession: (index: number) => void;
   closeSession: (index: number) => void;
   closeOtherSessions: (index: number) => void;
@@ -336,18 +341,31 @@ export function shortTableName(name: string): string {
   return rest.endsWith('Definition') ? rest.slice(0, -'Definition'.length) : rest;
 }
 
+/** Address that opens one definition, in the given archived release if there is one. */
+export function buildDefinitionUrl(
+  ref: { table: string; hash: number },
+  versionIndex: number | null = null,
+): string {
+  const url = `#/i/${encodeURIComponent(shortTableName(ref.table))}:${ref.hash}`;
+  return versionIndex === null ? url : `${url}?v=${versionIndex}`;
+}
+
 export function fallbackEntryLabel(ref: { table: string; hash: number }): string {
   return `${shortTableName(ref.table)}:${ref.hash}`;
 }
 
-function createHistoryEntry(ref: DefinitionRef, jsonFilter?: string): TabHistoryEntry {
+function createHistoryEntry(
+  ref: DefinitionRef,
+  jsonFilter?: string,
+  activeTab: InspectorTab = 'pretty',
+): TabHistoryEntry {
   const label = ref.label?.trim();
   return {
     table: ref.table,
     hash: ref.hash >>> 0,
     ...(label && label.length > 0 ? { label } : {}),
     ...(ref.icon ? { icon: ref.icon } : {}),
-    activeTab: 'pretty',
+    activeTab,
     scrollByTab: {},
     ...(jsonFilter && jsonFilter.length > 0 ? { jsonFilter } : {}),
   };
@@ -603,10 +621,10 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
         : state,
     ),
 
-  navigateInTab: (ref, jsonFilter) => {
+  navigateInTab: (ref, jsonFilter, tab) => {
     useDiffBucketStore.getState().blurDiffTab();
     const state = get();
-    const entry = createHistoryEntry(ref, jsonFilter);
+    const entry = createHistoryEntry(ref, jsonFilter, tab);
 
     if (state.activeSessionIndex < 0 || state.sessions.length === 0) {
       const session: InspectorSession = {
@@ -662,7 +680,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     });
   },
 
-  openInNewTab: (ref, focus = true, jsonFilter) => {
+  openInNewTab: (ref, focus = true, jsonFilter, tab) => {
     useDiffBucketStore.getState().blurDiffTab();
     const state = get();
     const unsigned = ref.hash >>> 0;
@@ -701,7 +719,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
 
     const session: InspectorSession = {
       id: createSessionId(),
-      history: [createHistoryEntry(ref, jsonFilter)],
+      history: [createHistoryEntry(ref, jsonFilter, tab)],
       historyIndex: 0,
     };
     const nextSessions = [...state.sessions, session];
@@ -1190,7 +1208,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       const s = sessions[0]!;
       const cur = s.history[s.historyIndex];
       if (cur) {
-        base = `#/i/${encodeURIComponent(shortTableName(cur.table))}:${cur.hash}`;
+        base = buildDefinitionUrl(cur);
       }
     }
 

@@ -1,6 +1,8 @@
 import type {
   ClarityDescriptionEntry,
   DefinitionDetailPayload,
+  DefinitionUsage,
+  OverviewContext,
   ReverseReferenceResponse,
   VariantItem,
 } from '../types/manifest';
@@ -58,10 +60,22 @@ export interface CachedReferences {
   loadedTableCount: number;
 }
 
+export interface CachedOverview {
+  context?: OverviewContext;
+  usage?: DefinitionUsage;
+  loadedTableCount: number;
+  /** Loaded while only the Lite version of the item was available. */
+  isPartial: boolean;
+  /** Loaded after every full item was available. */
+  hasAllItems: boolean;
+}
+
 export const detailCache = createLruCache<DefinitionDetailPayload>(120);
 export const variantsCache = createLruCache<VariantItem[]>(120);
 export const referencesCache = createLruCache<CachedReferences>(80);
 export const clarityCache = createLruCache<ClarityDescriptionEntry | null>(200);
+/** Keyed by locale and manifest version too, since loads can end after a switch. */
+export const overviewCache = createLruCache<CachedOverview>(80);
 
 export function cacheKey(table: string, hash: number): string {
   return `${table}:${hash}`;
@@ -72,6 +86,7 @@ export function clearInspectorCaches(): void {
   variantsCache.clear();
   referencesCache.clear();
   clarityCache.clear();
+  overviewCache.clear();
 }
 
 export function evictInspectorEntry(table: string, hash: number): void {

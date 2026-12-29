@@ -231,3 +231,17 @@
   border-radius: 0.25rem;
   box-shadow: var(--shadow);
 }
+
+// Text that works as a button: on touch screens a finger gets more room than
+// the text takes up, without moving anything around it.
+@mixin tap-area($block: 0.375rem, $inline: 0.25rem) {
+  @include theme.mobile-or-coarse {
+    position: relative;
+
+    &::after {
+      content: '';
+      position: absolute;
+      inset: (-$block) (-$inline);
+    }
+  }
+}

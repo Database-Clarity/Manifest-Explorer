@@ -287,6 +287,18 @@ export interface OverviewSocketPlug {
   isDefault?: boolean;
   isCurated?: boolean;
   currentlyCanRoll?: boolean;
+  /** `plug.plugCategoryIdentifier`, such as `barrels` or `enhancements.v2_head`. */
+  category?: string;
+  /** What the plug adds to the item's investment stats. */
+  stats?: OverviewPlugStat[];
+}
+
+export interface OverviewPlugStat {
+  statHash: number;
+  name: string;
+  value: number;
+  /** The game applies this only under a condition that the manifest does not state. */
+  isConditional?: boolean;
 }
 
 export interface OverviewSocket {
@@ -312,6 +324,10 @@ export interface OverviewStat {
   value: number;
   maximumValue: number;
   isBar: boolean;
+  /** True when the item's stat group leaves this stat out of the in-game panel. */
+  isHidden?: boolean;
+  /** Entry of `investmentStats` that the stat group turns into `value`. */
+  investment?: number;
 }
 
 export interface OverviewPerk {
@@ -355,6 +371,60 @@ export interface DefinitionOverview {
   parentArtifact?: { hash: number; name: string; icon?: string };
 }
 
+/** Extra text for a definition that the inspected one links to. */
+export interface OverviewRefNote {
+  description?: string;
+  /** Completion value of an objective. */
+  goal?: number;
+  /** DestinyUnlockValueUIStyle that formats `goal`. */
+  goalStyle?: number;
+  /** The game leaves this modifier out when it lists the activity. */
+  isHidden?: boolean;
+}
+
+export interface OverviewContext {
+  /** Notes for directly linked definitions, keyed `table:hash`. */
+  notes: Record<string, OverviewRefNote>;
+  /** Presentation-node breadcrumbs from the root to the direct parent. */
+  trails: ResolvedHashSummary[][];
+  /** Perks that wearing several pieces of this armor's set grants. */
+  setBonuses?: OverviewSetBonus[];
+}
+
+export interface OverviewSetBonus {
+  /** Perk that grants the bonus. */
+  perk: ResolvedHashSummary;
+  /** Armor pieces that must be worn. */
+  pieces: number;
+  description: string;
+}
+
+export interface DefinitionUsageEntry extends ResolvedHashSummary {
+  /** Kind of gear without its rarity, such as "Hand Cannon". */
+  kind?: string;
+  /** Field that points at the inspected definition, such as `rewards[].itemHash`; the usual one if there are several. */
+  field?: string;
+}
+
+export interface DefinitionUsageGroup {
+  /** Source table, or a gear group (`weapons`, `armor`, `gear`) in `foundOn`. */
+  key: string;
+  total: number;
+  /** Every field that holds the link and how many entries use it, most first. */
+  fields: { path: string; total: number }[];
+  /** Named entries first, limited to the first page. */
+  entries: DefinitionUsageEntry[];
+}
+
+export interface DefinitionUsage {
+  /** Definitions that point straight at this one, one group per table. */
+  direct: DefinitionUsageGroup[];
+  /** Gear that can carry this plug or perk, resolved through its PlugSets. */
+  foundOn: DefinitionUsageGroup[];
+  /** False while the full item table is still loading, so items are missing. */
+  itemsIncluded: boolean;
+}
+
 export interface ReverseReference {
   sourceTable: string;
   sourceHash: number;
@@ -387,13 +457,52 @@ export interface VariantItem {
   index?: number;
 }
 
+/** Colour or symbol names used by the Clarity database. */
+export type ClarityTone = 'pve' | 'pvp' | 'enhanced' | 'bold' | 'yellow' | 'blue' | 'green' | 'purple';
+export type ClarityIcon =
+  | 'arc'
+  | 'solar'
+  | 'void'
+  | 'stasis'
+  | 'strand'
+  | 'kinetic'
+  | 'primary'
+  | 'special'
+  | 'heavy'
+  | 'barrier'
+  | 'overload'
+  | 'unstoppable'
+  | 'hunter'
+  | 'titan'
+  | 'warlock';
+
+export interface ClaritySegment {
+  text: string;
+  /** Drawn before the text. */
+  icon?: ClarityIcon;
+  tones?: ClarityTone[];
+  link?: string;
+  /** Extra explanation that the database attaches to a term, as plain text. */
+  hint?: string;
+}
+
+export interface ClarityLine {
+  /** Empty for a blank line between paragraphs. */
+  segments: ClaritySegment[];
+  isBullet?: boolean;
+}
+
 export interface ClarityDescriptionEntry {
   hash: number;
   name?: string;
   type?: string;
   lastUpload?: number;
   uploadedBy?: string;
+  /** Item that owns this perk; set for exotic perks and catalysts. */
+  itemHash?: number;
+  /** Plain text of every line that has any, for searching and copying. */
   lines: string[];
+  content: ClarityLine[];
 }
 
 export interface FilterOption {

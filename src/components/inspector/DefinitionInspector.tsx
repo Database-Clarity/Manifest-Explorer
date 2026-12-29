@@ -22,7 +22,8 @@ import type {
   ReverseReferenceResponse,
   VariantItem,
 } from '../../types/manifest';
-import { bungieAssetUrl, toSignedHash, toUnsignedHash } from '../../manifest/hash';
+import { bungieAssetUrl, toUnsignedHash } from '../../manifest/hash';
+import { locateField } from '../../manifest/referenceIndex';
 import { getShortTableName } from '../../manifest/tables';
 import {
   fallbackEntryLabel,
@@ -57,6 +58,7 @@ import { activateOnMiddleClick, preventMiddleClickAutoScroll } from '../middleCl
 import { scrollTabIntoView } from '../../utils/scrollTabIntoView';
 import { createJsonTreeSession, findJsonPath, JsonTree, type JsonTreeSession } from './JsonTree';
 import { DIFF_BUCKET_NOTICE_ID, useDiffBucketStore } from '../../stores/diffBucket';
+import type { OverviewData } from './useOverviewData';
 import styles from './DefinitionInspector.module.scss';
 
 const LazyOverviewTab = lazy(() =>
@@ -141,6 +143,8 @@ export interface DefinitionInspectorProps {
   variantsLoading: boolean;
   references: ReverseReferenceResponse | null;
   referencesLoading: boolean;
+  /** Linked text, usage, and history for the Overview tab. */
+  overviewData?: OverviewData;
   baseDetail: DefinitionDetailPayload | null;
   targetDetail: DefinitionDetailPayload | null;
   baseLoading: boolean;
@@ -173,13 +177,13 @@ export interface DefinitionInspectorProps {
 
 type InspectorViewTab = Exclude<InspectorTab, 'diff'> | 'history';
 
-const TABS: ReadonlyArray<{ id: InspectorViewTab; label: string; shortLabel: string }> = [
-  { id: 'pretty', label: 'Formatted', shortLabel: 'Formatted' },
-  { id: 'overview', label: 'Overview', shortLabel: 'Info' },
-  { id: 'variants', label: 'Variants', shortLabel: 'Vars' },
-  { id: 'references', label: 'References', shortLabel: 'Refs' },
-  { id: 'raw', label: 'Raw', shortLabel: 'Raw' },
-  { id: 'history', label: 'History', shortLabel: 'Hist' },
+const TABS: ReadonlyArray<{ id: InspectorViewTab; label: string }> = [
+  { id: 'pretty', label: 'Formatted' },
+  { id: 'overview', label: 'Overview' },
+  { id: 'variants', label: 'Variants' },
+  { id: 'references', label: 'References' },
+  { id: 'raw', label: 'Raw' },
+  { id: 'history', label: 'History' },
 ];
 
 function moveTabFocus(event: KeyboardEvent<HTMLDivElement>, scrollContainer: HTMLElement | null): void {
@@ -218,6 +222,7 @@ function DefinitionInspectorImpl({
   variantsLoading,
   references,
   referencesLoading,
+  overviewData,
   baseDetail,
   targetDetail,
   baseLoading,
@@ -291,14 +296,27 @@ function DefinitionInspectorImpl({
 
   const treeSessions = useRef(new Map<string, JsonTreeSession>());
   const rawHorizontalScroll = useRef(new Map<string, number>());
-  const [referenceJump, setReferenceJump] = useState<{ entryKey: string; path: string } | null>(null);
+  const [referenceJump, setReferenceJump] = useState<{
+    entryKey: string;
+    path: string;
+    /** `path` is a kind of field, such as `rewards[].itemHash`; go to the first that holds this hash. */
+    target?: number;
+  } | null>(null);
   const requestedFullForJump = useRef<typeof referenceJump>(null);
   /** Version scope keeps tab trees/tab-visited state fresh across manifest switches. */
   const versionScope = selectedVersionIndex ?? 'live';
   const entryKey = currentRef
     ? `${activeSession?.id ?? ''}:${historyIndex}:${currentRef.table}:${currentRef.hash >>> 0}:${versionScope}`
     : '';
-  const activeJump = referenceJump?.entryKey === entryKey ? referenceJump : null;
+  const activeJump = useMemo(() => {
+    if (referenceJump?.entryKey !== entryKey) return null;
+    const { path, target } = referenceJump;
+    const found =
+      target !== undefined && detail && detailMatchesCurrentRef
+        ? locateField(detail.data, path, target)
+        : undefined;
+    return { path: found ?? path };
+  }, [referenceJump, entryKey, detail, detailMatchesCurrentRef]);
   const jumpPathAvailable = useMemo(
     () => !!activeJump && !!detail && detailMatchesCurrentRef && findJsonPath(detail.data, activeJump.path) !== null,
     [activeJump, detail, detailMatchesCurrentRef],
@@ -322,10 +340,10 @@ function DefinitionInspectorImpl({
 
   useEffect(() => {
     if (!activeJump || !detailMatchesCurrentRef || !detail?.isLite || jumpPathAvailable) return;
-    if (requestedFullForJump.current === activeJump) return;
-    requestedFullForJump.current = activeJump;
+    if (requestedFullForJump.current === referenceJump) return;
+    requestedFullForJump.current = referenceJump;
     onLoadFullItem();
-  }, [activeJump, detail?.isLite, detailMatchesCurrentRef, jumpPathAvailable, onLoadFullItem]);
+  }, [activeJump, referenceJump, detail?.isLite, detailMatchesCurrentRef, jumpPathAvailable, onLoadFullItem]);
 
   const dragStartRef = useRef<{
     x: number;
@@ -345,6 +363,7 @@ function DefinitionInspectorImpl({
   const [tabsMenuOpen, setTabsMenuOpen] = useState(false);
   const [tabsMenuFilter, setTabsMenuFilter] = useState('');
   const [focusedSessionTab, setFocusedSessionTab] = useState<string | null>(null);
+  const viewTabBarRef = useRef<HTMLDivElement>(null);
   const [focusedViewTab, setFocusedViewTab] = useState<InspectorViewTab | null>(null);
   const [iconPreview, setIconPreview] = useState<{ entryKey: string; path: string } | null>(null);
   const closeIconPreview = useCallback(() => setIconPreview(null), []);
@@ -531,6 +550,14 @@ function DefinitionInspectorImpl({
     targetScrollTop,
   ]);
 
+  // Large text can make the view tabs wider than a phone, so bring the open one into view.
+  const viewTabsShown = !diffTabActive && !!currentRef;
+  useEffect(() => {
+    const tabBar = viewTabBarRef.current;
+    const tab = tabBar?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]');
+    if (tabBar && tab) scrollTabIntoView(tabBar, tab, 1);
+  }, [activeViewTab, viewTabsShown]);
+
   // Keep the bolded current item scrolled into view inside the history/future banner
   useEffect(() => {
     activeBannerItemRef.current?.scrollIntoView({
@@ -548,19 +575,36 @@ function DefinitionInspectorImpl({
   );
 
   const jumpToReferencePath = useCallback(
-    (ref: DefinitionRef, path: string, inNewTab = false) => {
+    (ref: DefinitionRef, path: string, inNewTab = false, target?: number) => {
       navigateWithFlush(ref, inNewTab);
       const state = useExplorerStore.getState();
       const session = state.sessions[state.activeSessionIndex];
       const entry = session?.history[session.historyIndex];
       if (!entry || entry.table !== ref.table || (entry.hash >>> 0) !== (ref.hash >>> 0)) return;
       setReferenceJump({
-        entryKey: `${session.id}:${session.historyIndex}:${ref.table}:${ref.hash >>> 0}`,
+        entryKey: `${session.id}:${session.historyIndex}:${ref.table}:${ref.hash >>> 0}:${versionScope}`,
         path,
+        ...(target === undefined ? {} : { target: target >>> 0 }),
       });
       if (state.activeTab !== 'pretty') setActiveTab('pretty');
     },
-    [navigateWithFlush, setActiveTab],
+    [navigateWithFlush, setActiveTab, versionScope],
+  );
+
+  /** Open a user of this definition where one of its fields points back here. */
+  const showUsageInJson = useCallback(
+    (ref: DefinitionRef, field: string, inNewTab = false) =>
+      jumpToReferencePath(ref, field, inNewTab, currentRef?.hash),
+    [jumpToReferencePath, currentRef?.hash],
+  );
+
+  const showPathInJson = useCallback(
+    (path: string) => {
+      flushScroll();
+      setReferenceJump({ entryKey, path });
+      setActiveTab('pretty');
+    },
+    [entryKey, flushScroll, setActiveTab],
   );
 
   const completeReferenceJump = useCallback((path: string) => {
@@ -762,7 +806,6 @@ function DefinitionInspectorImpl({
   const isEnhanced = isDefinitionEnhanced(detail?.data);
 
   const unsignedHash = currentRef ? toUnsignedHash(currentRef.hash) : 0;
-  const signedHash = currentRef ? toSignedHash(currentRef.hash) : 0;
 
   const rawData = detail?.data;
   const getRawJsonText = useCallback(() => {
@@ -1515,21 +1558,11 @@ function DefinitionInspectorImpl({
                 type="button"
                 className={styles.hashBtn}
                 onClick={() => copyText(String(unsignedHash), `Copied hash ${unsignedHash}`)}
-                title="Copy unsigned 32-bit hash (c)"
+                title="Copy hash (c)"
               >
                 <span className="mono">{unsignedHash}</span>
                 <CopyIcon size={11} />
               </button>
-              {signedHash !== unsignedHash && (
-                <button
-                  type="button"
-                  className={styles.hashBtnMuted}
-                  onClick={() => copyText(String(signedHash), `Copied signed hash ${signedHash}`)}
-                  title="Copy signed int32 SQLite hash"
-                >
-                  <span className="mono">{signedHash}</span>
-                </button>
-              )}
               {diffTabOpen ? (
                 <button
                   type="button"
@@ -1581,9 +1614,10 @@ function DefinitionInspectorImpl({
       </div>
       ) : null}
 
-      {/* Equal-width centered tabs on phones, compact left-aligned on desktop */}
+      {/* Tabs fill the row on phones, compact left-aligned on desktop */}
       {!diffTabActive && currentRef ? (
       <div
+        ref={viewTabBarRef}
         className={styles.tabBar} role="tablist" aria-label="Inspector views"
         onKeyDown={(event) => moveTabFocus(event, event.currentTarget)}
         onBlur={(event) => {
@@ -1593,12 +1627,9 @@ function DefinitionInspectorImpl({
       >
         {TABS.map((tab) => {
           const selected = activeViewTab === tab.id;
-          let countBadge = '';
-          if (tab.id === 'variants' && variants.length > 1) {
-            countBadge = ` (${variants.length})`;
-          } else if (tab.id === 'references' && references) {
-            countBadge = ` (${references.references.length})`;
-          }
+          let count: number | null = null;
+          if (tab.id === 'variants' && variants.length > 1) count = variants.length;
+          else if (tab.id === 'references' && references) count = references.references.length;
           return (
             <button
               key={tab.id}
@@ -1610,11 +1641,11 @@ function DefinitionInspectorImpl({
               className={`${styles.tabBtn} ${selected ? styles.tabActive : ''}`}
               onClick={() => handleSubTabChange(tab.id)}
             >
-              <span className={styles.tabLabelFull} data-label={`${tab.label}${countBadge}`}>
-                <span>{tab.label}{countBadge}</span>
-              </span>
-              <span className={styles.tabLabelShort} data-label={`${tab.shortLabel}${countBadge}`}>
-                <span>{tab.shortLabel}{countBadge}</span>
+              <span className={styles.tabTitle}>
+                <span className={styles.tabLabel} data-label={tab.label}>
+                  <span>{tab.label}</span>
+                </span>
+                {count === null ? null : <span className={styles.tabCount}>{` (${count})`}</span>}
               </span>
             </button>
           );
@@ -1746,6 +1777,7 @@ function DefinitionInspectorImpl({
                   jumpToPath={activeJump?.path}
                   onJumpComplete={completeReferenceJump}
                   initialScrollTop={targetScrollTop}
+                  table={detail.table}
                   data={detail.data}
                   resolvedRefs={detail.resolvedRefs}
                   initialFilter={activeEntry?.jsonFilter}
@@ -1770,6 +1802,11 @@ function DefinitionInspectorImpl({
                   <LazyOverviewTab
                     detail={detail}
                     loadingFull={loadingFull}
+                    context={overviewData?.context}
+                    usage={overviewData?.usage}
+                    usageLoading={overviewData?.usageLoading}
+                    history={overviewData?.history}
+                    perkNotes={overviewData?.perkNotes}
                     clarityEntry={clarityEntry}
                     clarityLoading={clarityLoading}
                     showClarity={showClarity}
@@ -1777,6 +1814,9 @@ function DefinitionInspectorImpl({
                     onNavigateRef={navigateWithFlush}
                     onCopy={copyText}
                     onLoadFullItem={onLoadFullItem}
+                    onShowPath={showPathInJson}
+                    onShowReferencePath={showUsageInJson}
+                    onOpenTab={handleSubTabChange}
                   />
                 </Suspense>
               </div>

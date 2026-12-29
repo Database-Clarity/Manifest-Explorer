@@ -25,6 +25,7 @@ import { annotateEnumField } from '../../manifest/enums';
 import {
   bungieAssetUrl,
   getTargetTablesForField,
+  isTablelessField,
   getTargetTablesForObjectKey,
   isBungieImagePath,
   supportsBungieAssetCors,
@@ -68,6 +69,8 @@ const LazyImageLightbox = lazy(() =>
 
 export interface JsonTreeProps {
   data: Record<string, unknown>;
+  /** Table the definition comes from. Some enum fields mean something else per table. */
+  table?: string;
   /** Previous snapshot. When supplied, Formatted JSON opens in a change-focused diff view. */
   diffBefore?: unknown;
   resolvedRefs: Record<string, ResolvedHashSummary>;
@@ -177,7 +180,7 @@ function resolveHashForNode(
   if (!Number.isInteger(value) || value === 0) {
     return null;
   }
-  if (fieldName === 'hash' && parentKey === undefined) {
+  if ((fieldName === 'hash' && parentKey === undefined) || isTablelessField(fieldName)) {
     return null;
   }
   const unsigned = toUnsignedHash(value);
@@ -206,6 +209,9 @@ function resolveHashForNode(
   return null;
 }
 
+/** Smaller keys are positions unless their parent holds that kind of hash. */
+const MIN_KEY_HASH = 65_536;
+
 /**
  * Resolve a numeric object key such as `stats.stats["4284893193"]` against the
  * definition's resolved refs. The parent property tells us which table the key
@@ -225,14 +231,17 @@ function resolveObjectKeyRef(
   }
 
   const unsigned = toUnsignedHash(numeric);
-  for (const table of getTargetTablesForObjectKey(parentKey)) {
+  const tables = getTargetTablesForObjectKey(parentKey);
+  for (const table of tables) {
     const direct = resolvedRefs[`${table}:${unsigned}`] ?? resolvedRefs[`${table}:${nodeKey}`];
     if (direct) {
       return direct;
     }
   }
 
-  return resolvedRefs[nodeKey] ?? resolvedRefs[String(unsigned)] ?? null;
+  const bare = resolvedRefs[String(unsigned)];
+  // Position 1 of a list is not item category 1.
+  return bare && (unsigned >= MIN_KEY_HASH || tables.includes(bare.table)) ? bare : null;
 }
 
 const CHILDREN_CHUNK_SIZE = 120;
@@ -268,6 +277,7 @@ function matchesNodeSelf(
   value: unknown,
   filterLower: string,
   resolvedRefs: Record<string, ResolvedHashSummary>,
+  table: string | undefined,
 ): boolean {
   if (!filterLower) {
     return false;
@@ -305,7 +315,7 @@ function matchesNodeSelf(
     ) {
       return true;
     }
-    const enumInfo = annotateEnumField(nodeKey, value, parentKey);
+    const enumInfo = annotateEnumField(nodeKey, value, parentKey, table);
     return enumInfo
       ? enumInfo.label.toLowerCase().includes(filterLower) ||
           enumInfo.enumName.toLowerCase().includes(filterLower)
@@ -335,9 +345,10 @@ function matchesFilter(
   cache: FilterCache,
   parentKey: string | undefined,
   resolvedRefs: Record<string, ResolvedHashSummary>,
+  table: string | undefined,
 ): boolean {
-  return matchesNodeSelf(key, parentKey, value, filterLower, resolvedRefs) ||
-    (isTreeContainer(value) && matchesDescendant(key, value, filterLower, cache, resolvedRefs));
+  return matchesNodeSelf(key, parentKey, value, filterLower, resolvedRefs, table) ||
+    (isTreeContainer(value) && matchesDescendant(key, value, filterLower, cache, resolvedRefs, table));
 }
 
 function matchesDescendant(
@@ -346,6 +357,7 @@ function matchesDescendant(
   filterLower: string,
   cache: FilterCache,
   resolvedRefs: Record<string, ResolvedHashSummary>,
+  table: string | undefined,
 ): boolean {
   const cached = cache.get(value);
   if (cached !== undefined) {
@@ -362,6 +374,7 @@ function matchesDescendant(
           cache,
           key,
           resolvedRefs,
+          table,
         )
       ) {
         result = true;
@@ -381,6 +394,7 @@ function matchesDescendant(
           cache,
           key,
           resolvedRefs,
+          table,
         )
       ) {
         result = true;
@@ -410,6 +424,7 @@ function collectFindMatches(
   data: Record<string, unknown>,
   filterLower: string,
   resolvedRefs: Record<string, ResolvedHashSummary>,
+  table: string | undefined,
 ): FindMatchesResult {
   const matches: FindMatch[] = [];
   // A single mutable ancestor stack: `ancestors.slice()` only runs when a
@@ -423,7 +438,7 @@ function collectFindMatches(
     value: unknown,
   ): void => {
     if (matches.length > MAX_FIND_MATCHES) return;
-    if (matchesNodeSelf(nodeKey, parentKey, value, filterLower, resolvedRefs)) {
+    if (matchesNodeSelf(nodeKey, parentKey, value, filterLower, resolvedRefs, table)) {
       matches.push({ path, ancestorPaths: ancestors.slice() });
     }
 
@@ -1063,6 +1078,12 @@ function createTreeStore(initial: Record<string, boolean>, limits: Map<string, n
       emitChange();
       return expanded;
     },
+    open(paths: readonly string[]) {
+      expanded = { ...expanded, ...Object.fromEntries(paths.map((path) => [path, true])) };
+      paths.forEach(expansion.emit);
+      emitChange();
+      return expanded;
+    },
     reset() {
       const paths = Object.keys(expanded);
       expanded = {};
@@ -1112,12 +1133,15 @@ interface TreeLayoutConfig {
   expandMode: JsonExpandMode;
   filterCache: FilterCache;
   filterExpansion: ReadonlyMap<string, boolean>;
+  /** Find opens whatever hides its match; after a jump the reader may close it again. */
+  revealIsForced: boolean;
   diffMode: boolean;
   fullMode: boolean;
   diffNodes: ReadonlyMap<string, JsonNodeDiff> | null;
   revealedContextPaths: ReadonlySet<string>;
   restoredPaths: ReadonlyMap<string, Set<string>>;
   resolvedRefs: Record<string, ResolvedHashSummary>;
+  table: string | undefined;
 }
 
 interface TreeRowActions {
@@ -1222,12 +1246,14 @@ function PreviousScalarValue({
   parentKey,
   value,
   resolvedRefs,
+  table,
   onNavigateRef,
 }: {
   nodeKey: string;
   parentKey?: string;
   value: unknown;
   resolvedRefs: Record<string, ResolvedHashSummary>;
+  table: string | undefined;
   onNavigateRef: (ref: DefinitionRef, inNewTab?: boolean) => void;
 }): ReactNode {
   const valueClass =
@@ -1249,7 +1275,7 @@ function PreviousScalarValue({
       ? resolveHashForNode(nodeKey, parentKey, value, resolvedRefs)
       : null;
   const enumInfo =
-    typeof value === 'number' ? annotateEnumField(nodeKey, value, parentKey) : null;
+    typeof value === 'number' ? annotateEnumField(nodeKey, value, parentKey, table) : null;
   const ref: DefinitionRef | null = resolvedRef
     ? {
         table: resolvedRef.table,
@@ -1314,8 +1340,8 @@ function PreviousScalarValue({
 
 function readContainerLayout(
   { nodeKey, parentKey, path, value, depth, ancestorMatched, isContextSibling }: NodeAddress,
-  { filterLower, searchMode, expandMode, filterCache, filterExpansion, diffMode, fullMode, diffNodes,
-    revealedContextPaths, restoredPaths, resolvedRefs }: TreeLayoutConfig,
+  { filterLower, searchMode, expandMode, filterCache, filterExpansion, revealIsForced, diffMode, fullMode,
+    diffNodes, revealedContextPaths, restoredPaths, resolvedRefs, table }: TreeLayoutConfig,
   manualOpen: boolean | undefined,
   savedChildLimit: number | undefined,
   revealChild: string | undefined,
@@ -1324,7 +1350,7 @@ function readContainerLayout(
   if (!isTreeContainer(value)) return null;
   const filterActive = searchMode === 'filter' && filterLower.length > 0;
   const selfMatches = filterActive &&
-    matchesNodeSelf(nodeKey, parentKey, value, filterLower, resolvedRefs);
+    matchesNodeSelf(nodeKey, parentKey, value, filterLower, resolvedRefs, table);
   const preserveSubtree = filterActive && (ancestorMatched || selfMatches);
   const diffNode = diffMode ? diffNodes?.get(path) : undefined;
   const diffHasChanges = diffNode?.hasChanges ?? false;
@@ -1335,12 +1361,13 @@ function readContainerLayout(
 
   const isArray = Array.isArray(value);
   const hasDescendantMatch = filterActive &&
-    matchesDescendant(nodeKey, value, filterLower, filterCache, resolvedRefs);
+    matchesDescendant(nodeKey, value, filterLower, filterCache, resolvedRefs, table);
   const autoExpanded = filterActive && (selfMatches || hasDescendantMatch);
   const savedExpanded = manualOpen ?? (expandMode === 'expand' ||
     (expandMode === 'default' && ((diffMode && diffHasChanges && !isContextSibling) || defaultExpanded)));
   const filterOverride = filterActive ? filterExpansion.get(path) : undefined;
-  const isExpanded = revealChild !== undefined || (filterOverride ?? (autoExpanded || savedExpanded));
+  const isRevealed = revealChild !== undefined && (revealIsForced || manualOpen !== false);
+  const isExpanded = isRevealed || (filterOverride ?? (autoExpanded || savedExpanded));
   const hidesMatches = filterOverride === false && !isExpanded && (hasDescendantMatch || selfMatches);
 
   const arrayValue = isArray ? value : null;
@@ -1380,6 +1407,7 @@ function readContainerLayout(
           entry[1],
           filterLower,
           resolvedRefs,
+          table,
         );
         const isAncestorPath =
           !isDirectMatch &&
@@ -1390,6 +1418,7 @@ function readContainerLayout(
             filterCache,
             nodeKey,
             resolvedRefs,
+            table,
           );
         candidates.push({
           key: entry[0],
@@ -1492,7 +1521,7 @@ const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
     nodeKey, parentKey, path, value, depth, isArrayItem = false,
     isContextSibling = false, config, actions, flat = false,
   } = props;
-  const { filterLower, diffMode, diffNodes, resolvedRefs } = config;
+  const { filterLower, diffMode, diffNodes, resolvedRefs, table } = config;
   const {
     store, onTogglePath, onToggleContextPath, selectedActionPath, onRowClick,
     onDismissRowActions, onNavigateRef, onCopy, onOpenLightbox, imageScaling, onViewInFind,
@@ -1511,12 +1540,13 @@ const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
   if (container) {
     const { count, childLimit, isExpanded, isArray, preserveSubtree, chunkChildren, renderSegments, remainingChildren, hidesMatches } = container;
     const swatch = !isArray ? asColorSwatch(value) : null;
-    const objectKeyRef = isArray
+    const objectKeyRef = isArray || isArrayItem
       ? null
       : resolveObjectKeyRef(nodeKey, parentKey, resolvedRefs);
     const objectKeyNumber = Number(nodeKey);
     const lazyObjectKeyTable =
       !objectKeyRef &&
+      !isArrayItem &&
       /^\d+$/.test(nodeKey) &&
       Number.isSafeInteger(objectKeyNumber) &&
       objectKeyNumber > 0
@@ -1847,7 +1877,7 @@ const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
   }
 
   const enumInfo =
-    typeof value === 'number' ? annotateEnumField(nodeKey, value, parentKey) : null;
+    typeof value === 'number' ? annotateEnumField(nodeKey, value, parentKey, table) : null;
   const resolvedRef =
     typeof value === 'number'
       ? resolveHashForNode(nodeKey, parentKey, value, resolvedRefs)
@@ -1952,6 +1982,7 @@ const JsonNode = memo(function JsonNode(props: NodeProps): ReactNode {
             parentKey={parentKey}
             value={diffNode?.oldValue}
             resolvedRefs={resolvedRefs}
+            table={table}
             onNavigateRef={onNavigateRef}
           />
         )}
@@ -2377,6 +2408,7 @@ function useCompactToolbar(): boolean {
 
 export const JsonTree = memo(function JsonTree({
   data,
+  table,
   diffBefore,
   resolvedRefs,
   onNavigateRef,
@@ -2534,7 +2566,6 @@ export const JsonTree = memo(function JsonTree({
   const activeFilter = searchMode === 'filter' && !hideSearch && !diffMode ? filterLower : '';
   const handleTogglePath = useCallback(
     (targetPath: string, nextOpen: boolean) => {
-      setJumpedPath(null);
       if (activeFilter) {
         setFilterExpansion((current) => {
           const paths = new Map(current?.query === activeFilter ? current.paths : undefined);
@@ -2630,15 +2661,15 @@ export const JsonTree = memo(function JsonTree({
   // Cache descendant matches across all rows for the current query.
   const filterCache = useMemo(
     () => new WeakMap<object, boolean>(),
-    [deferredFilterLower, resolvedRefs],
+    [deferredFilterLower, resolvedRefs, table],
   );
 
   const findMatchesResult = useMemo(
     () =>
       searchMode === 'find' && deferredFilterLower
-        ? collectFindMatches(viewData, deferredFilterLower, resolvedRefs)
+        ? collectFindMatches(viewData, deferredFilterLower, resolvedRefs, table)
         : { matches: NO_FIND_MATCHES, truncated: false },
-    [deferredFilterLower, resolvedRefs, searchMode, viewData],
+    [deferredFilterLower, resolvedRefs, searchMode, table, viewData],
   );
   const findMatches = findMatchesResult.matches;
   const findMatchesTruncated = findMatchesResult.truncated;
@@ -2648,13 +2679,14 @@ export const JsonTree = memo(function JsonTree({
         viewData,
         filter.trim().toLowerCase(),
         resolvedRefs,
+        table,
       ).matches;
       const matchIndex = matches.findIndex((match) => match.path === jumpPath);
       flushFilterPersist();
       setActiveMatchIndex(matchIndex >= 0 ? matchIndex : 0);
       setSearchMode('find');
     },
-    [filter, flushFilterPersist, resolvedRefs, viewData],
+    [filter, flushFilterPersist, resolvedRefs, table, viewData],
   );
   const clampedActiveMatchIndex =
     findMatches.length === 0
@@ -2726,6 +2758,7 @@ export const JsonTree = memo(function JsonTree({
           value,
           deferredFilterLower,
           resolvedRefs,
+          table,
         );
         return {
           key,
@@ -2741,6 +2774,7 @@ export const JsonTree = memo(function JsonTree({
               filterCache,
               undefined,
               resolvedRefs,
+              table,
             ),
         };
       });
@@ -2767,6 +2801,7 @@ export const JsonTree = memo(function JsonTree({
     jumpVisible,
     resolvedRefs,
     searchMode,
+    table,
     viewData,
   ]);
   const rootVisibleCount = rootSegments.reduce(
@@ -2883,10 +2918,10 @@ export const JsonTree = memo(function JsonTree({
   const filterPaths = filterExpansion?.query === layoutFilter ? filterExpansion.paths : undefined;
   const config = useMemo<TreeLayoutConfig>(() => ({
     filterLower: layoutFilter, searchMode, expandMode, filterCache, diffMode,
-    filterExpansion: filterPaths ?? new Map(),
-    fullMode, diffNodes, revealedContextPaths, restoredPaths, resolvedRefs,
-  }), [layoutFilter, searchMode, expandMode, filterCache, filterPaths, diffMode, fullMode,
-    diffNodes, revealedContextPaths, restoredPaths, resolvedRefs]);
+    filterExpansion: filterPaths ?? new Map(), revealIsForced: !jumpVisible,
+    fullMode, diffNodes, revealedContextPaths, restoredPaths, resolvedRefs, table,
+  }), [layoutFilter, searchMode, expandMode, filterCache, filterPaths, jumpVisible, diffMode, fullMode,
+    diffNodes, revealedContextPaths, restoredPaths, resolvedRefs, table]);
   const actions = useMemo<TreeRowActions>(() => ({
     store, onTogglePath: handleTogglePath, onToggleContextPath: toggleContextPath,
     selectedActionPath, onRowClick: handleRowClick, onDismissRowActions: dismissRowActions,
@@ -2907,8 +2942,16 @@ export const JsonTree = memo(function JsonTree({
   const handlePathScrolled = useCallback((path: string) => {
     if (jumpToPath !== path) return;
     setJumpedPath(path);
+    // Open the way to the field for good, and the field itself. Without this the
+    // next click on any toggle would close everything above it.
+    onExpandedChangeRef.current?.(store.open([...(findJsonPath(viewData, path) ?? []), path]));
+    // A filter would hide the surroundings of the field again.
+    if (filter) {
+      setFilter('');
+      scheduleFilterPersist('');
+    }
     onJumpComplete?.(path);
-  }, [jumpToPath, onJumpComplete]);
+  }, [filter, jumpToPath, onJumpComplete, scheduleFilterPersist, store, viewData]);
   useLayoutEffect(() => {
     if (lastScrollPath.current === scrollPath) return;
     lastScrollPath.current = scrollPath;

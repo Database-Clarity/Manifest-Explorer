@@ -170,6 +170,7 @@ function InspectorHarness({
     onLoadFullItem: vi.fn(),
     onLoadPriorityTable: vi.fn(),
     onRetry: vi.fn(),
+    onShowInTab: vi.fn(),
   } satisfies ComponentProps<typeof DefinitionInspector>);
 }
 
@@ -192,7 +193,7 @@ function installTabSessions(): void {
     history: sessions[0]!.history,
     historyIndex: 0,
     activeTab: 'pretty',
-    mobileInspectorOpen: true,
+    isInspectorOpen: true,
     inspectorMaximized: false,
   });
 }
@@ -227,7 +228,7 @@ afterEach(() => {
     history: [],
     historyIndex: -1,
     activeTab: 'pretty',
-    mobileInspectorOpen: false,
+    isInspectorOpen: false,
   });
 });
 

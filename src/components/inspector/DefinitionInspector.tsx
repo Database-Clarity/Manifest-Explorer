@@ -39,7 +39,6 @@ import {
 import {
   ArrowLeftIcon,
   ArrowRightIcon,
-  ChevronDownIcon,
   CloseIcon,
   CopyIcon,
   CheckIcon,
@@ -50,10 +49,10 @@ import {
   MinimizeIcon,
 } from '../../ui/Icons';
 import { getTierColorVar } from '../../ui/rarity';
-import { ClearSearchInput } from '../../ui/ClearSearchInput';
-import { Popover } from '../../ui/Popover';
 import { Skeleton } from '../../ui/Skeleton';
+import { TAB_LIST_QUERY, useMediaQuery } from '../../ui/useMediaQuery';
 import { BungieIcon } from '../BungieIcon';
+import { ExplorerOpenTabs } from '../ExplorerOpenTabs';
 import { activateOnMiddleClick, preventMiddleClickAutoScroll } from '../middleClick';
 import { scrollTabIntoView } from '../../utils/scrollTabIntoView';
 import { createJsonTreeSession, findJsonPath, JsonTree, type JsonTreeSession } from './JsonTree';
@@ -166,7 +165,8 @@ export interface DefinitionInspectorProps {
   /** Navigate directly to a release in `/history` (optionally opening the matching entry). */
   onOpenHistoryRelease?: (versionIndex: number, table: string, hash: number) => void;
   /** Mobile Results-pane back handler that distinguishes pushed history vs cold shared links. */
-  onCloseMobileInspector?: () => void;
+  /** Open a subtab as a step that Back returns from. */
+  onShowInTab: (tab: InspectorTab) => void;
   /** Archive version pinned by the explorer (`null` = Live manifest). */
   selectedVersionIndex?: number | null;
   /** ISO date of the pinned archive version, used by HistoryTab context. */
@@ -242,7 +242,7 @@ function DefinitionInspectorImpl({
   onLoadPriorityTable,
   onRetry,
   onOpenHistoryRelease,
-  onCloseMobileInspector,
+  onShowInTab,
   selectedVersionIndex = null,
   selectedVersionDate = null,
   onReturnToLive,
@@ -251,7 +251,7 @@ function DefinitionInspectorImpl({
   const activeSessionIndex = useExplorerStore((s) => s.activeSessionIndex);
   const history = useExplorerStore((s) => s.history);
   const historyIndex = useExplorerStore((s) => s.historyIndex);
-  const mobileInspectorOpen = useExplorerStore((s) => s.mobileInspectorOpen);
+  const isInspectorOpen = useExplorerStore((s) => s.isInspectorOpen);
   const activeTab = useExplorerStore((s) => s.activeTab);
   const activeViewTab = activeTab as InspectorViewTab;
   const diffTabOpen = useDiffBucketStore((s) => s.diffTabOpen);
@@ -266,10 +266,9 @@ function DefinitionInspectorImpl({
   const removeDiffItem = useDiffBucketStore((s) => s.removeItem);
   const inspectorMaximized = useExplorerStore((s) => s.inspectorMaximized);
   const closeSession = useExplorerStore((s) => s.closeSession);
-  const closeOtherSessions = useExplorerStore((s) => s.closeOtherSessions);
   const toggleInspectorMaximized = useExplorerStore((s) => s.toggleInspectorMaximized);
   const closeInspector = useExplorerStore((s) => s.closeInspector);
-  const setMobileInspectorOpen = useExplorerStore((s) => s.setMobileInspectorOpen);
+  const setInspectorOpen = useExplorerStore((s) => s.setInspectorOpen);
   const setActiveTab = useExplorerStore((s) => s.setActiveTab);
   const getEntryScroll = useExplorerStore((s) => s.getEntryScroll);
   const saveEntryScroll = useExplorerStore((s) => s.saveEntryScroll);
@@ -354,14 +353,12 @@ function DefinitionInspectorImpl({
   const tabPanelRef = useRef<HTMLDivElement | null>(null);
   const sessionTabsScrollRef = useRef<HTMLDivElement | null>(null);
   const activeSessionTabRef = useRef<HTMLDivElement | null>(null);
-  const sessionMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const hasTabList = useMediaQuery(TAB_LIST_QUERY);
   const diffOpenTriggerRef = useRef<HTMLButtonElement | null>(null);
   const diffBucketTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [diffBucketPopoverOpen, setDiffBucketPopoverOpen] = useState(false);
   const activeBannerItemRef = useRef<HTMLButtonElement | null>(null);
   const [tabsOverflowing, setTabsOverflowing] = useState(false);
-  const [tabsMenuOpen, setTabsMenuOpen] = useState(false);
-  const [tabsMenuFilter, setTabsMenuFilter] = useState('');
   const [focusedSessionTab, setFocusedSessionTab] = useState<string | null>(null);
   const viewTabBarRef = useRef<HTMLDivElement>(null);
   const [focusedViewTab, setFocusedViewTab] = useState<InspectorViewTab | null>(null);
@@ -425,7 +422,7 @@ function DefinitionInspectorImpl({
     const observer = new ResizeObserver(measureOverflow);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [sessions.length, width]);
+  }, [hasTabList, sessions.length, width]);
 
   useLayoutEffect(() => {
     const scrollActiveTab = (): void => {
@@ -446,7 +443,7 @@ function DefinitionInspectorImpl({
 
     const timer = window.setTimeout(scrollActiveTab, 0);
     return () => window.clearTimeout(timer);
-  }, [activeSessionIndex, diffTabActive, diffTabOpen, sessions.length, mobileInspectorOpen, tabsOverflowing, width]);
+  }, [activeSessionIndex, diffTabActive, diffTabOpen, sessions.length, isInspectorOpen, tabsOverflowing, width]);
 
   // Synchronously persist the current scroll offsets before leaving.
   const flushScroll = useCallback(() => {
@@ -602,9 +599,9 @@ function DefinitionInspectorImpl({
     (path: string) => {
       flushScroll();
       setReferenceJump({ entryKey, path });
-      setActiveTab('pretty');
+      onShowInTab('pretty');
     },
-    [entryKey, flushScroll, setActiveTab],
+    [entryKey, flushScroll, onShowInTab],
   );
 
   const completeReferenceJump = useCallback((path: string) => {
@@ -628,17 +625,8 @@ function DefinitionInspectorImpl({
 
   const handleMobileBackToResults = useCallback(() => {
     flushScroll();
-    if (onCloseMobileInspector) {
-      onCloseMobileInspector();
-      return;
-    }
-    const state = window.history.state as { mobileInspector?: boolean } | null;
-    if (state?.mobileInspector === true) {
-      window.history.back();
-    } else {
-      setMobileInspectorOpen(false);
-    }
-  }, [flushScroll, onCloseMobileInspector, setMobileInspectorOpen]);
+    setInspectorOpen(false);
+  }, [flushScroll, setInspectorOpen]);
 
   const handleForwardClick = useCallback(() => {
     flushScroll();
@@ -885,9 +873,9 @@ function DefinitionInspectorImpl({
           icon: variantRef.icon,
         },
       );
-      setMobileInspectorOpen(true);
+      setInspectorOpen(true);
     },
-    [currentRef, detail, iconPath, itemName, itemSubtitle, setMobileInspectorOpen, unsignedHash],
+    [currentRef, detail, iconPath, itemName, itemSubtitle, setInspectorOpen, unsignedHash],
   );
 
   const handleDownloadJson = useCallback(() => {
@@ -1004,7 +992,9 @@ function DefinitionInspectorImpl({
       {/* Open-definitions tab strip with tab-group sharing */}
       {(sessions.length >= 1 || diffTabOpen) && (
         <div
-          className={styles.sessionBar} role="tablist" aria-label="Open definitions"
+          className={styles.sessionBar}
+          role={hasTabList ? 'toolbar' : 'tablist'}
+          aria-label="Open definitions"
           onKeyDown={(event) => moveTabFocus(event, sessionTabsScrollRef.current)}
           onBlur={(event) => {
             if (!event.currentTarget.contains(event.relatedTarget) ||
@@ -1021,143 +1011,132 @@ function DefinitionInspectorImpl({
             <ArrowLeftIcon size={15} />
             <span>Results</span>
           </button>
-          {diffTabOpen ? (
-            <div
-              className={`${styles.sessionTab} ${styles.pinnedDiffTab} ${
-                diffTabActive ? styles.sessionTabActive : ''
-              }`}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={diffTabActive}
-                tabIndex={rovingSessionTab === 'diff' ? 0 : -1}
-                onFocus={() => setFocusedSessionTab('diff')}
-                className={styles.sessionTabBtn}
-                onClick={() => {
-                  flushScroll();
-                  focusDiffTab();
-                  setMobileInspectorOpen(true);
-                }}
-                title="Compare definitions in the Diff bucket"
-              >
-                <DiffIcon size={13} />
-                <span className={styles.sessionTabLabel} data-label="Diff"><span>Diff</span></span>
-                {bucketItems.length > 0 ? (
-                  <span className={styles.diffCount}>{bucketItems.length}</span>
-                ) : null}
-              </button>
-              <button
-                type="button"
-                className={styles.sessionCloseBtn}
-                aria-label="Close Diff tab"
-                title="Close Diff tab"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  closeDiffTab();
-                  setDiffBucketPopoverOpen(false);
-                  if (sessions.length === 0) setMobileInspectorOpen(false);
-                }}
-              >
-                <CloseIcon size={11} />
-              </button>
-            </div>
-          ) : null}
-          <div
-            ref={sessionTabsScrollRef}
-            className={styles.sessionTabsScroll}
-            onMouseDown={(e) => {
-              if (e.button === 1) {
-                e.preventDefault();
-                e.stopPropagation();
-              }
-            }}
-          >
-            {sessions.map((session, idx) => {
-              const isActive = !diffTabActive && idx === activeSessionIndex;
-              const cur = session.history[session.historyIndex];
-              const tabLabel = cur
-                ? cur.label || fallbackEntryLabel(cur)
-                : 'Tab';
-              return (
+          {hasTabList ? (
+            <span className={styles.phoneBarTitle}>{diffTabActive ? 'Diff' : null}</span>
+          ) : (
+            <>
+              {diffTabOpen ? (
                 <div
-                  key={session.id}
-                  ref={isActive ? activeSessionTabRef : undefined}
-                  className={`${styles.sessionTab} ${isActive ? styles.sessionTabActive : ''}`}
-                  onMouseDown={(e) => {
-                    if (e.button === 1) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                    }
-                  }}
-                  onAuxClick={(e) => {
-                    if (e.button === 1) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      closeSession(idx);
-                    }
-                  }}
+                  className={`${styles.sessionTab} ${styles.pinnedDiffTab} ${
+                    diffTabActive ? styles.sessionTabActive : ''
+                  }`}
                 >
                   <button
                     type="button"
                     role="tab"
-                    aria-selected={isActive}
-                    tabIndex={rovingSessionTab === session.id ? 0 : -1}
-                    onFocus={() => setFocusedSessionTab(session.id)}
+                    aria-selected={diffTabActive}
+                    tabIndex={rovingSessionTab === 'diff' ? 0 : -1}
+                    onFocus={() => setFocusedSessionTab('diff')}
                     className={styles.sessionTabBtn}
-                    onClick={() => handleSessionSwitch(idx)}
-                    title={
-                      cur
-                        ? `${tabLabel} (${getShortTableName(cur.table)}:${cur.hash})`
-                        : tabLabel
-                    }
+                    onClick={() => {
+                      flushScroll();
+                      focusDiffTab();
+                      setInspectorOpen(true);
+                    }}
+                    title="Compare definitions in the Diff bucket"
                   >
-                    {cur?.icon && <BungieIcon icon={cur.icon} size={16} />}
-                    <span className={styles.sessionTabLabel} data-label={tabLabel}>
-                      <span>{tabLabel}</span>
-                    </span>
-                    {cur?.hasCoTables && cur.label && (
-                      <span className={styles.sessionTabCat}>
-                        {getShortTableName(cur.table)}
-                      </span>
-                    )}
+                    <DiffIcon size={13} />
+                    <span className={styles.sessionTabLabel} data-label="Diff"><span>Diff</span></span>
+                    {bucketItems.length > 0 ? (
+                      <span className={styles.diffCount}>{bucketItems.length}</span>
+                    ) : null}
                   </button>
                   <button
                     type="button"
                     className={styles.sessionCloseBtn}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      closeSession(idx);
+                    aria-label="Close Diff tab"
+                    title="Close Diff tab"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      closeDiffTab();
+                      setDiffBucketPopoverOpen(false);
+                      if (sessions.length === 0) setInspectorOpen(false);
                     }}
-                    aria-label={`Close ${tabLabel}`}
-                    title="Close tab"
                   >
                     <CloseIcon size={11} />
                   </button>
                 </div>
-              );
-            })}
-          </div>
-          {(tabsOverflowing || sessions.length >= 6) && (
-            <div className={styles.sessionOverflowWrap}>
-              <button
-                ref={sessionMenuTriggerRef}
-                type="button"
-                className={styles.sessionMenuTrigger}
-                aria-label="Show all open tabs"
-                aria-haspopup="dialog"
-                aria-expanded={tabsMenuOpen}
-                title="Show all open tabs"
-                onClick={() => {
-                  setTabsMenuFilter('');
-                  setTabsMenuOpen((open) => !open);
+              ) : null}
+              <div
+                ref={sessionTabsScrollRef}
+                className={styles.sessionTabsScroll}
+                onMouseDown={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                  }
                 }}
               >
-                <ChevronDownIcon size={12} />
-                <span>{sessions.length}</span>
-              </button>
-            </div>
+                {sessions.map((session, idx) => {
+                  const isActive = !diffTabActive && idx === activeSessionIndex;
+                  const cur = session.history[session.historyIndex];
+                  const tabLabel = cur
+                    ? cur.label || fallbackEntryLabel(cur)
+                    : 'Tab';
+                  return (
+                    <div
+                      key={session.id}
+                      ref={isActive ? activeSessionTabRef : undefined}
+                      className={`${styles.sessionTab} ${isActive ? styles.sessionTabActive : ''}`}
+                      onMouseDown={(e) => {
+                        if (e.button === 1) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }
+                      }}
+                      onAuxClick={(e) => {
+                        if (e.button === 1) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          closeSession(idx);
+                        }
+                      }}
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        tabIndex={rovingSessionTab === session.id ? 0 : -1}
+                        onFocus={() => setFocusedSessionTab(session.id)}
+                        className={styles.sessionTabBtn}
+                        onClick={() => handleSessionSwitch(idx)}
+                        title={
+                          cur
+                            ? `${tabLabel} (${getShortTableName(cur.table)}:${cur.hash})`
+                            : tabLabel
+                        }
+                      >
+                        {cur?.icon && <BungieIcon icon={cur.icon} size={16} />}
+                        <span className={styles.sessionTabLabel} data-label={tabLabel}>
+                          <span>{tabLabel}</span>
+                        </span>
+                        {cur?.hasCoTables && cur.label && (
+                          <span className={styles.sessionTabCat}>
+                            {getShortTableName(cur.table)}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.sessionCloseBtn}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          closeSession(idx);
+                        }}
+                        aria-label={`Close ${tabLabel}`}
+                        title="Close tab"
+                      >
+                        <CloseIcon size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
           )}
+          {!hasTabList && (tabsOverflowing || sessions.length >= 6) ? (
+            <ExplorerOpenTabs variant="strip" onBeforeSelect={flushScroll} />
+          ) : null}
           {sessions.length > 0 || shareComparison ? <button
             type="button"
             className={styles.sessionShareBtn}
@@ -1171,15 +1150,16 @@ function DefinitionInspectorImpl({
             </span>
           </button>
           : null}
-          {!diffTabOpen ? (
+          {!diffTabOpen || hasTabList ? (
             <button
               ref={diffOpenTriggerRef}
               type="button"
               className={styles.openDiffButton}
+              aria-pressed={hasTabList ? diffTabActive : undefined}
               onClick={() => {
                 flushScroll();
                 openDiffTab(true);
-                setMobileInspectorOpen(true);
+                setInspectorOpen(true);
               }}
               title={
                 bucketItems.length > 0
@@ -1198,145 +1178,7 @@ function DefinitionInspectorImpl({
               ) : null}
             </button>
           ) : null}
-          {(tabsOverflowing || sessions.length >= 6) && (
-            <Popover
-              open={tabsMenuOpen}
-              onClose={() => setTabsMenuOpen(false)}
-              anchorRef={sessionMenuTriggerRef}
-              align="end"
-              label="All open tabs"
-              width={sessions.length <= 8 ? '18rem' : sessions.length <= 18 ? '34rem' : '48rem'}
-            >
-              <div className={styles.sessionMenuBody}>
-                <div className={styles.sessionMenuHeader}>
-                  <span className={styles.sessionMenuTitle}>
-                    Open tabs ({sessions.length})
-                  </span>
-                  {sessions.length > 1 && (
-                    <button
-                      type="button"
-                      className={styles.sessionMenuCloseOthers}
-                      onClick={() => {
-                        closeOtherSessions(activeSessionIndex);
-                        setTabsMenuOpen(false);
-                      }}
-                    >
-                      Close others
-                    </button>
-                  )}
-                </div>
-                {sessions.length > 10 && (
-                  <ClearSearchInput
-                    className={styles.sessionMenuFilter}
-                    value={tabsMenuFilter}
-                    onValueChange={setTabsMenuFilter}
-                    placeholder="Find by name, table, or hash…"
-                    aria-label="Filter open tabs"
-                    clearLabel="Clear tab filter"
-                  />
-                )}
-                <div
-                  className={`${styles.sessionMenuGrid} ${
-                    sessions.length >= 19
-                      ? styles.sessionMenuGridThree
-                      : sessions.length >= 9
-                        ? styles.sessionMenuGridTwo
-                        : ''
-                  }`}
-                >
-                  {sessions.map((session, idx) => {
-                    const cur = session.history[session.historyIndex];
-                    const tabLabel = cur
-                      ? cur.label || fallbackEntryLabel(cur)
-                      : 'Tab';
-                    const isActive = idx === activeSessionIndex;
-                    const searchText = cur
-                      ? `${tabLabel} ${cur.table} ${cur.hash}`.toLowerCase()
-                      : tabLabel.toLowerCase();
-                    if (
-                      tabsMenuFilter.trim() &&
-                      !searchText.includes(tabsMenuFilter.trim().toLowerCase())
-                    ) {
-                      return null;
-                    }
-
-                    return (
-                      <div
-                        key={session.id}
-                        className={`${styles.sessionMenuItem} ${
-                          isActive ? styles.sessionMenuItemActive : ''
-                        }`}
-                        onMouseDown={(e) => {
-                          if (e.button === 1) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                          }
-                        }}
-                        onAuxClick={(e) => {
-                          if (e.button === 1) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            closeSession(idx);
-                          }
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className={styles.sessionMenuItemMain}
-                          title={
-                            cur
-                              ? `${tabLabel} (${getShortTableName(cur.table)}:${cur.hash})`
-                              : tabLabel
-                          }
-                          onClick={() => {
-                            handleSessionSwitch(idx);
-                            setTabsMenuOpen(false);
-                          }}
-                        >
-                          <BungieIcon icon={cur?.icon} size={16} />
-                          <span className={styles.sessionMenuItemLabel}>{tabLabel}</span>
-                          {cur?.hasCoTables && (
-                            <span className={styles.sessionMenuItemCat}>
-                              {getShortTableName(cur.table)}
-                            </span>
-                          )}
-                          {isActive && (
-                            <span className={styles.sessionMenuActiveIndicator}>
-                              Current
-                            </span>
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          className={styles.sessionMenuClose}
-                          aria-label={`Close ${tabLabel}`}
-                          title="Close tab"
-                          onClick={() => closeSession(idx)}
-                        >
-                          <CloseIcon size={11} />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-                {sessions.every((session) => {
-                  const cur = session.history[session.historyIndex];
-                  const tabLabel = cur
-                    ? cur.label || fallbackEntryLabel(cur)
-                    : 'Tab';
-                  const searchText = cur
-                    ? `${tabLabel} ${cur.table} ${cur.hash}`.toLowerCase()
-                    : tabLabel.toLowerCase();
-                  return (
-                    !tabsMenuFilter.trim() ||
-                    !searchText.includes(tabsMenuFilter.trim().toLowerCase())
-                  );
-                }) && tabsMenuFilter.trim() && (
-                  <p className={styles.sessionMenuEmpty}>No open tabs match that filter.</p>
-                )}
-              </div>
-            </Popover>
-          )}
+          {hasTabList ? <ExplorerOpenTabs variant="counter" onBeforeSelect={flushScroll} /> : null}
           {diffTabActive ? (
             <>
               <button
@@ -1354,7 +1196,7 @@ function DefinitionInspectorImpl({
                 onClick={() => {
                   closeDiffTab();
                   setDiffBucketPopoverOpen(false);
-                  if (sessions.length === 0) setMobileInspectorOpen(false);
+                  if (sessions.length === 0) setInspectorOpen(false);
                 }}
                 aria-label="Close Diff tab"
                 title="Close Diff tab"

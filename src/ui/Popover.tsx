@@ -9,7 +9,9 @@ import {
   type RefObject,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useBackDismiss } from '../utils/browserSteps';
 import { CloseIcon } from './Icons';
+import { afterPress, consumeOutsidePress } from './outsidePress';
 import styles from './Popover.module.scss';
 
 export interface PopoverProps {
@@ -48,27 +50,6 @@ interface Position {
 const VIEWPORT_INSET = 8;
 const ANCHOR_GAP = 6;
 
-/** Consume the dismissal gesture even if the overlay unmounts before its click. */
-export function consumeOutsidePress(event: PointerEvent): void {
-  event.preventDefault();
-  event.stopImmediatePropagation();
-
-  const cleanup = (): void => {
-    window.removeEventListener('click', consumeClick, true);
-    window.removeEventListener('auxclick', consumeClick, true);
-    window.removeEventListener('pointerdown', cleanup, true);
-  };
-  const consumeClick = (click: MouseEvent): void => {
-    if (click.type === 'click' && click.isTrusted && click.detail === 0) return;
-    click.preventDefault();
-    click.stopImmediatePropagation();
-    cleanup();
-  };
-  window.addEventListener('click', consumeClick, true);
-  window.addEventListener('auxclick', consumeClick, true);
-  window.addEventListener('pointerdown', cleanup, true);
-}
-
 export function Popover({
   open,
   onClose,
@@ -92,6 +73,7 @@ export function Popover({
   const placed = position !== null;
 
   onCloseRef.current = onClose;
+  useBackDismiss(open, onClose);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -184,6 +166,7 @@ export function Popover({
       return;
     }
 
+    let stopWaiting = (): void => {};
     const handlePointerDown = (event: PointerEvent): void => {
       const target = event.target;
       if (!(target instanceof Node)) {
@@ -206,7 +189,8 @@ export function Popover({
       } else {
         consumeOutsidePress(event);
       }
-      onCloseRef.current();
+      stopWaiting();
+      stopWaiting = afterPress(event, () => onCloseRef.current());
     };
 
     const handleKeyDown = (event: KeyboardEvent): void => {
@@ -225,6 +209,7 @@ export function Popover({
     document.addEventListener('keydown', handleKeyDown);
 
     return () => {
+      stopWaiting();
       document.removeEventListener('pointerdown', handlePointerDown, true);
       document.removeEventListener('keydown', handleKeyDown);
     };

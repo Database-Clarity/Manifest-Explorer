@@ -16,6 +16,7 @@ import { hasPositiveTableScopeInQuery } from '../manifest/query';
 import { ARTIFACT_PERKS_TABLE, TABLE_METADATA, getShortTableName } from '../manifest/tables';
 import { parseVersionIndexParam } from '../manifest/versionOptions';
 import { stripDeepSearchPrefix } from '../utils/queryTokens';
+import { readSession, writeSession } from '../utils/sessionJson';
 import { useDiffBucketStore } from './diffBucket';
 
 export type NoticeTone = 'info' | 'warn' | 'danger';
@@ -80,6 +81,16 @@ export interface HashUrlOptions {
    * a Live URL with `v` removed entirely.
    */
   selectedVersionIndex?: number | null;
+  /** Leave the open entries out, for a URL that opens the results list. */
+  isSearchOnly?: boolean;
+}
+
+/** The parts of a search that a URL and a browser history step carry. */
+export interface SearchView {
+  query: string;
+  deepSearch: boolean;
+  table: string;
+  unnamedMode: UnnamedMode;
 }
 
 export interface ExplorerState {
@@ -117,7 +128,8 @@ export interface ExplorerState {
   history: TabHistoryEntry[];
   historyIndex: number;
   activeTab: InspectorTab;
-  mobileInspectorOpen: boolean;
+  /** The open tabs are on screen. If not, the results list is there alone and the tabs wait. */
+  isInspectorOpen: boolean;
   inspectorMaximized: boolean;
 
   notices: AppNotice[];
@@ -129,6 +141,7 @@ export interface ExplorerState {
   setFilters: (filters: Partial<SearchFilters>) => void;
   resetFilters: () => void;
   setTableFilter: (table: string) => void;
+  restoreSearch: (search: SearchView) => void;
   setSearchResults: (
     items: SearchResultItem[],
     totalMatches: number,
@@ -197,7 +210,7 @@ export interface ExplorerState {
   hydrateEntrySummaries: (summaries: Record<string, ResolvedSummaryEntry>) => void;
 
   closeInspector: () => void;
-  setMobileInspectorOpen: (open: boolean) => void;
+  setInspectorOpen: (open: boolean) => void;
 
   pushNotice: (notice: NoticeInput) => void;
   dismissNotice: (id: string) => void;
@@ -285,6 +298,19 @@ function createNoticeId(): string {
   }
   noticeCounter += 1;
   return `notice-${Date.now()}-${noticeCounter}`;
+}
+
+const CLOSED_TABS_KEY = 'clarity-manifest-explorer:closed-tabs';
+/** Tabs the user closed, unlike those a new URL replaced. */
+const closedSessionIds = new Set<string>(readSession<string[]>(CLOSED_TABS_KEY));
+
+function markClosed(sessions: readonly InspectorSession[]): void {
+  for (const { id } of sessions) closedSessionIds.add(id);
+  writeSession(CLOSED_TABS_KEY, [...closedSessionIds].slice(-500));
+}
+
+export function wasSessionClosed(id: string): boolean {
+  return closedSessionIds.has(id);
 }
 
 function createSessionId(): string {
@@ -466,7 +492,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
   history: [],
   historyIndex: -1,
   activeTab: 'pretty',
-  mobileInspectorOpen: false,
+  isInspectorOpen: false,
   inspectorMaximized: false,
 
   notices: [],
@@ -531,6 +557,20 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
           table,
           ...(resetUnnamedOverride ? { unnamedMode: 'auto' as const, includeUnnamed: false } : {}),
         },
+        selectedResultIndex: 0,
+        collapsedResultGroups: EMPTY_COLLAPSED_GROUPS,
+      };
+    }),
+
+  restoreSearch: ({ query, deepSearch, table, unnamedMode }) =>
+    set((state) => {
+      const { filters } = state;
+      if (query === state.query && deepSearch === state.deepSearch && table === filters.table &&
+          unnamedMode === (filters.unnamedMode ?? 'auto')) return state;
+      return {
+        query,
+        deepSearch,
+        filters: { ...filters, table, unnamedMode, includeUnnamed: unnamedMode === 'always' },
         selectedResultIndex: 0,
         collapsedResultGroups: EMPTY_COLLAPSED_GROUPS,
       };
@@ -634,7 +674,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       };
       set({
         ...syncActiveSession([session], 0),
-        mobileInspectorOpen: true,
+        isInspectorOpen: true,
       });
       return;
     }
@@ -658,7 +698,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       );
       set({
         ...syncActiveSession(nextSessions, state.activeSessionIndex),
-        mobileInspectorOpen: true,
+        isInspectorOpen: true,
       });
       return;
     }
@@ -676,7 +716,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     );
     set({
       ...syncActiveSession(nextSessions, state.activeSessionIndex),
-      mobileInspectorOpen: true,
+      isInspectorOpen: true,
     });
   },
 
@@ -709,7 +749,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       if (focus) {
         set({
           ...syncActiveSession(nextSessions, existingIdx),
-          mobileInspectorOpen: true,
+          isInspectorOpen: true,
         });
       } else {
         set({ sessions: nextSessions });
@@ -729,7 +769,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
         : state.activeSessionIndex;
     set({
       ...syncActiveSession(nextSessions, nextIndex),
-      mobileInspectorOpen: focus ? true : state.mobileInspectorOpen,
+      isInspectorOpen: focus ? true : state.isInspectorOpen,
     });
   },
 
@@ -741,7 +781,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       useDiffBucketStore.getState().blurDiffTab();
       return {
         ...syncActiveSession(state.sessions, index),
-        mobileInspectorOpen: true,
+        isInspectorOpen: true,
       };
     }),
 
@@ -752,13 +792,16 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
         return {};
       }
       const closedSession = state.sessions[index];
-      if (closedSession) clearSessionEntryScroll(closedSession.id);
+      if (closedSession) {
+        clearSessionEntryScroll(closedSession.id);
+        markClosed([closedSession]);
+      }
       const nextSessions = state.sessions.filter((_, idx) => idx !== index);
       if (nextSessions.length === 0) {
         emptied = true;
         return {
           ...syncActiveSession([], -1),
-          mobileInspectorOpen: false,
+          isInspectorOpen: false,
           inspectorMaximized: false,
         };
       }
@@ -772,7 +815,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     });
     if (emptied && useDiffBucketStore.getState().diffTabOpen) {
       useDiffBucketStore.getState().focusDiffTab();
-      set({ mobileInspectorOpen: true });
+      set({ isInspectorOpen: true });
     }
   },
 
@@ -782,9 +825,9 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       if (!keep) {
         return {};
       }
-      for (const session of state.sessions) {
-        if (session.id !== keep.id) clearSessionEntryScroll(session.id);
-      }
+      const closed = state.sessions.filter(({ id }) => id !== keep.id);
+      for (const { id } of closed) clearSessionEntryScroll(id);
+      markClosed(closed);
       return syncActiveSession([keep], 0);
     }),
 
@@ -842,7 +885,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     );
     set({
       ...syncActiveSession(nextSessions, state.activeSessionIndex),
-      mobileInspectorOpen: true,
+      isInspectorOpen: true,
     });
     return true;
   },
@@ -862,7 +905,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     );
     set({
       ...syncActiveSession(nextSessions, sIdx),
-      mobileInspectorOpen: true,
+      isInspectorOpen: true,
     });
     return true;
   },
@@ -1009,6 +1052,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
 
   closeInspector: () => {
     clearAllEntryScroll();
+    markClosed(get().sessions);
     useDiffBucketStore.getState().closeDiffTab();
     set({
       sessions: [],
@@ -1016,12 +1060,12 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       history: [],
       historyIndex: -1,
       activeTab: 'pretty',
-      mobileInspectorOpen: false,
+      isInspectorOpen: false,
       inspectorMaximized: false,
     });
   },
 
-  setMobileInspectorOpen: (mobileInspectorOpen) => set({ mobileInspectorOpen }),
+  setInspectorOpen: (isInspectorOpen) => set({ isInspectorOpen }),
 
   pushNotice: (notice) => {
     const id = notice.id ?? createNoticeId();
@@ -1153,7 +1197,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
         includeUnnamed: unnamedMode === 'always',
       },
       ...syncActiveSession(sessions, activeIdx),
-      mobileInspectorOpen: sessions.length > 0 || Boolean(diffBase && diffTarget),
+      isInspectorOpen: sessions.length > 0 || Boolean(diffBase && diffTarget),
       selectedResultIndex: 0,
       collapsedResultGroups: EMPTY_COLLAPSED_GROUPS,
     }));
@@ -1183,7 +1227,7 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
       params.set('v', String(selectedVersionIndex));
     }
     const diff = useDiffBucketStore.getState();
-    if (diff.diffTabActive) {
+    if (diff.diffTabActive && !options?.isSearchOnly) {
       const base = diff.items.find((item) => item.key === diff.baseKey);
       const target = diff.items.find((item) => item.key === diff.targetKey);
       if (base && target) {
@@ -1193,7 +1237,9 @@ export const useExplorerStore = create<ExplorerState>()((set, get) => ({
     }
 
     let base = '#/';
-    if (sessions.length > 1) {
+    if (options?.isSearchOnly) {
+      // The list itself.
+    } else if (sessions.length > 1) {
       const tabTokens = sessions
         .map((s) => s.history[s.historyIndex])
         .filter((r): r is TabHistoryEntry => r !== undefined)

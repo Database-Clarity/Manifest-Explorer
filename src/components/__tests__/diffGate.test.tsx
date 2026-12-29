@@ -122,6 +122,7 @@ function renderInspector(): HTMLDivElement {
       onLoadFullItem={() => {}}
       onLoadPriorityTable={() => {}}
       onRetry={() => {}}
+      onShowInTab={() => {}}
     />,
   );
 }
@@ -210,7 +211,7 @@ beforeEach(() => {
     activeSessionIndex: -1,
     history: [],
     historyIndex: -1,
-    mobileInspectorOpen: false,
+    isInspectorOpen: false,
     activeTab: 'pretty',
   });
   useSettingsStore.setState({
@@ -267,7 +268,7 @@ describe('Diff controls stay behind the Diff tab gate', () => {
 
   it('unlocks per-row and banner Diff controls without leaving the results list', () => {
     useDiffBucketStore.setState({ diffTabOpen: true, diffTabActive: true });
-    useExplorerStore.setState({ mobileInspectorOpen: false });
+    useExplorerStore.setState({ isInspectorOpen: false });
     const host = renderResultsPane();
 
     const rowButtons = rowDiffButtons(host);
@@ -283,7 +284,7 @@ describe('Diff controls stay behind the Diff tab gate', () => {
       items.map((item) => diffBucketKey(item.table, item.hash)),
     );
     // Tapping row Diff toggles must not yank the user to the Diff screen.
-    expect(useExplorerStore.getState().mobileInspectorOpen).toBe(false);
+    expect(useExplorerStore.getState().isInspectorOpen).toBe(false);
     expect(useDiffBucketStore.getState().diffTabActive).toBe(true);
     expect(rowDiffButtons(host)).toHaveLength(items.length);
     expect(
@@ -338,7 +339,7 @@ describe('Diff controls stay behind the Diff tab gate', () => {
     expect(useDiffBucketStore.getState().diffTabOpen).toBe(true);
     expect(useDiffBucketStore.getState().diffTabActive).toBe(false);
     // Crucially, the user was NOT thrown onto an empty Diff inspector screen.
-    expect(useExplorerStore.getState().mobileInspectorOpen).toBe(false);
+    expect(useExplorerStore.getState().isInspectorOpen).toBe(false);
 
     const banner = diffBanner(host);
     expect(banner?.textContent).toContain('Diff bucket (0)');
@@ -373,13 +374,13 @@ describe('Diff controls stay behind the Diff tab gate', () => {
     expect(useDiffBucketStore.getState().diffTabOpen).toBe(true);
     expect(useDiffBucketStore.getState().diffTabActive).toBe(true);
     // The App swaps ResultsPane for the populated comparison on mobile.
-    expect(useExplorerStore.getState().mobileInspectorOpen).toBe(true);
+    expect(useExplorerStore.getState().isInspectorOpen).toBe(true);
   });
 
   it('on mobile Add all fills the bucket and jumps straight into the comparison', () => {
     mockMediaMatches(true);
     useDiffBucketStore.setState({ diffTabOpen: true, diffTabActive: false });
-    useExplorerStore.setState({ mobileInspectorOpen: false });
+    useExplorerStore.setState({ isInspectorOpen: false });
     const host = renderResultsPane();
 
     expect(diffBanner(host)?.textContent).toContain('Diff bucket (0)');
@@ -387,7 +388,7 @@ describe('Diff controls stay behind the Diff tab gate', () => {
 
     expect(useDiffBucketStore.getState().items).toHaveLength(items.length);
     expect(useDiffBucketStore.getState().diffTabActive).toBe(true);
-    expect(useExplorerStore.getState().mobileInspectorOpen).toBe(true);
+    expect(useExplorerStore.getState().isInspectorOpen).toBe(true);
     expect(useExplorerStore.getState().notices).toHaveLength(1);
     expect(useExplorerStore.getState().notices[0]?.message).toBe(
       `Added ${items.length} results to Diff bucket`,
@@ -416,7 +417,7 @@ describe('Diff controls stay behind the Diff tab gate', () => {
 
     act(() => compare?.click());
     expect(useDiffBucketStore.getState().diffTabActive).toBe(true);
-    expect(useExplorerStore.getState().mobileInspectorOpen).toBe(true);
+    expect(useExplorerStore.getState().isInspectorOpen).toBe(true);
   });
 
   it('gates the entity-header Diff toggle without stealing focus from the inspected entry', () => {
@@ -434,7 +435,7 @@ describe('Diff controls stay behind the Diff tab gate', () => {
       diffBucketKey(currentRef.table, currentRef.hash),
     ]);
     expect(useDiffBucketStore.getState().diffTabActive).toBe(false);
-    expect(useExplorerStore.getState().mobileInspectorOpen).toBe(false);
+    expect(useExplorerStore.getState().isInspectorOpen).toBe(false);
     expect(
       host.querySelector('button[aria-label="Remove from Diff bucket"]'),
     ).not.toBeNull();

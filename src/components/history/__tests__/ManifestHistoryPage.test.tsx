@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDefinition } from '../../../manifest/client';
 import { fetchItemHistory } from '../../../manifest/history';
 import { useHistoryWorkspaceStore } from '../../../stores/historyWorkspace';
+import { stepsSettled } from '../../../utils/__tests__/stepsSettled';
+import { pushStep } from '../../../utils/browserSteps';
 import {
   manifestReleaseSearchTerms,
   resolveManifestReleaseName,
@@ -131,6 +133,19 @@ function openSecondEntry(host: HTMLElement): void {
   act(() => card.click());
 }
 
+function shownEntry(): string | null {
+  const { isInspectorOpen, tabs, activeKey } = useHistoryWorkspaceStore.getState();
+  return isInspectorOpen ? tabs.find(({ key }) => key === activeKey)?.name ?? null : null;
+}
+
+async function travel(delta: number): Promise<string | null> {
+  await act(async () => {
+    if (delta !== 0) window.history.go(delta);
+    await stepsSettled();
+  });
+  return shownEntry();
+}
+
 describe('Destiny 2 manifest release labels', () => {
   it('resolves archive UTC dates and exposes names as version-search terms', () => {
     expect(resolveManifestReleaseName('2025-12-02T17:20:12.014Z')).toBe('Renegades');
@@ -150,18 +165,21 @@ beforeEach(() => {
   useHistoryWorkspaceStore.getState().reset();
   isMobileViewport = false;
   mockMatchMedia();
-  window.history.replaceState(null, '', '/history');
+  // Two plain steps, so no sheet from an earlier test is next to this one.
+  pushStep({}, '/history');
+  pushStep({}, '/history');
   (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean })
     .IS_REACT_ACT_ENVIRONMENT = true;
 });
 
-afterEach(() => {
+afterEach(async () => {
   for (const root of [...roots]) {
     act(() => root.unmount());
   }
+  await stepsSettled();
   roots = [];
   useHistoryWorkspaceStore.getState().reset();
-  window.history.replaceState(null, '', '/');
+  window.history.replaceState(window.history.state, '', '/');
 });
 
 describe('ManifestHistoryPage workspace', () => {
@@ -496,18 +514,16 @@ describe('ManifestHistoryPage workspace', () => {
     await flushHistoryLoads();
 
     expect(host.querySelector('[aria-label="Back to release changes"]')).not.toBeNull();
-    expect(host.querySelector('[aria-label="History entry diffs"]')).not.toBeNull();
     act(() =>
       host.querySelector<HTMLButtonElement>('[aria-label="Back to release changes"]')?.click(),
     );
 
     expect(overviewScroll.scrollTop).toBe(420);
-    expect(host.querySelector('[aria-label="Return to open tabs, 1"]')?.textContent).toContain(
-      'Tabs (1)',
-    );
+    expect(host.querySelector('[aria-label="Open tabs, 1"] span')?.textContent).toBe('1');
     expect(host.querySelector('[aria-label="Back to release changes"]')).toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Open tabs, 1"]')?.click());
     act(() =>
-      host.querySelector<HTMLButtonElement>('[aria-label="Return to open tabs, 1"]')?.click(),
+      document.querySelector<HTMLButtonElement>('[role="dialog"] [title^="Test Item ("]')?.click(),
     );
     expect(host.querySelector('[aria-label="Back to release changes"]')).not.toBeNull();
 
@@ -525,7 +541,7 @@ describe('ManifestHistoryPage workspace', () => {
     openTestEntry(host);
     await flushHistoryLoads();
 
-    expect(window.history.state).toMatchObject({ historyDiffSheet: true });
+    expect(window.history.state).toHaveProperty('sheet.key');
     expect(window.location.pathname).toBe('/history');
     expect(host.querySelector('[aria-label="Back to release changes"]')).not.toBeNull();
 
@@ -538,13 +554,7 @@ describe('ManifestHistoryPage workspace', () => {
 
     expect(window.location.pathname).toBe('/history');
     expect(host.querySelector('[aria-label="Back to release changes"]')).toBeNull();
-    expect(host.querySelector('[aria-label="Return to open tabs, 1"]')?.textContent).toContain(
-      'Tabs (1)',
-    );
-    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toContain(
-      'Test Item',
-    );
-
+    expect(host.querySelector('[aria-label="Open tabs, 1"] span')?.textContent).toBe('1');
     host.remove();
   });
 
@@ -559,17 +569,93 @@ describe('ManifestHistoryPage workspace', () => {
     openTestEntry(host);
     await flushHistoryLoads();
 
-    expect(window.history.state).toMatchObject({ historyDiffSheet: true });
+    expect(window.history.state).toHaveProperty('sheet.key');
     act(() =>
       host.querySelector<HTMLButtonElement>('[aria-label="Back to release changes"]')?.click(),
     );
-    await flushHistoryLoads();
+    await act(stepsSettled);
 
     expect(window.location.pathname).toBe('/history');
-    expect(window.history.state?.historyDiffSheet).toBeFalsy();
+    expect(window.history.state?.sheet).toBeUndefined();
     expect(host.querySelector('[aria-label="Back to release changes"]')).toBeNull();
-    expect(host.querySelector('[aria-label="Return to open tabs, 1"]')).not.toBeNull();
+    expect(host.querySelector('[aria-label="Open tabs, 1"]')).not.toBeNull();
 
+    host.remove();
+  });
+
+  it('steps back through the entries shown in the mobile sheet', async () => {
+    isMobileViewport = true;
+    mockMatchMedia();
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = mountPage(host);
+    await renderHistory(root);
+    expandRelease(host);
+    openTestEntry(host);
+    await flushHistoryLoads();
+    openSecondEntry(host);
+    await flushHistoryLoads();
+
+    expect(shownEntry()).toBe('Second Item');
+    expect(await travel(-1)).toBe('Test Item');
+    expect(await travel(1)).toBe('Second Item');
+    act(() => {
+      const { tabs, setTabs } = useHistoryWorkspaceStore.getState();
+      setTabs(tabs.slice(1), tabs[1]!.key);
+    });
+    expect(await travel(-1)).toBeNull();
+    expect(await travel(1)).toBe('Second Item');
+    act(() =>
+      host.querySelector<HTMLButtonElement>('[aria-label="Back to release changes"]')?.click(),
+    );
+    expect(await travel(0)).toBeNull();
+    expect(window.history.state?.sheet).toBeUndefined();
+    host.remove();
+  });
+
+  it('undoes opened entries and tab switches on desktop down to the changes alone', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = mountPage(host);
+    await renderHistory(root);
+    expandRelease(host);
+    openTestEntry(host);
+    await travel(0);
+    openSecondEntry(host);
+    await travel(0);
+    act(() => host.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="false"]')?.click());
+    expect(await travel(0)).toBe('Test Item');
+    expect(host.querySelector('[aria-label^="Open tabs"]')).toBeNull();
+
+    expect(await travel(-1)).toBe('Second Item');
+    expect(await travel(-1)).toBe('Test Item');
+    expect(await travel(-1)).toBeNull();
+    expect(host.querySelector<HTMLElement>('[aria-label="History diff inspector"]')?.hidden).toBe(true);
+    expect(host.querySelector('[aria-label="Open tabs, 2"]')).not.toBeNull();
+    expect(await travel(1)).toBe('Test Item');
+    host.remove();
+  });
+
+  it('keeps an open entry beside another release without a step of its own', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = mountPage(host);
+    await renderHistory(root);
+    expandRelease(host);
+    openTestEntry(host);
+    await travel(0);
+    const { step } = window.history.state;
+    act(() => pushStep({}, '/history/1'));
+    await renderHistory(root, 1);
+    expect(await travel(0)).toBe('Test Item');
+    expect(window.history.state.step).toBe(step + 1);
+    expect(await travel(-1)).toBe('Test Item');
+    expect(await travel(1)).toBe('Test Item');
+
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-label^="Close Test Item"]')?.click());
+    expect(await travel(0)).toBeNull();
+    expect(window.history.state).toMatchObject({ step: step + 1 });
+    expect(window.history.state.sheet).toBeUndefined();
     host.remove();
   });
 

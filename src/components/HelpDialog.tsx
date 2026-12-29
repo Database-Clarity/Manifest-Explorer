@@ -2,6 +2,8 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { CloseIcon } from '../ui/Icons';
+import { afterPress, consumeOutsidePress } from '../ui/outsidePress';
+import { useBackDismiss } from '../utils/browserSteps';
 import styles from './HelpDialog.module.scss';
 
 export interface HelpDialogProps {
@@ -16,7 +18,7 @@ const SHORTCUTS: ReadonlyArray<readonly [string, string]> = [
   ['Enter', 'Open the selected result in a new tab'],
   ['Ctrl+Click', 'Open an in-definition link in a new tab'],
   ['Middle-click', 'Open a link in a new tab, or close a tab'],
-  ['Alt+← / Alt+→', 'Step through the active tab history/future'],
+  ['Alt+← / Alt+→', 'Step back or forward, first within the active tab'],
   ['Alt+W', 'Close the active tab'],
   ['Esc', 'Close a dialog, search focus, or the inspector'],
   ['1–6', 'Switch inspector tab'],
@@ -96,6 +98,7 @@ export function HelpDialog({ open, onClose }: HelpDialogProps): ReactNode {
   const operatorsId = useId();
 
   onCloseRef.current = onClose;
+  useBackDismiss(open, onClose);
 
   useEffect(() => {
     if (!open) {
@@ -158,7 +161,8 @@ export function HelpDialog({ open, onClose }: HelpDialogProps): ReactNode {
       className={styles.backdrop}
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) {
-          onCloseRef.current();
+          consumeOutsidePress(event.nativeEvent);
+          afterPress(event.nativeEvent, () => onCloseRef.current());
         }
       }}
     >

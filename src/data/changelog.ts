@@ -28,6 +28,33 @@ export {
 
 export const CHANGELOG: readonly ChangelogEntry[] = [
   {
+    version: '2026.12.30-1',
+    date: 'Dec 30, 2026',
+    title: 'Browser Back & phone tab list',
+    summary:
+      'Browser Back now undoes one thing at a time on both desktop and phones without leaving the site early, and phones get a full open-tabs list and first-tap search results.',
+    sections: [
+      {
+        heading: 'Browser Back',
+        items: [
+          'Your browser’s Back button or back gesture now undoes one thing at a time on both desktop and phones: an opened result, a followed link, a tab switch, Diff, Manifest History entries, and “Show in JSON” from the Overview. It leaves the site only from the first view you opened, instead of skipping entries, jumping to another tab, or leaving early.',
+          'On desktop, going back from the first entry you opened shows the full-width results list again without closing your tabs: click “Open tabs” above the results or use Forward to bring them back. Searching on desktop is not undone by Back because the results list stays in view.',
+          'Alt+Left and Alt+Right still go through the active tab’s own history first; at either end they now act as the browser’s Back and Forward instead of doing nothing.',
+          'On phones and touch screens, Back also undoes searches and closes open menus, dialogs, and images, while “← Results” still jumps straight to the results list however many links deep you are.',
+        ],
+      },
+      {
+        heading: 'Tabs, search & menus on phones',
+        items: [
+          'The cramped row of open tabs next to “← Results” is gone: tap the numbered button at the top right to open a full list with names, icons, close buttons, “Close others”, and “Close all”.',
+          'Filter the list when you have many tabs open, and reach the same button from the results list and Manifest History.',
+          'While typing a search, tapping a result opens it on the first tap instead of only closing the suggestions.',
+          'Opening the manifest version menu on phones and touch screens no longer brings up the on-screen keyboard by itself, which used to cover half the list and use up the first Back. Tap the menu’s search field to filter.',
+        ],
+      },
+    ],
+  },
+  {
     version: '2026.12.29-1',
     date: 'Dec 29, 2026',
     title: 'Rebuilt Overview tab & Inspector fixes',

@@ -118,7 +118,7 @@ export const DiffTab = memo(function DiffTab({
   const openDiffTab = useDiffBucketStore((state) => state.openDiffTab);
   const searchResults = useExplorerStore((state) => state.results);
   const pushNotice = useExplorerStore((state) => state.pushNotice);
-  const setMobileInspectorOpen = useExplorerStore((state) => state.setMobileInspectorOpen);
+  const setInspectorOpen = useExplorerStore((state) => state.setInspectorOpen);
   const mode = useSettingsStore((state) => state.explorerDiffViewMode);
   const setMode = useSettingsStore((state) => state.setExplorerDiffViewMode);
   const layout = useSettingsStore((state) => state.explorerDiffLayout);
@@ -160,7 +160,7 @@ export const DiffTab = memo(function DiffTab({
       cap: DIFF_BUCKET_BULK_CAP,
     });
     openDiffTab(true);
-    setMobileInspectorOpen(true);
+    setInspectorOpen(true);
     pushNotice({
       id: DIFF_BUCKET_NOTICE_ID,
       tone: 'info',
@@ -171,7 +171,7 @@ export const DiffTab = memo(function DiffTab({
             ? `Added ${result.addedCount} of first ${DIFF_BUCKET_BULK_CAP} results to Diff bucket`
             : `Added ${result.addedCount} ${result.addedCount === 1 ? 'result' : 'results'} to Diff bucket`,
     });
-  }, [addItems, openDiffTab, pushNotice, searchResults, setMobileInspectorOpen]);
+  }, [addItems, openDiffTab, pushNotice, searchResults, setInspectorOpen]);
   const openBucketItem = useCallback(
     (item: DiffBucketItem, inNewTab = false) => {
       onNavigateRef(

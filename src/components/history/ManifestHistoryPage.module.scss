@@ -64,7 +64,6 @@
   min-width: 0;
 }
 
-.mobileTabsButton,
 .maximizeButton {
   @include ctl.quiet-button;
   display: inline-flex;
@@ -197,16 +196,6 @@
   white-space: nowrap;
 }
 
-.mobileTabsButton {
-  min-height: 2rem;
-  border: 1px solid var(--hair);
-  border-radius: 0.25rem;
-  background: var(--raised);
-  color: var(--text);
-  font-size: 0.6875rem;
-  white-space: nowrap;
-}
-
 .overviewContent {
   display: flex;
   flex: 1 1 auto;
@@ -250,6 +239,10 @@
   min-height: 0;
   overflow: hidden;
   border-left: 1px solid var(--line);
+
+  &[hidden] {
+    display: none;
+  }
   background: var(--page);
 }
 
@@ -1263,11 +1256,6 @@
     margin-left: 0;
   }
 
-  .mobileTabsButton {
-    min-height: var(--tap);
-    padding-inline: 0.375rem;
-  }
-
   .resizeHandle {
     display: none;
   }
@@ -1297,8 +1285,8 @@
   .inspectorBar {
     height: auto;
     min-height: var(--tap);
-    gap: 0.25rem;
-    padding: 0 0.375rem;
+    justify-content: space-between;
+    padding-inline-start: 0.375rem;
   }
 
   .mobileBackButton {
@@ -1312,25 +1300,6 @@
     padding: 0 0.375rem;
     font-size: 0.75rem;
     white-space: nowrap;
-  }
-
-  .entryTabs {
-    min-height: var(--tap);
-  }
-
-  .entryTab {
-    min-height: var(--tap);
-  }
-
-  .entryTabSelect {
-    max-width: 12rem;
-    min-height: var(--tap);
-  }
-
-  .closeEntryTab {
-    width: 1.75rem;
-    height: 1.75rem;
-    margin-right: 0;
   }
 
   .entryPanel {

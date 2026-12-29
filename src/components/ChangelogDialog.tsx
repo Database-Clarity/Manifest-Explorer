@@ -16,6 +16,8 @@ import {
   KofiIcon,
   ManifestMark,
 } from '../ui/Icons';
+import { afterPress } from '../ui/outsidePress';
+import { useBackDismiss } from '../utils/browserSteps';
 import { CHANGELOG_DOCKED_EVENT } from './changelogDock';
 import styles from './ChangelogDialog.module.scss';
 
@@ -185,6 +187,8 @@ export function ChangelogDialog({
     closeTimerRef.current = window.setTimeout(finishClose, 220);
   }
 
+  useBackDismiss(open, requestClose);
+
   function handleDialogAnimationEnd(event: AnimationEvent<HTMLDivElement>): void {
     if (event.target === event.currentTarget && closeStartedRef.current) {
       finishClose();
@@ -263,7 +267,7 @@ export function ChangelogDialog({
       }`}
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) {
-          requestClose();
+          afterPress(event.nativeEvent, requestClose);
         }
       }}
     >

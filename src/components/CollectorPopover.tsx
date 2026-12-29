@@ -66,7 +66,7 @@ function CollectorPopoverBody({ open, onClose, anchorRef }: CollectorPopoverProp
 
   const openInNewTab = useExplorerStore((state) => state.openInNewTab);
   const pushNotice = useExplorerStore((state) => state.pushNotice);
-  const setMobileInspectorOpen = useExplorerStore((state) => state.setMobileInspectorOpen);
+  const setInspectorOpen = useExplorerStore((state) => state.setInspectorOpen);
 
   // Primitive selectors keep the popover render stitching cheap while still
   // tracking the active inspector definition (the store's `currentRef`).
@@ -174,7 +174,7 @@ function CollectorPopoverBody({ open, onClose, anchorRef }: CollectorPopoverProp
       { cap: items.length },
     );
     openDiffTab(true);
-    setMobileInspectorOpen(true);
+    setInspectorOpen(true);
     pushNotice({
       id: DIFF_BUCKET_NOTICE_ID,
       tone: 'info',

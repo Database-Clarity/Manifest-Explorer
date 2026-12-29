@@ -37,6 +37,7 @@ import {
   type SearchRecordSource,
   type SearchScope,
 } from '../stores/searchHistory';
+import { useBackDismiss } from '../utils/browserSteps';
 import { countQueryFilterTokens, isDeepSearchActive, stripDeepSearchPrefix } from '../utils/queryTokens';
 import {
   ArrowLeftIcon,
@@ -60,8 +61,9 @@ import {
   type SearchSuggestion,
 } from './SearchAutocomplete';
 import { SearchHistoryPopover } from './SearchHistoryPopover';
-import { consumeOutsidePress } from '../ui/Popover';
+import { afterPress, consumeOutsidePress } from '../ui/outsidePress';
 import { Select } from '../ui/Select';
+import { COVERING_QUERY } from '../ui/useMediaQuery';
 import { ManifestVersionControl } from './version/ManifestVersionControl';
 import { useChangelogDocked } from './changelogDock';
 import dockStyles from './ChangelogDock.module.scss';
@@ -257,7 +259,7 @@ export const Header = memo(function Header({
   const totalMatches = useExplorerStore((state) => state.totalMatches);
   const searching = useExplorerStore((state) => state.searching);
   const setTableFilter = useExplorerStore((state) => state.setTableFilter);
-  const setMobileInspectorOpen = useExplorerStore((state) => state.setMobileInspectorOpen);
+  const setInspectorOpen = useExplorerStore((state) => state.setInspectorOpen);
   const tables = useExplorerStore((state) => state.tables);
   const filterCatalog = useExplorerStore((state) => state.filterCatalog);
 
@@ -437,6 +439,10 @@ export const Header = memo(function Header({
   }, [searchFocused, isEmptySearch, matchingHistoryItems, suggestions, historyEntries.length]);
   const autocompleteOpen = searchFocused && !historyPopoverOpen &&
     !suggestionsDismissed && menuItems.length > 0;
+  useBackDismiss(autocompleteOpen, () => {
+    setSuggestionsDismissed(true);
+    searchInputRef.current?.blur();
+  });
   const activeSuggestionIndex =
     autocompleteOpen && suggestionIndex >= 0 && suggestionIndex < menuItems.length
       ? suggestionIndex
@@ -452,16 +458,46 @@ export const Header = memo(function Header({
       : 'Saved search — click to unsave'
     : 'Save search';
 
+  const hasTypedSearch = query.trim().length > 0;
   useEffect(() => {
     if (!isMobileViewport || !searchFocused || historyPopoverOpen) return;
-    const dismissSearch = (event: PointerEvent): void => {
-      if (!(event.target instanceof Node) || searchFieldRef.current?.contains(event.target)) return;
-      consumeOutsidePress(event);
+    let releaseResultTap: (() => void) | null = null;
+    const leaveSearch = (): void => {
+      releaseResultTap?.();
       searchInputRef.current?.blur();
     };
+    // Leaving the field shrinks the header and moves the results up, so it waits
+    // for the click. Otherwise the tap would land on a different result.
+    const letResultTapThrough = (press: PointerEvent): void => {
+      const keepFocus = (event: globalThis.MouseEvent): void => event.preventDefault();
+      window.addEventListener('mousedown', keepFocus, true);
+      window.addEventListener('click', leaveSearch, true);
+      releaseResultTap = () => {
+        window.removeEventListener('mousedown', keepFocus, true);
+        window.removeEventListener('click', leaveSearch, true);
+        releaseResultTap = null;
+      };
+      afterPress(press, (isScroll) => {
+        if (isScroll) leaveSearch();
+      });
+    };
+    const dismissSearch = (event: PointerEvent): void => {
+      // The press before this one may have ended without a click.
+      releaseResultTap?.();
+      if (!(event.target instanceof Element) || searchFieldRef.current?.contains(event.target)) return;
+      if (hasTypedSearch && event.target.closest('[id^="results-option-"]')) {
+        letResultTapThrough(event);
+        return;
+      }
+      consumeOutsidePress(event);
+      afterPress(event, leaveSearch);
+    };
     document.addEventListener('pointerdown', dismissSearch, true);
-    return () => document.removeEventListener('pointerdown', dismissSearch, true);
-  }, [isMobileViewport, searchFocused, historyPopoverOpen, searchInputRef]);
+    return () => {
+      releaseResultTap?.();
+      document.removeEventListener('pointerdown', dismissSearch, true);
+    };
+  }, [isMobileViewport, searchFocused, historyPopoverOpen, hasTypedSearch, searchInputRef]);
 
   const recordSearch = useCallback((value: string, scope: SearchScope, source: SearchRecordSource) => {
     if (!isRecordableSearch(value)) return;
@@ -536,7 +572,7 @@ export const Header = memo(function Header({
     setQuery('');
     setUndoQuery(null);
     setTableFilter('all');
-    setMobileInspectorOpen(false);
+    if (window.matchMedia(COVERING_QUERY).matches) setInspectorOpen(false);
     onNavigatePage?.('/');
   }
 
@@ -1232,7 +1268,7 @@ export const Header = memo(function Header({
             activePage={activePage}
             onNavigatePage={onNavigatePage}
             onNavigateExplorer={() => {
-              setMobileInspectorOpen(false);
+              setInspectorOpen(false);
               onNavigatePage?.('/');
             }}
             onOpenCollector={() => setMenu({ name: 'collector', source: 'brand' })}

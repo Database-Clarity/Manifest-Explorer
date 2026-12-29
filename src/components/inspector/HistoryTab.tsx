@@ -495,12 +495,7 @@ export const HistoryTab = memo(function HistoryTab({
     setExpandedVersion((current) => (current === version ? null : version));
   }, []);
   const openRelease = useCallback((version: number) => {
-    if (onOpenHistoryRelease) {
-      onOpenHistoryRelease(version, table, hash);
-      return;
-    }
-    window.history.pushState(null, '', `/history/${version}`);
-    window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }));
+    onOpenHistoryRelease?.(version, table, hash);
   }, [hash, onOpenHistoryRelease, table]);
 
   const definitionName = (currentData.displayProperties as { name?: unknown } | undefined)?.name;

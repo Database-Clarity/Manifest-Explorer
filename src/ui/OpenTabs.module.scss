@@ -1,0 +1,221 @@
+@use '../styles/controls' as ctl;
+@use '../styles/variables' as theme;
+
+.counter,
+.strip {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--text2);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+
+  @media (hover: hover) {
+    &:hover {
+      background: var(--hover);
+      color: var(--text);
+    }
+  }
+
+  &:focus-visible {
+    @include ctl.focus-ring;
+  }
+}
+
+.counter {
+  align-self: stretch;
+  min-width: 2.75rem;
+  min-height: var(--tap);
+  gap: 0.375rem;
+  padding: 0;
+
+  > b {
+    display: none;
+    font-size: 0.75rem;
+    font-weight: 500;
+  }
+
+  // Beside a phone's list there is no room for words, and there the number alone is familiar.
+  @media (min-width: 901px) {
+    padding-inline: 0.5rem;
+
+    > b {
+      display: inline;
+    }
+  }
+
+  > span {
+    display: grid;
+    box-sizing: border-box;
+    min-width: 1.375rem;
+    height: 1.375rem;
+    padding-inline: 0.125rem;
+    place-items: center;
+    border: 1.5px solid currentcolor;
+    border-radius: 0.3125rem;
+    color: var(--text);
+    font-size: 0.75rem;
+    font-weight: 700;
+    line-height: 1;
+  }
+}
+
+.strip {
+  gap: 0.1875rem;
+  min-width: 2.25rem;
+  padding: 0 0.375rem;
+  border-left: 1px solid var(--hair);
+  background: var(--col);
+  font-size: 0.6875rem;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+  overflow: hidden;
+}
+
+.head {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 0.25rem;
+
+  h2 {
+    flex: 1 1 auto;
+    min-width: 0;
+    margin: 0;
+    color: var(--text);
+    font-size: 0.8125rem;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.headAction {
+  @include ctl.quiet-button;
+  @include ctl.contain-focus-rings;
+  padding-inline: 0.5rem;
+  font-size: 0.75rem;
+}
+
+.filter {
+  @include ctl.field;
+  flex: 0 0 auto;
+  width: 100%;
+  padding-inline-end: 1.75rem;
+}
+
+.list {
+  display: grid;
+  flex: 0 1 auto;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.25rem;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  list-style: none;
+
+  &[data-wide] {
+    grid-template-columns: repeat(auto-fill, minmax(min(16rem, 100%), 1fr));
+  }
+}
+
+.tab {
+  @include ctl.contain-focus-rings;
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  border: 1px solid var(--hair);
+  border-radius: 0.25rem;
+  background: var(--col);
+
+  &[aria-current] {
+    border-color: var(--accent-ink);
+    background: var(--sel);
+  }
+}
+
+.open {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+  min-height: 2.25rem;
+  padding: 0.1875rem 0.375rem;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+
+  @include theme.mobile-or-coarse {
+    min-height: 3rem;
+  }
+
+  @media (hover: hover) {
+    &:hover {
+      background: var(--hover);
+    }
+  }
+
+  &:focus-visible {
+    @include ctl.focus-ring;
+  }
+}
+
+.icon {
+  display: grid;
+  flex: 0 0 1.75rem;
+  place-items: center;
+  color: var(--text2);
+}
+
+.text {
+  display: grid;
+  min-width: 0;
+
+  > * {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  b {
+    font-size: 0.8125rem;
+    font-weight: 600;
+  }
+
+  small {
+    color: var(--text2);
+    font-size: 0.6875rem;
+  }
+}
+
+.close {
+  @include ctl.quiet-button;
+  align-self: stretch;
+  min-width: 2rem;
+  height: auto;
+  padding: 0;
+
+  @include theme.mobile-or-coarse {
+    min-width: 2.75rem;
+  }
+}
+
+.empty {
+  margin: 0;
+  color: var(--text2);
+  font-size: 0.75rem;
+}

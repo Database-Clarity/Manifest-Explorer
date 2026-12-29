@@ -55,7 +55,8 @@ export interface HistoryWorkspaceValues {
   overviews: Record<string, HistoryOverviewWorkspace>;
   overviewWidth: number | null;
   inspectorMaximized: boolean;
-  mobileInspectorOpen: boolean;
+  /** The open entries are on screen. If not, the release changes are there alone and the tabs wait. */
+  isInspectorOpen: boolean;
 }
 
 export interface HistoryWorkspaceActions {
@@ -69,7 +70,7 @@ export interface HistoryWorkspaceActions {
   ) => void;
   setOverviewWidth: (width: number | null) => void;
   setInspectorMaximized: (maximized: boolean) => void;
-  setMobileInspectorOpen: (open: boolean) => void;
+  setInspectorOpen: (open: boolean) => void;
   reset: () => void;
 }
 
@@ -82,7 +83,7 @@ const initialValues = (): HistoryWorkspaceValues => ({
   overviews: {},
   overviewWidth: null,
   inspectorMaximized: false,
-  mobileInspectorOpen: false,
+  isInspectorOpen: false,
 });
 
 export const useHistoryWorkspaceStore = create<HistoryWorkspaceState>()((set) => ({
@@ -101,6 +102,6 @@ export const useHistoryWorkspaceStore = create<HistoryWorkspaceState>()((set) =>
     }),
   setOverviewWidth: (overviewWidth) => set({ overviewWidth }),
   setInspectorMaximized: (inspectorMaximized) => set({ inspectorMaximized }),
-  setMobileInspectorOpen: (mobileInspectorOpen) => set({ mobileInspectorOpen }),
+  setInspectorOpen: (isInspectorOpen) => set({ isInspectorOpen }),
   reset: () => set(initialValues()),
 }));

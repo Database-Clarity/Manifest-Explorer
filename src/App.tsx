@@ -18,7 +18,6 @@ import type {
   ManifestSource,
   ReverseReferenceResponse,
   SearchResultItem,
-  UnnamedMode,
   VariantItem,
 } from './types/manifest';
 import type { ChangelogDialogProps } from './components/ChangelogDialog';
@@ -29,7 +28,6 @@ import {
   findVersionByIndex,
   formatManifestVersionDate,
   hasFullArchiveManifest,
-  parseVersionIndexParam,
 } from './manifest/versionOptions';
 import { canonicalTableName, extractTableEntrySummary, getShortTableName } from './manifest/tables';
 import { useCollectorStore } from './stores/collector';
@@ -41,16 +39,19 @@ import {
   maxResultsWidth,
   useSettingsStore,
 } from './stores/settings';
+import { restoreExplorerStep, syncExplorerStep } from './stores/explorerSteps';
 import { useSearchHistoryStore } from './stores/searchHistory';
 import { Header } from './components/Header';
 import { ResultsPane } from './components/ResultsPane';
 import { StatusBar } from './components/StatusBar';
 import { TableRail } from './components/TableRail';
 import { NoticeStrip } from './ui/NoticeStrip';
+import { COVERING_QUERY, useMediaQuery } from './ui/useMediaQuery';
 import {
   checkForAppUpdate,
   startAppUpdateWatcher,
 } from './utils/appUpdate';
+import { onStep, pushStep, readStep, replaceStep, whenSettled } from './utils/browserSteps';
 import {
   LATEST_CHANGELOG_VERSION,
   hasUnseenChangelogMeta,
@@ -133,69 +134,8 @@ function initialResultLimit(isDeepSearch: boolean): number {
   return isDeepSearch ? DEFAULT_DEEP_SEARCH_LIMIT : DEFAULT_SEARCH_LIMIT;
 }
 
-interface HistoryTabState {
-  manifestExplorer: true;
-  sessionId?: string;
-  historyIndex?: number;
-  mobileInspector?: true;
-  mobileResultsBack?: true;
-  diffActive?: true;
-  versionIndex?: number | null;
-}
-
-const EXPLORER_LINK_PARAMS = ['item', 'diffBase', 'diffTarget', 'v'];
-
 function isHistoryPath(pathname: string): boolean {
   return pathname === '/history' || pathname.startsWith('/history/');
-}
-
-function explorerLocationHash(): string {
-  const { hash, search } = window.location;
-  const locationParams = new URLSearchParams(search);
-  if (!EXPLORER_LINK_PARAMS.some((name) => locationParams.has(name))) return hash;
-  const marker = hash.indexOf('?');
-  const path = (marker === -1 ? hash : hash.slice(0, marker)) || '#/';
-  const query = marker === -1 ? '' : hash.slice(marker + 1);
-  const params = new URLSearchParams(query);
-  for (const name of EXPLORER_LINK_PARAMS) {
-    const value = locationParams.get(name);
-    if (value !== null && !params.has(name)) params.set(name, value);
-  }
-  return `${path}?${params}`;
-}
-
-function buildSearchHashUrl(
-  query: string,
-  deepSearch: boolean,
-  table: string,
-  unnamedMode: UnnamedMode | undefined,
-  selectedVersionIndex: number | null,
-): string {
-  const params = new URLSearchParams();
-  if (query.length > 0) {
-    params.set('q', query);
-  }
-  if (deepSearch) {
-    params.set('deep', '1');
-  }
-  if (table.length > 0 && table !== 'all') {
-    params.set('table', table);
-  }
-  if (unnamedMode && unnamedMode !== 'auto') {
-    params.set('unnamedMode', unnamedMode);
-  }
-  if (selectedVersionIndex !== null) {
-    params.set('v', String(selectedVersionIndex));
-  }
-  const queryString = params.toString();
-  return queryString.length > 0 ? `#/?${queryString}` : '#/';
-}
-
-/** Read `v` from a hash URL (`#/?v=200`, `#/i/Table:1?v=200`). */
-function versionIndexFromHash(hash: string): number | null {
-  const marker = hash.indexOf('?');
-  if (marker === -1) return null;
-  return parseVersionIndexParam(new URLSearchParams(hash.slice(marker + 1)).get('v'));
 }
 
 function manifestBootKey(
@@ -398,13 +338,10 @@ export function App(): ReactNode {
   const detailSeqRef = useRef(0);
   const tableLoadsInFlight = useRef(new Set<string>());
   const initialUrlHydratedRef = useRef(false);
-  const applyingPopStateRef = useRef(false);
-  const lastHandledHashRef = useRef('');
   const lastSearchKeyRef = useRef('');
   const lastBaseKeyRef = useRef('');
   const lastResultLimitRef = useRef<number | null>(null);
   const lastLimitSearchKeyRef = useRef('');
-  const maxPushedBySessionRef = useRef(new Map<string, number>());
   const queryHistoryTimerRef = useRef<number | null>(null);
 
   const [helpOpen, setHelpOpen] = useState(false);
@@ -429,11 +366,7 @@ export function App(): ReactNode {
     loading: boolean;
     error: string | null;
   }>({ versions: null, loading: false, error: null });
-  const [isNarrowLayout, setIsNarrowLayout] = useState(
-    () =>
-      typeof window !== 'undefined' &&
-      window.matchMedia('(max-width: 900px)').matches,
-  );
+  const isNarrowLayout = useMediaQuery(COVERING_QUERY);
   const workspaceRef = useRef<HTMLElement | null>(null);
   const resultsPaneRef = useRef<HTMLElement | null>(null);
   const [workspaceWidth, setWorkspaceWidth] = useState(
@@ -536,8 +469,9 @@ export function App(): ReactNode {
   );
   const historyIndex = useExplorerStore((s) => s.historyIndex);
   const activeTab = useExplorerStore((s) => s.activeTab);
-  const mobileInspectorOpen = useExplorerStore((s) => s.mobileInspectorOpen);
+  const isInspectorOpen = useExplorerStore((s) => s.isInspectorOpen);
   const diffTabOpen = useDiffBucketStore((s) => s.diffTabOpen);
+  const collectMode = useCollectorStore((s) => s.collectMode);
   const diffTabActive = useDiffBucketStore((s) => s.diffTabActive);
   const diffBucketItems = useDiffBucketStore((s) => s.items);
   const diffBaseKey = useDiffBucketStore((s) => s.baseKey);
@@ -558,13 +492,10 @@ export function App(): ReactNode {
   const inspectorMaximized = useExplorerStore((s) => s.inspectorMaximized);
   const activeSessionIndex = useExplorerStore((s) => s.activeSessionIndex);
   const jumpToHistoryIndex = useExplorerStore((s) => s.jumpToHistoryIndex);
-  const restoreHistoryPoint = useExplorerStore((s) => s.restoreHistoryPoint);
   const closeInspector = useExplorerStore((s) => s.closeInspector);
-  const setMobileInspectorOpen = useExplorerStore((s) => s.setMobileInspectorOpen);
+  const setInspectorOpen = useExplorerStore((s) => s.setInspectorOpen);
   const setActiveTab = useExplorerStore((s) => s.setActiveTab);
   const pushNotice = useExplorerStore((s) => s.pushNotice);
-  const hydrateFromHashUrl = useExplorerStore((s) => s.hydrateFromHashUrl);
-  const buildHashUrl = useExplorerStore((s) => s.buildHashUrl);
 
   const [resultLimit, setResultLimit] = useState(() => {
     const { query, deepSearch: enabled } = useExplorerStore.getState();
@@ -579,19 +510,11 @@ export function App(): ReactNode {
   const selectHistoryVersion = useCallback((index: number, replace = false) => {
     const path = `/history/${index}`;
     if (window.location.pathname === path) return;
-    const currentState =
-      isHistoryPath(window.location.pathname) &&
-      window.history.state && typeof window.history.state === 'object'
-        ? (window.history.state as Record<string, unknown>)
-        : {};
-    const { historyDiffSheet: _historyDiffSheet, ...nextState } = currentState;
-    const historyState = Object.keys(nextState).length > 0 ? nextState : null;
-    if (replace) {
-      window.history.replaceState(historyState, '', path);
-    } else {
-      window.history.pushState(historyState, '', path);
-    }
-    setPathname(window.location.pathname);
+    whenSettled(() => {
+      if (replace) replaceStep({}, path);
+      else pushStep({}, path);
+      setPathname(path);
+    });
   }, []);
 
   const currentRef: DefinitionRef | null = useMemo(
@@ -611,6 +534,7 @@ export function App(): ReactNode {
       activeEntry?.icon,
     ],
   );
+  const isInspectorShown = !isHistoryRoute && isInspectorOpen && Boolean(currentRef || diffTabOpen);
 
   // Inspector detail states
   const [detail, setDetail] = useState<DefinitionDetailPayload | null>(null);
@@ -685,260 +609,97 @@ export function App(): ReactNode {
     void loadHistoryVersions();
   }, [loadHistoryVersions]);
 
-  const syncBrowserHistory = useCallback((mode: 'replace' | 'push', fromResults = false) => {
+  /** Without a mode, the explorer decides whether its view is a new step. */
+  const syncBrowserHistory = useCallback((mode?: 'replace' | 'push') => {
     cancelPendingQueryHistory();
-    if (isHistoryPath(window.location.pathname)) return;
-    const st = useExplorerStore.getState();
-    const nextHash =
-      isNarrowLayout && !st.mobileInspectorOpen
-        ? buildSearchHashUrl(
-            st.query,
-            st.deepSearch,
-            st.filters.table,
-            st.filters.unnamedMode,
-            st.selectedVersionIndex,
-          )
-        : st.buildHashUrl();
-    const active =
-      st.activeSessionIndex >= 0 ? st.sessions[st.activeSessionIndex] : undefined;
-    const previousState = window.history.state as HistoryTabState | null;
-    const historyState: HistoryTabState = {
-      manifestExplorer: true,
-      versionIndex: st.selectedVersionIndex,
-    };
-    if (active && (!isNarrowLayout || st.mobileInspectorOpen)) {
-      historyState.sessionId = active.id;
-      historyState.historyIndex = active.historyIndex;
-    }
-    if (st.mobileInspectorOpen) {
-      historyState.mobileInspector = true;
-      if (fromResults || (mode === 'replace' && previousState?.mobileResultsBack)) {
-        historyState.mobileResultsBack = true;
-      }
-    }
-    if (useDiffBucketStore.getState().diffTabActive) historyState.diffActive = true;
-
-    if (active) {
-      if (isNarrowLayout && mode === 'replace') {
-        // Mobile navigation stays on one inspector history entry, so those
-        // replaced tab-history points are not browser-history destinations.
-        maxPushedBySessionRef.current.delete(active.id);
-      } else if (mode === 'push') {
-        maxPushedBySessionRef.current.set(active.id, active.historyIndex);
-      } else if (!maxPushedBySessionRef.current.has(active.id)) {
-        maxPushedBySessionRef.current.set(active.id, active.historyIndex);
-      }
-    }
-
-    lastHandledHashRef.current = nextHash;
-    const url = new URL(window.location.href);
-    for (const name of EXPLORER_LINK_PARAMS) url.searchParams.delete(name);
-    url.hash = nextHash;
-    if (mode === 'push') {
-      window.history.pushState(historyState, '', url);
-    } else {
-      window.history.replaceState(historyState, '', url);
-    }
+    if (!isHistoryPath(window.location.pathname)) syncExplorerStep(isNarrowLayout, mode);
   }, [isNarrowLayout, cancelPendingQueryHistory]);
 
   const navigatePage = useCallback((path: '/' | '/history') => {
     if (window.location.pathname === path) return;
-    if (path === '/history') syncBrowserHistory('replace');
-    window.history.pushState(null, '', path);
-    if (path === '/') syncBrowserHistory('replace');
-    setPathname(path);
+    whenSettled(() => {
+      if (path === '/history') syncBrowserHistory();
+      pushStep({}, path);
+      if (path === '/') syncBrowserHistory();
+      setPathname(path);
+    });
   }, [syncBrowserHistory]);
 
   const navigateExplorerDefinition = useCallback((table: string, hash: number) => {
     openInNewTab({ table: canonicalTableName(normalizeTableName(table)), hash });
-    if (isHistoryPath(window.location.pathname)) {
-      navigatePage('/');
-    } else {
-      syncBrowserHistory('replace');
-    }
-  }, [navigatePage, openInNewTab, syncBrowserHistory]);
+    navigatePage('/');
+  }, [navigatePage, openInNewTab]);
 
   const handleOpenHistoryRelease = useCallback((versionIndex: number) => {
     flushActiveInspectorDomScroll();
-    syncBrowserHistory('replace');
-    useHistoryWorkspaceStore.getState().setMobileInspectorOpen(false);
+    syncBrowserHistory();
+    if (isNarrowLayout) useHistoryWorkspaceStore.getState().setInspectorOpen(false);
     selectHistoryVersion(versionIndex);
-  }, [selectHistoryVersion, syncBrowserHistory]);
+  }, [isNarrowLayout, selectHistoryVersion, syncBrowserHistory]);
 
-  const handleCloseMobileInspector = useCallback(() => {
-    flushActiveInspectorDomScroll();
-    const state = window.history.state as HistoryTabState | null;
-    if (state?.mobileResultsBack) {
-      window.history.back();
-      return;
-    }
-    setMobileInspectorOpen(false);
-    syncBrowserHistory('replace');
-  }, [setMobileInspectorOpen, syncBrowserHistory]);
+  /** A jump into another subtab, so Back returns to the one it started from. */
+  const handleShowInTab = useCallback((tab: InspectorTab) => {
+    if (useExplorerStore.getState().activeTab === tab) return;
+    setActiveTab(tab);
+    syncBrowserHistory('push');
+  }, [setActiveTab, syncBrowserHistory]);
 
   const handleOpenDiffFromMenu = useCallback(() => {
     const diffStore = useDiffBucketStore.getState();
     const stayingOnResults = isNarrowLayout && diffStore.items.length < 2;
     if (!stayingOnResults) flushActiveInspectorDomScroll();
     diffStore.openDiffTab(!stayingOnResults);
-    setMobileInspectorOpen(!stayingOnResults);
+    setInspectorOpen(!stayingOnResults);
     if (isHistoryPath(window.location.pathname)) navigatePage('/');
-  }, [isNarrowLayout, navigatePage, setMobileInspectorOpen]);
+  }, [isNarrowLayout, navigatePage, setInspectorOpen]);
 
   /**
    * Query keystrokes only rewrite the hash once typing settles. Any other URL
    * change calls `syncBrowserHistory` directly, which cancels this timer and
    * writes the current query immediately, so the address bar is never stale.
    */
-  const scheduleQueryHistorySync = useCallback(() => {
+  const scheduleQueryHistorySync = useCallback((delay: number) => {
     cancelPendingQueryHistory();
     queryHistoryTimerRef.current = window.setTimeout(() => {
       queryHistoryTimerRef.current = null;
-      syncBrowserHistory('replace');
-    }, 400);
+      syncBrowserHistory();
+    }, delay);
   }, [cancelPendingQueryHistory, syncBrowserHistory]);
 
   useEffect(() => () => cancelPendingQueryHistory(), [cancelPendingQueryHistory]);
 
+  // Open what the URL asks for.
   useEffect(() => {
-    const media = window.matchMedia('(max-width: 900px)');
-    const updateLayout = (): void => setIsNarrowLayout(media.matches);
-    updateLayout();
-    media.addEventListener('change', updateLayout);
-    return () => media.removeEventListener('change', updateLayout);
-  }, []);
-
-  // Hydrate initial URL hash & unify browser back/forward with the tab's history/future
-  useEffect(() => {
-    if (!initialUrlHydratedRef.current) {
-      initialUrlHydratedRef.current = true;
-      if (!isHistoryPath(window.location.pathname)) {
-        const hash = explorerLocationHash();
-        if (hash) hydrateFromHashUrl(hash);
-        syncBrowserHistory('replace');
-      }
-    }
-
-    let popTimer: number | null = null;
-
-    const onPopState = (event: PopStateEvent): void => {
-      setPathname(window.location.pathname);
-      cancelPendingQueryHistory();
-      if (popTimer !== null) window.clearTimeout(popTimer);
-      if (isHistoryPath(window.location.pathname)) {
-        popTimer = null;
-        applyingPopStateRef.current = false;
-        return;
-      }
-      const isMobile = window.matchMedia('(max-width: 900px)').matches;
-      flushActiveInspectorDomScroll();
-
-      lastHandledHashRef.current = window.location.hash;
-      applyingPopStateRef.current = true;
-
-      const state = event.state as HistoryTabState | null;
-      if (!state?.manifestExplorer) {
-        hydrateFromHashUrl(explorerLocationHash());
-      } else {
-        if (isMobile && !state.mobileInspector) {
-          // Results and inspector entries share the same workspace and tab group.
-          setMobileInspectorOpen(false);
-        } else {
-          const restored = !state.sessionId || (typeof state.historyIndex === 'number' &&
-            restoreHistoryPoint(state.sessionId, state.historyIndex));
-          if (!restored) {
-            hydrateFromHashUrl(explorerLocationHash());
-          } else {
-            const diff = useDiffBucketStore.getState();
-            if (state.diffActive) diff.openDiffTab();
-            else diff.blurDiffTab();
-            if (isMobile) setMobileInspectorOpen(true);
-          }
-        }
-
-        // Restore the pinned archive version with the rest of this history
-        // point so browser Back/Forward walks manifest versions too. Entries
-        // written before version switching existed fall back to the URL.
-        const nextVersion =
-          state.versionIndex === undefined
-            ? versionIndexFromHash(window.location.hash)
-            : state.versionIndex;
-        if (nextVersion !== useExplorerStore.getState().selectedVersionIndex) {
-          setSelectedVersionIndex(nextVersion);
-        }
-      }
-
-      // Keep popstate guard active past Chromium's trailing macrotask hashchange event.
-      popTimer = window.setTimeout(() => {
-        popTimer = null;
-        applyingPopStateRef.current = false;
-      }, 50);
-    };
-
-    const onHashChange = (): void => {
-      if (
-        isHistoryPath(window.location.pathname) ||
-        applyingPopStateRef.current ||
-        window.location.hash === lastHandledHashRef.current
-      ) {
-        return;
-      }
-      lastHandledHashRef.current = window.location.hash;
-      hydrateFromHashUrl(explorerLocationHash());
-    };
-
-    window.addEventListener('popstate', onPopState);
-    window.addEventListener('hashchange', onHashChange);
-    return () => {
-      if (popTimer !== null) {
-        window.clearTimeout(popTimer);
-      }
-      window.removeEventListener('popstate', onPopState);
-      window.removeEventListener('hashchange', onHashChange);
-    };
-  }, [
-    cancelPendingQueryHistory,
-    hydrateFromHashUrl,
-    restoreHistoryPoint,
-    setMobileInspectorOpen,
-    setSelectedVersionIndex,
-    syncBrowserHistory,
-  ]);
-
-  // Keep URL hash synchronized without clobbering pushed tab history entries
-  useEffect(() => {
-    if (isHistoryRoute) return;
-    if (applyingPopStateRef.current) {
+    if (initialUrlHydratedRef.current) return;
+    initialUrlHydratedRef.current = true;
+    if (isHistoryPath(window.location.pathname)) {
+      replaceStep(readStep() ?? {});
       return;
     }
-    const nextHash = isNarrowLayout && !mobileInspectorOpen
-      ? buildSearchHashUrl(
-          useExplorerStore.getState().query,
-          deepSearch,
-          filters.table,
-          filters.unnamedMode,
-          selectedVersionIndex,
-        )
-      : buildHashUrl();
-    if (window.location.hash !== nextHash) {
-      syncBrowserHistory('replace');
-    }
+    restoreExplorerStep(isNarrowLayout);
+  }, [isNarrowLayout]);
+
+  // Every change of what the explorer shows ends up in the browser history here.
+  useEffect(() => {
+    if (!isHistoryRoute) syncBrowserHistory();
   }, [
     isHistoryRoute,
     sessionsCount,
     activeSessionIndex,
     activeEntry,
     historyIndex,
+    activeTab,
     deepSearch,
     filters.table,
     filters.unnamedMode,
+    collectMode,
+    diffTabOpen,
     diffTabActive,
     diffBaseKey,
     diffTargetKey,
     isNarrowLayout,
-    mobileInspectorOpen,
+    isInspectorOpen,
     selectedVersionIndex,
-    buildHashUrl,
     syncBrowserHistory,
   ]);
 
@@ -985,10 +746,10 @@ export function App(): ReactNode {
       }
       if (queryChanged) {
         if (state.query.length === 0) {
-          // Clearing is an explicit action; drop the pending write and update now.
-          syncBrowserHistory('replace');
+          // Clearing is an explicit action, often together with other filters.
+          scheduleQueryHistorySync(0);
         } else {
-          scheduleQueryHistorySync();
+          scheduleQueryHistorySync(400);
         }
       }
     });
@@ -999,7 +760,33 @@ export function App(): ReactNode {
         searchDebounceRef.current = null;
       }
     };
-  }, [commitSearch, isHistoryRoute, setSearching, syncBrowserHistory, scheduleQueryHistorySync]);
+  }, [commitSearch, isHistoryRoute, setSearching, scheduleQueryHistorySync]);
+
+  // Browser Back and Forward, and hashes edited by hand.
+  useEffect(() => {
+    const restore = (): void => {
+      cancelPendingQueryHistory();
+      flushActiveInspectorDomScroll();
+      restoreExplorerStep(window.matchMedia(COVERING_QUERY).matches);
+      commitSearch();
+    };
+    const stopSteps = onStep((event) => {
+      setPathname(window.location.pathname);
+      if (isHistoryPath(window.location.pathname)) return;
+      if (event === 'moved') restore();
+      else syncBrowserHistory();
+    });
+    const onHashChange = (): void => {
+      // Entries with a step number are the app's own.
+      if (isHistoryPath(window.location.pathname) || readStep()?.step !== undefined) return;
+      restore();
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => {
+      stopSteps();
+      window.removeEventListener('hashchange', onHashChange);
+    };
+  }, [cancelPendingQueryHistory, commitSearch, syncBrowserHistory]);
 
   // Worker subscriptions + boot
   const manifestBootRef = useRef<ManifestBootRecord | null>(null);
@@ -2276,28 +2063,28 @@ export function App(): ReactNode {
         );
       }
 
-      const wasMobileInspectorOpen = useExplorerStore.getState().mobileInspectorOpen;
-      const fromResults = isNarrowLayout && !wasMobileInspectorOpen;
-      if (fromResults) syncBrowserHistory('replace');
-      flushActiveInspectorDomScroll();
       const rawFilter = item.deepMatch && appliedSearch
         ? stripDeepSearchPrefix(appliedSearch.query).trim()
         : undefined;
 
-      // Clicking any entry in the searchable results pane always opens a new tab on Pretty.
-      openInNewTab(
-        {
-          table: item.table,
-          hash: item.hash,
-          label: item.name || undefined,
-          icon: item.icon,
-        },
-        true,
-        rawFilter && rawFilter.length > 0 ? rawFilter : undefined,
-      );
-      syncBrowserHistory(fromResults ? 'push' : 'replace', fromResults);
+      whenSettled(() => {
+        // The search may still be on its way into the history.
+        syncBrowserHistory();
+        flushActiveInspectorDomScroll();
+        // Clicking any entry in the searchable results pane always opens a new tab on Pretty.
+        openInNewTab(
+          {
+            table: item.table,
+            hash: item.hash,
+            label: item.name || undefined,
+            icon: item.icon,
+          },
+          true,
+          rawFilter && rawFilter.length > 0 ? rawFilter : undefined,
+        );
+      });
     },
-    [isNarrowLayout, openInNewTab, pushNotice, syncBrowserHistory],
+    [openInNewTab, pushNotice, syncBrowserHistory],
   );
 
   const handleNavigateRef = useCallback(
@@ -2305,95 +2092,18 @@ export function App(): ReactNode {
       flushActiveInspectorDomScroll();
       // Following links in the Overview keeps showing overviews.
       const tab = useExplorerStore.getState().activeTab === 'overview' ? 'overview' : undefined;
-
-      if (inNewTab) {
-        openInNewTab(ref, true, undefined, tab);
-        syncBrowserHistory('replace');
-        return;
-      }
-
-      const prevState = useExplorerStore.getState();
-      const prevActive =
-        prevState.activeSessionIndex >= 0
-          ? prevState.sessions[prevState.activeSessionIndex]
-          : undefined;
-      const prevHistoryIndex = prevActive?.historyIndex ?? -1;
-
-      if (prevActive) {
-        const curHist = window.history.state as Partial<HistoryTabState> | null;
-        if (
-          !curHist?.manifestExplorer ||
-          curHist.sessionId !== prevActive.id ||
-          curHist.historyIndex !== prevActive.historyIndex
-        ) {
-          syncBrowserHistory('replace');
-        }
-      }
-
-      navigateInTab(ref, undefined, tab);
-
-      const nextState = useExplorerStore.getState();
-      const nextActive =
-        nextState.activeSessionIndex >= 0
-          ? nextState.sessions[nextState.activeSessionIndex]
-          : undefined;
-
-      if (
-        !isNarrowLayout &&
-        nextActive &&
-        prevActive &&
-        nextActive.id === prevActive.id &&
-        nextActive.historyIndex !== prevHistoryIndex
-      ) {
-        syncBrowserHistory('push');
-      } else {
-        syncBrowserHistory('replace');
-      }
+      if (inNewTab) openInNewTab(ref, true, undefined, tab);
+      else navigateInTab(ref, undefined, tab);
     },
-    [isNarrowLayout, navigateInTab, openInNewTab, syncBrowserHistory],
+    [navigateInTab, openInNewTab],
   );
 
-  // Unified Back / Forward / Timeline Jump — keeps browser history cursor in lockstep
   const handleJumpToHistoryIndex = useCallback(
-    (targetIdx: number) => {
-      const st = useExplorerStore.getState();
-      const active =
-        st.activeSessionIndex >= 0 ? st.sessions[st.activeSessionIndex] : undefined;
-      if (
-        !active ||
-        targetIdx < 0 ||
-        targetIdx >= active.history.length ||
-        targetIdx === active.historyIndex
-      ) {
-        return;
-      }
-
+    (index: number) => {
       flushActiveInspectorDomScroll();
-
-      if (isNarrowLayout) {
-        if (jumpToHistoryIndex(targetIdx)) {
-          syncBrowserHistory('replace');
-        }
-        return;
-      }
-
-      const curHist = window.history.state as Partial<HistoryTabState> | null;
-      const maxPushed = maxPushedBySessionRef.current.get(active.id) ?? -1;
-      if (
-        curHist?.manifestExplorer &&
-        curHist.sessionId === active.id &&
-        curHist.historyIndex === active.historyIndex &&
-        targetIdx <= maxPushed
-      ) {
-        window.history.go(targetIdx - active.historyIndex);
-        return;
-      }
-
-      if (jumpToHistoryIndex(targetIdx)) {
-        syncBrowserHistory('replace');
-      }
+      jumpToHistoryIndex(index);
     },
-    [isNarrowLayout, jumpToHistoryIndex, syncBrowserHistory],
+    [jumpToHistoryIndex],
   );
 
   const handleNavigateBack = useCallback(() => {
@@ -2401,9 +2111,10 @@ export function App(): ReactNode {
     const active =
       st.activeSessionIndex >= 0 ? st.sessions[st.activeSessionIndex] : undefined;
     if (!active || active.historyIndex <= 0) {
-      return;
+      return false;
     }
     handleJumpToHistoryIndex(active.historyIndex - 1);
+    return true;
   }, [handleJumpToHistoryIndex]);
 
   const handleNavigateForward = useCallback(() => {
@@ -2411,9 +2122,10 @@ export function App(): ReactNode {
     const active =
       st.activeSessionIndex >= 0 ? st.sessions[st.activeSessionIndex] : undefined;
     if (!active || active.historyIndex >= active.history.length - 1) {
-      return;
+      return false;
     }
     handleJumpToHistoryIndex(active.historyIndex + 1);
+    return true;
   }, [handleJumpToHistoryIndex]);
 
   const handleOpenHelp = useCallback(() => setHelpOpen(true), []);
@@ -2458,9 +2170,8 @@ export function App(): ReactNode {
     (index: number) => {
       flushActiveInspectorDomScroll();
       switchSession(index);
-      syncBrowserHistory('replace');
     },
-    [switchSession, syncBrowserHistory],
+    [switchSession],
   );
 
   const handleResultKey = useCallback((key: string): boolean => {
@@ -2517,26 +2228,25 @@ export function App(): ReactNode {
         return;
       }
 
+      const { diffTabActive: liveDiffTabActive } = useDiffBucketStore.getState();
+      const isEntryShown = isInspectorShown && !liveDiffTabActive;
+
+      // At either end of a tab's own history, the browser goes on to the view before or after it.
       if (!interactive && event.altKey && event.key === 'ArrowLeft') {
-        event.preventDefault();
-        handleNavigateBack();
+        if (isEntryShown && handleNavigateBack()) event.preventDefault();
         return;
       }
 
       if (!interactive && event.altKey && event.key === 'ArrowRight') {
-        event.preventDefault();
-        handleNavigateForward();
+        if (isEntryShown && handleNavigateForward()) event.preventDefault();
         return;
       }
 
-      const { diffTabOpen: liveDiffTabOpen, diffTabActive: liveDiffTabActive } =
-        useDiffBucketStore.getState();
-
-      if (event.altKey && event.key.toLowerCase() === 'w' && (currentRef || liveDiffTabOpen)) {
+      if (event.altKey && event.key.toLowerCase() === 'w' && isInspectorShown) {
         event.preventDefault();
         if (liveDiffTabActive) {
           useDiffBucketStore.getState().closeDiffTab();
-          if (sessionsCount === 0) setMobileInspectorOpen(false);
+          if (sessionsCount === 0) setInspectorOpen(false);
         } else if (sessionsCount > 1) {
           closeSession(activeSessionIndex);
         } else {
@@ -2589,9 +2299,10 @@ export function App(): ReactNode {
           setHelpOpen(false);
           return;
         }
+        if (!isInspectorShown) return;
         if (liveDiffTabActive) {
           useDiffBucketStore.getState().closeDiffTab();
-          if (sessionsCount === 0) setMobileInspectorOpen(false);
+          if (sessionsCount === 0) setInspectorOpen(false);
         } else if (currentRef) {
           closeInspector();
         }
@@ -2604,7 +2315,7 @@ export function App(): ReactNode {
         return;
       }
 
-      if (currentRef && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (currentRef && isEntryShown && !event.ctrlKey && !event.metaKey && !event.altKey) {
         const digit = Number(event.key);
         if (digit >= 1 && digit <= TAB_KEYS.length) {
           const tab = TAB_KEYS[digit - 1];
@@ -2670,19 +2381,19 @@ export function App(): ReactNode {
     handleResultKey,
     helpOpen,
     isHistoryRoute,
+    isInspectorShown,
     pushNotice,
     sessionsCount,
     setActiveTab,
-    setMobileInspectorOpen,
+    setInspectorOpen,
   ]);
 
   // The inspector owns the leftover width on desktop, so the results list keeps
   // its own persisted width and never shrinks when the tables rail opens.
-  const inspectorOpen = Boolean(currentRef || diffTabOpen);
   const effectiveRailWidth = railCollapsed ? 16 : railWidth;
   const resultsMaxWidth = maxResultsWidth(workspaceWidth, effectiveRailWidth);
   const renderedResultsWidth = clampResultsWidth(resultsWidth, resultsMaxWidth);
-  const resultsOwnedWidth = !isNarrowLayout && inspectorOpen && !inspectorMaximized;
+  const resultsOwnedWidth = !isNarrowLayout && isInspectorShown && !inspectorMaximized;
 
   return (
     <div className={styles.shell}>
@@ -2774,9 +2485,7 @@ export function App(): ReactNode {
               onLoadAllTables={handleLoadAllTables}
             />
 
-            {(isNarrowLayout
-              ? !mobileInspectorOpen
-              : !inspectorMaximized) && (
+            {!(isInspectorShown && (isNarrowLayout || inspectorMaximized)) && (
               <ResultsPane
                 paneRef={resultsPaneRef}
                 width={renderedResultsWidth}
@@ -2794,7 +2503,7 @@ export function App(): ReactNode {
               />
             )}
 
-            {(currentRef || diffTabOpen) && (!isNarrowLayout || mobileInspectorOpen) && (
+            {isInspectorShown && (
               <Suspense fallback={null}>
                 <LazyDefinitionInspector
                   width={renderedResultsWidth}
@@ -2840,7 +2549,7 @@ export function App(): ReactNode {
                   onLoadPriorityTable={handleLoadTable}
                   onRetry={handleRetryDetail}
                   onOpenHistoryRelease={handleOpenHistoryRelease}
-                  onCloseMobileInspector={handleCloseMobileInspector}
+                  onShowInTab={handleShowInTab}
                   selectedVersionIndex={selectedVersionIndex}
                   selectedVersionDate={selectedVersionDate}
                   onReturnToLive={handleReturnToLiveManifest}

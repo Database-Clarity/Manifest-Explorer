@@ -22,7 +22,7 @@ describe('shared Explorer links', () => {
 
     expect(useExplorerStore.getState()).toMatchObject({
       query: 'accuracy',
-      mobileInspectorOpen: true,
+      isInspectorOpen: true,
       history: [{ table: 'DestinyStatDefinition', hash: 1 }],
     });
     expect(useDiffBucketStore.getState()).toMatchObject({

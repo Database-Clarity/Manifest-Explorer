@@ -249,6 +249,28 @@ describe('Select', () => {
     expect(document.querySelector('[data-select-popup]')).toBeNull();
   });
 
+  it.each(['touch', 'mouse', 'keyboard'])('focuses its search unless opened by touch (%s)', (input) => {
+    renderSelect({ searchable: true });
+    const press = (pointerType: string) => Object.assign(
+      new MouseEvent('pointerdown', { bubbles: true }),
+      { pointerType },
+    );
+    if (input === 'keyboard') {
+      // An earlier touch no longer counts.
+      act(() => { trigger().dispatchEvent(press('touch')); });
+      dispatchKey(trigger(), 'Enter');
+    } else {
+      act(() => { trigger().dispatchEvent(press(input)); trigger().click(); });
+    }
+    const search = document.querySelector('[data-select-search]');
+    expect(search).not.toBeNull();
+    expect(document.activeElement === search).toBe(input !== 'touch');
+    // A press in the field may move the cursor there.
+    const mouseDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    search?.dispatchEvent(mouseDown);
+    expect(mouseDown.defaultPrevented).toBe(false);
+  });
+
   it('lets Home and End edit a searchable select without changing the highlighted option', () => {
     renderSelect({
       value: 'stable',

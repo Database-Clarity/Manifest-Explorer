@@ -184,7 +184,7 @@ describe('Header search history menu', () => {
     expect(close.isConnected).toBe(false);
   });
 
-  it('keeps mobile History and suggestions exclusive, with a dismissal-only outside press', () => {
+  it('keeps mobile History and suggestions exclusive, and lets only a result take an outside press', () => {
     vi.stubGlobal('matchMedia', (media: string) => ({
       matches: media === '(max-width: 700px)',
       addEventListener: noop,
@@ -213,15 +213,37 @@ describe('Header search history menu', () => {
     outside.addEventListener('click', activate);
     document.body.append(outside);
     act(() => field.focus());
-    const press = () => outside.dispatchEvent(new MouseEvent('pointerdown', {
-      bubbles: true,
-      cancelable: true,
-    }));
+    const press = (pointerType = 'mouse') => outside.dispatchEvent(Object.assign(
+      new MouseEvent('pointerdown', { bubbles: true, cancelable: true }),
+      { pointerId: 1, pointerType },
+    ));
+    const move = (type: string, x: number, y: number) => window.dispatchEvent(Object.assign(
+      new MouseEvent(type, { clientX: x, clientY: y }),
+      { pointerId: 1 },
+    ));
     act(() => { press(); outside.click(); });
     expect(activate).not.toHaveBeenCalled();
     expect(document.activeElement).not.toBe(field);
     act(() => { press(); outside.click(); });
     expect(activate).toHaveBeenCalledOnce();
+
+    outside.id = 'results-option-0';
+    act(() => field.focus());
+    act(() => { press(); });
+    expect(document.activeElement).toBe(field);
+    act(() => outside.click());
+    expect(activate).toHaveBeenCalledTimes(2);
+    expect(document.activeElement).not.toBe(field);
+
+    act(() => field.focus());
+    // Android's Back swipe closes the suggestions itself.
+    act(() => { press('touch'); move('pointermove', 40, 2); move('pointercancel', 0, 0); });
+    expect(document.activeElement).toBe(field);
+    // Nothing is left of that press when the next one lands in the field.
+    act(() => { field.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true })); field.click(); });
+    expect(document.activeElement).toBe(field);
+    act(() => { press('touch'); move('pointermove', 2, -40); move('pointercancel', 0, 0); });
+    expect(document.activeElement).not.toBe(field);
     outside.remove();
   });
 

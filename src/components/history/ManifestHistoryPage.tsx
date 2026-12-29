@@ -60,9 +60,23 @@ import {
   MinimizeIcon,
 } from '../../ui/Icons';
 import { ClearSearchInput } from '../../ui/ClearSearchInput';
+import { OpenTabs } from '../../ui/OpenTabs';
 import { Select } from '../../ui/Select';
 import { getTierColorVar } from '../../ui/rarity';
 import { activateOnMiddleClick, preventMiddleClickAutoScroll } from '../middleClick';
+import {
+  nearestView,
+  onStep,
+  passOver,
+  previousStep,
+  pushStep,
+  readStep,
+  replaceStep,
+  stepAt,
+  travelBy,
+  whenSettled,
+  type StepState,
+} from '../../utils/browserSteps';
 import { scrollTabIntoView } from '../../utils/scrollTabIntoView';
 import {
   formatBucketEntryCount,
@@ -83,6 +97,54 @@ export interface ManifestHistoryPageProps {
 
 type ChangeKind = keyof ReleaseTableChanges;
 type ChangedEntry = HistoryWorkspaceEntry;
+
+/**
+ * An entry opens one step further than its release: over it on phones, beside it
+ * on wide screens. There it stays open when another release is chosen, and that
+ * release's own step has it too.
+ */
+interface HistoryStep extends StepState {
+  sheet?: { key: string; releaseStep: number };
+}
+
+/** Record the open entry in the browser history. `isKept`: it was on screen before this step. */
+function syncSheetStep(isKept = false): void {
+  const { tabs, activeKey, isInspectorOpen } = useHistoryWorkspaceStore.getState();
+  if (readStep()?.step === undefined) replaceStep(readStep() ?? {});
+  const { step: current = 0, overlays = 0, sheet: from } = readStep<HistoryStep>() ?? {};
+  if (!isInspectorOpen || activeKey === null || from?.key === activeKey) return;
+  const at = current - overlays;
+  const sheet = { key: activeKey, releaseStep: from?.releaseStep ?? at };
+  if (isKept && !from) {
+    replaceStep({ sheet });
+    return;
+  }
+  const isFromClosed = from !== undefined && !tabs.some(({ key }) => key === from.key);
+  // Going down to an open tab would make Back skip the one that is on screen now.
+  const near = (isFromClosed ? [nearestView(at, -1), nearestView(at, 1)] : [nearestView(at, 1)])
+    .find((step) => stepAt<HistoryStep>(step)?.sheet?.key === activeKey);
+  if (near !== undefined) travelBy(near - current);
+  else if (isFromClosed) replaceStep({ sheet });
+  else pushStep({ sheet });
+}
+
+/** Show what the current browser history entry stands for, after Back or Forward. */
+function restoreSheetStep(): void {
+  const { tabs, setTabs, setInspectorOpen } = useHistoryWorkspaceStore.getState();
+  const isOpen = (sheet: HistoryStep['sheet']): boolean => tabs.some(({ key }) => key === sheet?.key);
+  // A step that is also its release's own still has that to show.
+  const isClosed = ({ sheet, step }: HistoryStep): boolean =>
+    sheet !== undefined && sheet.releaseStep !== step && !isOpen(sheet);
+  const state = readStep<HistoryStep>() ?? {};
+  // With that entry gone, the step behind it may only repeat what is on screen.
+  const shown = stepAt<HistoryStep>(previousStep())?.sheet;
+  const isRepeat = ({ sheet }: HistoryStep): boolean =>
+    sheet !== undefined && sheet.key === shown?.key && sheet.releaseStep === shown.releaseStep;
+  if (isClosed(state) && (passOver((step) => isClosed(step) || isRepeat(step)) || passOver(isClosed))) return;
+  const { sheet } = state;
+  if (sheet && isOpen(sheet)) setTabs(tabs, sheet.key);
+  setInspectorOpen(isOpen(sheet));
+}
 
 /** Per-workspace-tab Formatted JSON state, kept alive while a tab is closed. */
 interface EntryJsonState {
@@ -1211,15 +1273,11 @@ function HistoryEntryTabs({
   activeKey,
   onSelectEntry,
   onCloseEntry,
-  isMobile,
-  mobileInspectorOpen,
 }: {
   tabs: ChangedEntry[];
   activeKey: string | null;
   onSelectEntry: (key: string) => void;
   onCloseEntry: (key: string) => void;
-  isMobile: boolean;
-  mobileInspectorOpen: boolean;
 }): ReactNode {
   const tabsRef = useRef<HTMLDivElement | null>(null);
   const activeTabRef = useRef<HTMLDivElement | null>(null);
@@ -1247,7 +1305,7 @@ function HistoryEntryTabs({
 
     const timer = window.setTimeout(scrollActiveTab, 0);
     return () => window.clearTimeout(timer);
-  }, [activeKey, tabs.length, isMobile, mobileInspectorOpen]);
+  }, [activeKey, tabs.length]);
 
   return (
     <div
@@ -1329,11 +1387,11 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
   const tabs = useHistoryWorkspaceStore((state) => state.tabs);
   const activeKey = useHistoryWorkspaceStore((state) => state.activeKey);
   const setWorkspaceTabs = useHistoryWorkspaceStore((state) => state.setTabs);
-  const mobileInspectorOpen = useHistoryWorkspaceStore(
-    (state) => state.mobileInspectorOpen,
+  const isInspectorOpen = useHistoryWorkspaceStore(
+    (state) => state.isInspectorOpen,
   );
-  const setMobileInspectorOpen = useHistoryWorkspaceStore(
-    (state) => state.setMobileInspectorOpen,
+  const setInspectorOpen = useHistoryWorkspaceStore(
+    (state) => state.setInspectorOpen,
   );
   const inspectorMaximized = useHistoryWorkspaceStore(
     (state) => state.inspectorMaximized,
@@ -1354,7 +1412,6 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
   const workspaceRef = useRef<HTMLDivElement | null>(null);
   const overviewPaneRef = useRef<HTMLElement | null>(null);
   const resizeStartRef = useRef<{ x: number; width: number } | null>(null);
-  const previousMobileInspectorOpenRef = useRef(false);
   // Keyed by workspace tab key so closing and reopening a tab (or flipping it
   // between Diff and Formatted) restores the tree's expansion state.
   const entryJsonStatesRef = useRef<Map<string, EntryJsonState>>(new Map());
@@ -1407,49 +1464,23 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
   }, []);
 
   useEffect(() => {
-    const wasOpen = previousMobileInspectorOpenRef.current;
-    previousMobileInspectorOpenRef.current = mobileInspectorOpen;
-    if (
-      !isMobile ||
-      !mobileInspectorOpen ||
-      wasOpen ||
-      !(window.location.pathname === '/history' ||
-        window.location.pathname.startsWith('/history/'))
-    ) {
-      return;
-    }
+    const isHere = (): boolean => /^\/history(\/|$)/.test(window.location.pathname);
+    // Back from the Explorer mounts this page on a step that has a sheet.
+    if (isHere() && readStep<HistoryStep>()?.sheet) restoreSheetStep();
+    return onStep((event) => {
+      if (!isHere()) return;
+      if (event === 'moved') restoreSheetStep();
+      else syncSheetStep();
+    });
+  }, []);
 
-    const currentState =
-      window.history.state && typeof window.history.state === 'object'
-        ? (window.history.state as Record<string, unknown>)
-        : {};
-    if (currentState.historyDiffSheet === true) return;
-    window.history.pushState(
-      { ...currentState, historyDiffSheet: true },
-      '',
-      window.location.href,
-    );
-  }, [isMobile, mobileInspectorOpen]);
-
+  const shownKey = isInspectorOpen ? activeKey : null;
+  const lastShownKey = useRef(shownKey);
   useEffect(() => {
-    const onPopState = (event: PopStateEvent): void => {
-      if (
-        !isMobile ||
-        !(window.location.pathname === '/history' ||
-          window.location.pathname.startsWith('/history/'))
-      ) {
-        return;
-      }
-      const poppedState = isRecord(event.state) ? event.state : {};
-      if (poppedState.historyDiffSheet === true) {
-        if (tabState.tabs.length > 0) setMobileInspectorOpen(true);
-      } else if (mobileInspectorOpen) {
-        setMobileInspectorOpen(false);
-      }
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, [isMobile, mobileInspectorOpen, tabState.tabs.length]);
+    const isKept = !isMobile && lastShownKey.current === shownKey;
+    lastShownKey.current = shownKey;
+    if (shownKey !== null) whenSettled(() => syncSheetStep(isKept));
+  }, [isMobile, shownKey, versionIndex]);
 
   useEffect(() => {
     const workspace = workspaceRef.current;
@@ -1526,10 +1557,19 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
         alreadyOpen ? tabs : [...tabs, entry],
         focus ? entry.key : activeKey ?? entry.key,
       );
-      if (focus && isMobile) setMobileInspectorOpen(true);
+      if (focus || !isMobile) setInspectorOpen(true);
     },
-    [activeKey, isMobile, setMobileInspectorOpen, setWorkspaceTabs, tabs],
+    [activeKey, isMobile, setInspectorOpen, setWorkspaceTabs, tabs],
   );
+
+  const closeInspector = useCallback(() => {
+    setInspectorOpen(false);
+    whenSettled(() => {
+      const { sheet, step = 0 } = readStep<HistoryStep>() ?? {};
+      if (sheet?.releaseStep === step) replaceStep({});
+      else if (sheet) travelBy(sheet.releaseStep - step);
+    });
+  }, [setInspectorOpen]);
 
   const closeEntry = useCallback(
     (key: string) => {
@@ -1539,19 +1579,14 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
         activeKey === key ? nextTabs[Math.max(0, index - 1)]?.key ?? null : activeKey;
       setWorkspaceTabs(nextTabs, nextActiveKey);
       if (tabs.length <= 1) {
-        const currentState = window.history.state;
-        if (isMobile && isRecord(currentState) && currentState.historyDiffSheet === true) {
-          window.history.back();
-        }
-        setMobileInspectorOpen(false);
+        closeInspector();
         setInspectorMaximized(false);
       }
     },
     [
       activeKey,
-      isMobile,
+      closeInspector,
       setInspectorMaximized,
-      setMobileInspectorOpen,
       setWorkspaceTabs,
       tabs,
     ],
@@ -1560,18 +1595,32 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
   const selectEntryTab = useCallback(
     (key: string) => {
       setWorkspaceTabs(tabs, key);
-      if (isMobile) setMobileInspectorOpen(true);
+      setInspectorOpen(true);
     },
-    [isMobile, setMobileInspectorOpen, setWorkspaceTabs, tabs],
+    [setInspectorOpen, setWorkspaceTabs, tabs],
   );
 
-  const closeMobileInspector = useCallback(() => {
-    const currentState = window.history.state;
-    if (isRecord(currentState) && currentState.historyDiffSheet === true) {
-      window.history.back();
-    }
-    setMobileInspectorOpen(false);
-  }, []);
+  const isInspectorShown = tabs.length > 0 && isInspectorOpen;
+  const isOverviewHidden = isInspectorShown && (isMobile || inspectorMaximized);
+  const openTabs = tabs.length > 0 ? (
+    <OpenTabs
+      tabs={tabs.map((entry) => ({
+        id: entry.key,
+        label: entry.name,
+        detail: `${getShortTableName(entry.table)} · ${entry.hash} · ${formatDate(entry.date)}`,
+        icon: <BungieIcon icon={entry.icon} size={28} />,
+        isCurrent: entry.key === activeKey,
+      }))}
+      variant="counter"
+      onSelect={selectEntryTab}
+      onClose={closeEntry}
+      onCloseOthers={() => setWorkspaceTabs(tabs.filter((entry) => entry.key === activeKey), activeKey)}
+      onCloseAll={() => {
+        setWorkspaceTabs([], null);
+        closeInspector();
+      }}
+    />
+  ) : null;
 
   const toggleInspectorMaximized = useCallback(() => {
     setInspectorMaximized(!inspectorMaximized);
@@ -1696,18 +1745,18 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
       <main
         className={styles.historyWorkspace}
         ref={workspaceRef}
-        data-mobile-inspector-open={isMobile && mobileInspectorOpen ? 'true' : undefined}
+        data-mobile-inspector-open={isMobile && isInspectorShown ? 'true' : undefined}
       >
         <section
           ref={overviewPaneRef}
           className={
-            tabState.tabs.length === 0
-              ? `${styles.overviewPane} ${styles.overviewPaneFull}`
-              : styles.overviewPane
+            isInspectorShown
+              ? styles.overviewPane
+              : `${styles.overviewPane} ${styles.overviewPaneFull}`
           }
-          hidden={(isMobile && mobileInspectorOpen) || (!isMobile && inspectorMaximized)}
+          hidden={isOverviewHidden}
           style={
-            !isMobile && tabState.tabs.length > 0 && !inspectorMaximized
+            !isMobile && isInspectorShown && !inspectorMaximized
               ? ({ '--history-overview-width': `${effectiveOverviewWidth}px` } as CSSProperties)
               : undefined
           }
@@ -1750,17 +1799,7 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
                 <ChevronRightIcon size={15} />
               </button>
             </div>
-            {isMobile && tabState.tabs.length > 0 && !mobileInspectorOpen && (
-              <button
-                type="button"
-                className={styles.mobileTabsButton}
-                onClick={() => setMobileInspectorOpen(true)}
-                aria-label={`Return to open tabs, ${tabState.tabs.length}`}
-                title={`Open tabs (${tabState.tabs.length})`}
-              >
-                Tabs ({tabState.tabs.length})
-              </button>
-            )}
+            {isInspectorShown ? null : openTabs}
           </header>
           <div className={styles.overviewContent}>
             {loadError ? (
@@ -1783,14 +1822,14 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
                 activeVersion={activeVersion}
                 onOpenEntry={openEntry}
                 activeKey={tabState.activeKey}
-                isActive={isMobile ? !mobileInspectorOpen : !inspectorMaximized}
+                isActive={!isOverviewHidden}
               />
             ) : (
               <div className={styles.pageState}>Choose a manifest version to explore.</div>
             )}
           </div>
         </section>
-        {tabState.tabs.length > 0 && !isMobile && !inspectorMaximized && (
+        {isInspectorShown && !isMobile && !inspectorMaximized && (
           <div
             className={styles.resizeHandle}
             role="separator"
@@ -1808,34 +1847,35 @@ export const ManifestHistoryPage = memo(function ManifestHistoryPage({
         )}
         {tabState.tabs.length > 0 && (
           <section
+            hidden={!isInspectorShown}
             className={[
               styles.entryInspector,
               !isMobile && inspectorMaximized ? styles.entryInspectorMaximized : '',
-              isMobile && mobileInspectorOpen ? styles.entryInspectorMobileOpen : '',
+              isMobile && isInspectorShown ? styles.entryInspectorMobileOpen : '',
             ].filter(Boolean).join(' ')}
             aria-label="History diff inspector"
           >
             <header className={styles.inspectorBar}>
-              {isMobile && mobileInspectorOpen && (
+              {isMobile && isInspectorShown && (
                 <button
                   type="button"
                   className={styles.mobileBackButton}
-                  onClick={closeMobileInspector}
+                  onClick={closeInspector}
                   aria-label="Back to release changes"
                   title="Back to release changes"
                 >
                   <ArrowLeftIcon size={15} />
-                  <span>Back</span>
+                  <span>Changes</span>
                 </button>
               )}
-              <HistoryEntryTabs
-                tabs={tabState.tabs}
-                activeKey={tabState.activeKey}
-                onSelectEntry={selectEntryTab}
-                onCloseEntry={closeEntry}
-                isMobile={isMobile}
-                mobileInspectorOpen={mobileInspectorOpen}
-              />
+              {isMobile ? (isInspectorShown ? openTabs : null) : (
+                <HistoryEntryTabs
+                  tabs={tabState.tabs}
+                  activeKey={tabState.activeKey}
+                  onSelectEntry={selectEntryTab}
+                  onCloseEntry={closeEntry}
+                />
+              )}
               {!isMobile && (
                 <button
                   type="button"

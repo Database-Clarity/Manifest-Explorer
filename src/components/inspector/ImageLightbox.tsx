@@ -22,6 +22,7 @@ import {
   ExternalLinkIcon,
   ImageIcon,
 } from '../../ui/Icons';
+import { useBackDismiss } from '../../utils/browserSteps';
 import styles from './ImageLightbox.module.scss';
 
 export interface ImageLightboxProps {
@@ -641,6 +642,8 @@ export function ImageLightbox({
   const feedbackTimerRef = useRef<number | null>(null);
 
   const dpr = readDevicePixelRatio();
+
+  useBackDismiss(true, onClose);
 
   useEffect(() => {
     // Remember the trigger so closing the viewer can hand focus back to it.

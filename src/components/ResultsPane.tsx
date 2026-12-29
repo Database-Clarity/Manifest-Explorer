@@ -52,6 +52,7 @@ import { getTierColorVar } from '../ui/rarity';
 import { Skeleton } from '../ui/Skeleton';
 import { Select, type SelectSection } from '../ui/Select';
 import { BungieIcon } from './BungieIcon';
+import { ExplorerOpenTabs } from './ExplorerOpenTabs';
 import { activateOnMiddleClick, preventMiddleClickAutoScroll } from './middleClick';
 import styles from './ResultsPane.module.scss';
 
@@ -849,8 +850,6 @@ export const ResultsPane = memo(function ResultsPane({
   const setTableFilter = useExplorerStore((state) => state.setTableFilter);
   const setFilters = useExplorerStore((state) => state.setFilters);
   const resetFilters = useExplorerStore((state) => state.resetFilters);
-  const sessionCount = useExplorerStore((state) => state.sessions.length);
-  const setMobileInspectorOpen = useExplorerStore((state) => state.setMobileInspectorOpen);
   // Primitive view of the active inspector tab. Subscribing to the whole
   // `history` array would re-render this pane on every scroll-position or
   // expanded-node save the inspector writes back into the current entry; the
@@ -875,7 +874,7 @@ export const ResultsPane = memo(function ResultsPane({
   const diffItems = useDiffBucketStore((state) => state.items);
   const diffTabOpen = useDiffBucketStore((state) => state.diffTabOpen);
   const closeDiffTab = useDiffBucketStore((state) => state.closeDiffTab);
-  const openTabCount = sessionCount + (diffTabOpen ? 1 : 0);
+  const isInspectorOpen = useExplorerStore((state) => state.isInspectorOpen);
 
   const [remPx, setRemPx] = useState(readRootRemPx);
   const [isNarrowPhone, setIsNarrowPhone] = useState(() => mediaMatches(MOBILE_QUERY));
@@ -1083,13 +1082,13 @@ export const ResultsPane = memo(function ResultsPane({
     }
     onBeforeFocusDiff?.();
     diffStore.openDiffTab(true);
-    useExplorerStore.getState().setMobileInspectorOpen(true);
+    useExplorerStore.getState().setInspectorOpen(true);
   }, [isNarrowPhone, onBeforeFocusDiff]);
 
   const openDiffTabFromBanner = useCallback(() => {
     onBeforeFocusDiff?.();
     useDiffBucketStore.getState().openDiffTab(true);
-    useExplorerStore.getState().setMobileInspectorOpen(true);
+    useExplorerStore.getState().setInspectorOpen(true);
   }, [onBeforeFocusDiff]);
 
   const addCurrentResultsToDiff = useCallback(() => {
@@ -1105,7 +1104,7 @@ export const ResultsPane = memo(function ResultsPane({
     });
     onBeforeFocusDiff?.();
     useDiffBucketStore.getState().openDiffTab(true);
-    useExplorerStore.getState().setMobileInspectorOpen(true);
+    useExplorerStore.getState().setInspectorOpen(true);
     useExplorerStore.getState().pushNotice({
       id: DIFF_BUCKET_NOTICE_ID,
       tone: 'info',
@@ -2165,17 +2164,7 @@ export const ResultsPane = memo(function ResultsPane({
             </button>
           ) : null}
 
-          {isNarrowPhone && sessionCount > 0 ? (
-            <button
-              type="button"
-              className={styles.tabsBtn}
-              onClick={() => setMobileInspectorOpen(true)}
-              aria-label={`Return to open tabs, ${openTabCount}`}
-              title={`Open tabs (${openTabCount})`}
-            >
-              {`Tabs (${openTabCount})`}
-            </button>
-          ) : null}
+          {isInspectorOpen ? null : <ExplorerOpenTabs variant="counter" />}
 
           <div className={styles.displayControls}>
             <div

@@ -11,9 +11,10 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useBackDismiss } from '../utils/browserSteps';
 import { applyPlacement, followPlacement, placeAnchored, visibleArea } from './anchorPlacement';
 import { ClearSearchInput } from './ClearSearchInput';
-import { consumeOutsidePress } from './Popover';
+import { afterPress, consumeOutsidePress } from './outsidePress';
 import styles from './Select.module.scss';
 
 export interface SelectOption<T extends string = string> {
@@ -116,6 +117,7 @@ function lastEnabledIndex<T extends string>(options: readonly SelectOption<T>[])
 /**
  * A select-only combobox with a portalled listbox. Focus stays on the trigger
  * unless searchable mode is active, when it moves to the popup search field.
+ * Opened by touch, it waits for a tap there.
  */
 export function Select<T extends string = string>({
   value,
@@ -146,6 +148,7 @@ export function Select<T extends string = string>({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popupRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  const wasTouched = useRef(false);
   const typed = useRef({ text: '', at: 0 });
   const wasOpen = useRef(false);
 
@@ -218,6 +221,7 @@ export function Select<T extends string = string>({
     },
     [notifyOpen],
   );
+  useBackDismiss(open, () => close(true));
 
   const choose = useCallback(
     (index: number) => {
@@ -273,7 +277,8 @@ export function Select<T extends string = string>({
 
   useLayoutEffect(() => {
     if (!open) return;
-    if (isSearchable) {
+    // After a touch this would cover the options with the on-screen keyboard.
+    if (isSearchable && !wasTouched.current) {
       popupRef.current?.querySelector<HTMLInputElement>('[data-select-search]')?.focus();
     }
   }, [isSearchable, open]);
@@ -308,6 +313,7 @@ export function Select<T extends string = string>({
 
   useEffect(() => {
     if (!open) return;
+    let stopWaiting = (): void => {};
     const outside = (event: PointerEvent): void => {
       const target = event.target;
       if (!(target instanceof Node)) return;
@@ -315,10 +321,12 @@ export function Select<T extends string = string>({
       if (!(target instanceof Element && target.closest('[data-popover-close]'))) {
         consumeOutsidePress(event);
       }
-      close();
+      stopWaiting();
+      stopWaiting = afterPress(event, () => close());
     };
     document.addEventListener('pointerdown', outside, true);
     return () => {
+      stopWaiting();
       document.removeEventListener('pointerdown', outside, true);
     };
   }, [close, open]);
@@ -569,8 +577,12 @@ export function Select<T extends string = string>({
         title={title ?? selectedLabel}
         disabled={disabled || allOptions.length === 0}
         className={cx(styles.trigger, className)}
+        onPointerDown={(event) => {
+          wasTouched.current = event.pointerType === 'touch';
+        }}
         onClick={() => (open ? close() : show())}
         onKeyDown={(event) => {
+          wasTouched.current = false;
           onTriggerKeyDown?.(event);
           if (!event.defaultPrevented) handleKeyDown(event, 'trigger');
         }}
@@ -592,9 +604,10 @@ export function Select<T extends string = string>({
             onKeyDown={(event) => handleKeyDown(event, 'popup')}
             onBlur={onPopupBlur}
             onMouseDown={(event) => {
-              // Keep option rows from stealing focus, but let embedded footer
-              // actions (retry buttons) receive a normal focusable click.
-              if (event.target instanceof Element && event.target.closest('[data-select-footer]')) {
+              // Keep option rows from stealing focus, but let the search field and
+              // embedded footer actions (retry buttons) receive a normal focusable click.
+              if (event.target instanceof Element &&
+                event.target.closest('[data-select-footer], [data-select-search]')) {
                 return;
               }
               event.preventDefault();

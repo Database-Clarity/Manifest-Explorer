@@ -11,7 +11,7 @@ By default, downloads, extracted databases, the staging SQLite database, output,
 checkpoints, and verification downloads are all stored under:
 
 ```text
-C:\Users\Seleo\.t3\userdata\providers\antigravity\ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32\antigravity-acp\brain\630aad88-6d45-4bfe-a537-fe4f7107e4cf\scratch\history-build\
+D:\manifest-explorer-history\history-build\
 ```
 
 The scripts reject scratch/output paths inside the Git repository. The archive
@@ -38,7 +38,7 @@ present in the 2020-06-16 bridge database.
 
 The full build:
 
-- Reads the three configured ZIPs in `C:\Users\Seleo\Downloads\`.
+- Reads the three configured ZIPs in `D:\manifest-explorer-history\source-zips\`.
 - Downloads `list.json`, the 2020-06-16 and 2026-10-13 SQLite content, and
   available modern diff JSON files into the scratch cache. Diff downloads use
   concurrency 8 and resume from cached files.

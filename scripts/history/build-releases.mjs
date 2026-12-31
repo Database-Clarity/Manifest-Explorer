@@ -38,8 +38,7 @@ import path from 'node:path';
 import { gzipSync, gunzipSync } from 'node:zlib';
 
 const PROJECT_ROOT = path.resolve(import.meta.dirname, '../..');
-const DEFAULT_SCRATCH =
-  'C:\\Users\\Seleo\\.t3\\userdata\\providers\\antigravity\\ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32\\antigravity-acp\\brain\\630aad88-6d45-4bfe-a537-fe4f7107e4cf\\scratch\\history-build';
+const DEFAULT_SCRATCH = 'D:\\manifest-explorer-history\\history-build';
 const KIND_ORDER = ['a', 'm', 'r', 'u', 'c'];
 const KIND_SET = new Set(KIND_ORDER);
 const SUNSHOT_HASH = 2907129557;

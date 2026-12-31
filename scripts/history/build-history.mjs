@@ -21,9 +21,8 @@ import { generateReleases } from './build-releases.mjs';
 import { writeEntryDates } from './build-entry-dates.mjs';
 
 const PROJECT_ROOT = path.resolve(import.meta.dirname, '../..');
-const DEFAULT_SCRATCH =
-  'C:\\Users\\Seleo\\.t3\\userdata\\providers\\antigravity\\ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32\\antigravity-acp\\brain\\630aad88-6d45-4bfe-a537-fe4f7107e4cf\\scratch\\history-build';
-const DEFAULT_DOWNLOADS = 'C:\\Users\\Seleo\\Downloads';
+const DEFAULT_SCRATCH = 'D:\\manifest-explorer-history\\history-build';
+const DEFAULT_DOWNLOADS = 'D:\\manifest-explorer-history\\source-zips';
 const LOCAL_SOURCES = [
   { name: 'manifests.zip', mode: 'english' },
   { name: 'Manifests_2018-10-30_2018-11-27.zip', mode: 'english' },
